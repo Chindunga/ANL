@@ -18,11 +18,13 @@ pub struct Picture {
     pub shaders: [&'static str; 2], pub size: (u32, u32), pub clear: [f32; 4], pub depth: Option<Depth>, /** With the mark of the draw, and the marks at first. */ pub stencil: Option<(Stencil, u8, u8)>, pub vertices: Vec<Vertices>, pub indices: Option<(IndexFormat, Vec<u8>)>,
     pub count: u32, pub copies: u32, pub first: u32, pub base: i32, pub topology: Topology, pub cull: Cull, pub front: Front, pub blend: ColorBlend, pub space: ColorSpace,
     pub viewport: Option<Viewport>, pub scissor: Option<(u32, u32, u32, u32)>, pub samples: Samples,
+    /// The images beside the first, and what they are cleared to.
+    pub others: Vec<(Format, ColorSpace, [f32; 4])>,
 }
 impl Default for Picture {
     fn default() -> Self {
         Self { shaders: ["world.vert", "world.frag"], size: (96, 72), clear: [0.0, 0.0, 0.0, 1.0], depth: None, stencil: None, vertices: Vec::new(), indices: None, count: 0, copies: 1, first: 0, base: 0, topology: Topology::Triangles,
-            cull: Cull::None, front: Front::CounterClockwise, blend: ColorBlend::Replace, space: ColorSpace::Encoded, viewport: None, scissor: None, samples: Samples::One }
+            cull: Cull::None, front: Front::CounterClockwise, blend: ColorBlend::Replace, space: ColorSpace::Encoded, viewport: None, scissor: None, samples: Samples::One, others: Vec::new() }
     }
 }
 pub enum Work { Compute(&'static str, [u32; 3]), Draw(Box<Picture>) }
@@ -37,7 +39,7 @@ pub fn words(v: &[u32]) -> Vec<u8> { bytes(v.iter().copied(), u32::to_le_bytes) 
 
 pub fn spirv(name: &str) -> &'static [u8] {
     macro_rules! all { ($($n:literal)*) => { match name { $($n => include_bytes!(concat!("../../shaders/", $n, ".spv")), concat!($n, ".o") => include_bytes!(concat!("../../shaders/", $n, ".o.spv")),)* _ => panic!("no {name}") } } }
-    all!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "world.vert" "world.frag" "plain.vert" "plain.frag" "marks.frag" "show.frag" "slopes.frag" "edges.frag" "levels.frag" "fitting.frag")
+    all!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "world.vert" "world.frag" "plain.vert" "plain.frag" "marks.frag" "show.frag" "slopes.frag" "edges.frag" "levels.frag" "split.frag" "pair.frag" "fitting.frag")
 }
 pub fn shader(name: &str, stage: Stage) -> Arc<Shader> {
     let m = Module::parse(spirv(name)).unwrap();
@@ -83,8 +85,9 @@ impl Ready {
             self.images.barrier(i, ImageBarrier { before: ImageState::TransferSrc, after: before }).unwrap();
             v
         };
-        if let What::Draw(_, target, depth) = &self.what {
+        if let What::Draw(pass, target, depth) = &self.what {
             out.push((format!("{}.color", self.name), pixels(*target, ImageState::ColorAttachment)));
+            for (k, o) in pass.others.iter().enumerate() { out.push((format!("{}.color{}", self.name, k + 1), pixels(o.image, ImageState::ColorAttachment))); }
             if let Some(depth) = depth { out.push((format!("{}.depth", self.name), floats(depth.values()))); }
             if let Some(marks) = depth.as_ref().and_then(|d| d.marks()) { out.push((format!("{}.stencil", self.name), marks.to_vec())); }
         }
@@ -140,6 +143,7 @@ impl Job {
                     match p.blend { ColorBlend::Replace => 0, ColorBlend::Over => 1, ColorBlend::Premultiplied => 2, ColorBlend::Add => 3 }).unwrap();
                 if p.samples != Samples::One { writeln!(t, "samples {}", p.samples.count()).unwrap(); }
                 if p.space == ColorSpace::Srgb { writeln!(t, "srgb").unwrap(); }
+                for (k, (f, s, c)) in p.others.iter().enumerate() { writeln!(t, "other {} {} {} {} {} {} {n}.color{}", u32::from(*f == Format::Bgra8), u32::from(*s == ColorSpace::Srgb), c[0], c[1], c[2], c[3], k + 1).unwrap(); }
                 if let Some(v) = p.viewport { writeln!(t, "viewport {} {} {} {} {} {}", v.x, v.y, v.width, v.height, v.near, v.far).unwrap(); }
                 if let Some(s) = p.scissor { writeln!(t, "scissor {} {} {} {}", s.0, s.1, s.2, s.3).unwrap(); }
             }
@@ -183,7 +187,7 @@ impl Job {
                 let layout = Arc::new(Layout::of(&[&vs, &fs]).unwrap());
                 let how = Drawing {
                     buffers: p.vertices.iter().map(|v| VertexBuffer { stride: v.stride, per_copy: v.per_copy, attributes: v.attributes.iter().map(|&(location, offset, format)| Attribute { location, offset, format }).collect() }).collect(),
-                    topology: p.topology, cull: p.cull, front: p.front, depth: p.depth, stencil: p.stencil.map(|s| s.0), blend: p.blend, space: p.space, format: Format::Rgba8, samples: p.samples,
+                    topology: p.topology, cull: p.cull, front: p.front, depth: p.depth, stencil: p.stencil.map(|s| s.0), blend: p.blend, space: p.space, format: Format::Rgba8, others: p.others.iter().map(|o| (o.0, o.1)).collect(), samples: p.samples,
                 };
                 let vertex_buffers = p.vertices.iter().map(|v| (buffer(Usage::VERTEX, &v.data), 0)).collect();
                 let indices = p.indices.as_ref().map(|(f, data)| (buffer(Usage::INDEX, data), 0, *f));
@@ -191,10 +195,15 @@ impl Job {
                     groups: groups(&layout, &buffers), pipeline: Arc::new(RenderPipeline::new(layout, vs, fs, how).unwrap()), push: self.push.clone(), vertex_buffers, indices, range: p.first..p.first + p.count, copies: 0..p.copies, base_vertex: p.base,
                     viewport: p.viewport.unwrap_or(Viewport::whole(p.size.0, p.size.1)), scissor: p.scissor.map(|s| Area::new(s.0 as usize, s.1 as usize, s.2 as usize, s.3 as usize).unwrap()), mark: p.stencil.map_or(0, |s| s.1),
                 };
-                let target = images.create(ImageDesc::new(p.size.0, p.size.1, Format::Rgba8)).unwrap();
-                images.barrier(target, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
+                let mut on = |format| {
+                    let i = images.create(ImageDesc::new(p.size.0, p.size.1, format)).unwrap();
+                    images.barrier(i, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
+                    i
+                };
+                let target = on(Format::Rgba8);
+                let others = p.others.iter().map(|&(format, space, color)| Other { image: on(format), color: Load::Clear(color), space }).collect();
                 let depth = (p.samples == Samples::One).then(|| if p.stencil.is_some() { DepthImage::with_marks(p.size.0, p.size.1) } else { DepthImage::new(p.size.0, p.size.1) }.unwrap());
-                let pass = Pass { area: Area::new(0, 0, p.size.0 as usize, p.size.1 as usize).unwrap(), color: Load::Clear(p.clear), space: p.space, depth: Load::Clear(1.0), stencil: p.stencil.map_or(Load::Keep, |s| Load::Clear(s.2)), draws: vec![d] };
+                let pass = Pass { area: Area::new(0, 0, p.size.0 as usize, p.size.1 as usize).unwrap(), color: Load::Clear(p.clear), space: p.space, others, depth: Load::Clear(1.0), stencil: p.stencil.map_or(Load::Keep, |s| Load::Clear(s.2)), draws: vec![d] };
                 What::Draw(pass, target, depth)
             }
         };
@@ -380,5 +389,14 @@ pub fn all() -> Vec<Job> {
             vertices: vec![Vertices { stride: 16, per_copy: false, attributes: vec![(0, 0, VertexFormat::Float(4)), (1, 0, VertexFormat::Float(4))], data: corners.clone() }], ..Picture::default()
         })) });
     }
+    // Three pictures of the same thing at once, and a fourth that nothing is drawn on; then with four samples, each picture mixed in its own way.
+    let beside = |s: [ColorSpace; 3]| vec![(Format::Bgra8, s[0], [0.1, 0.2, 0.3, 1.0]), (Format::Rgba8, s[1], [0.9, 0.5, 0.1, 0.5]), (Format::Rgba8, s[2], [0.0, 0.25, 0.5, 0.75])];
+    jobs.push(world("split", &mut r, [0.8, 1.0, 0.9, 1.0], view(0.9, 0.4, 0.5, 5.0), 0.0, ColorSpace::Srgb, |p| {
+        (p.shaders[1], p.others) = ("split.frag", beside([ColorSpace::Encoded, ColorSpace::Srgb, ColorSpace::Encoded]));
+    }));
+    jobs.push(world("split_smoothed", &mut r, [1.0, 0.9, 0.6, 0.6], view(-0.5, 0.8, 0.5, 4.5), 0.0, ColorSpace::Encoded, |p| {
+        (p.shaders[1], p.others) = ("split.frag", beside([ColorSpace::Srgb, ColorSpace::Srgb, ColorSpace::Encoded]));
+        (p.samples, p.blend, p.cull, p.scissor) = (Samples::Four, ColorBlend::Over, Cull::None, Some((6, 4, 80, 60)));
+    }));
     jobs
 }

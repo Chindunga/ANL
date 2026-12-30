@@ -31,7 +31,7 @@ fn draw(pipeline: u32, group: Option<u32>, push: Vec<u8>, corners: u32) -> Draw 
     Draw { pipeline, group, push, vertices: vec![(corners, 0)], indices: None, range: 0..6, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(SIZE.0, SIZE.1), scissor: None, mark: 0 }
 }
 fn pass(target: u32, depth_image: Option<u32>, color: Load<[f32; 4]>, draws: Vec<Draw>) -> Pass {
-    Pass { target, depth_image, area: all(SIZE), color, space: ColorSpace::Encoded, depth: if depth_image.is_some() { Load::Clear(1.0) } else { Load::Keep }, stencil: Load::Keep, draws }
+    Pass { target, depth_image, area: all(SIZE), color, space: ColorSpace::Encoded, others: vec![], depth: if depth_image.is_some() { Load::Clear(1.0) } else { Load::Keep }, stencil: Load::Keep, draws }
 }
 const BLACK: Load<[f32; 4]> = Load::Clear([0.0, 0.0, 0.0, 1.0]);
 
@@ -39,7 +39,7 @@ const BLACK: Load<[f32; 4]> = Load::Clear([0.0, 0.0, 0.0, 1.0]);
 pub fn broken<H: Host>(w: &mut Worker<H>) -> Vec<String> {
     let mut s = Seen { wrong: Vec::new() };
     type Part<H> = fn(&mut Worker<H>, &mut Seen) -> Result<(), Error>;
-    let parts: [(&str, Part<H>); 9] = [("images", images), ("order", order), ("depths", depths), ("stencils", stencils), ("samples", samples), ("textures", textures), ("levels", levels), ("marks", marks), ("refusals", refusals)];
+    let parts: [(&str, Part<H>); 10] = [("images", images), ("order", order), ("depths", depths), ("stencils", stencils), ("samples", samples), ("targets", targets), ("textures", textures), ("levels", levels), ("marks", marks), ("refusals", refusals)];
     for (name, part) in parts {
         let from = w.last();
         part(w, &mut s).unwrap_or_else(|e| s.wrong.push(format!("{name}: {e:?}")));
@@ -254,6 +254,66 @@ fn samples<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
         ("no depths at first", Pass { depth: Load::Keep, ..own(vec![moved(deep, whole, 0.0, 0.0)]) }), ("no marks at first", Pass { stencil: Load::Keep, ..own(vec![moved(asks, whole, 0.0, 0.0)]) }),
     ] { s.is(what, w.pass(&p), Err(Error::Target)); }
     s.is("after what was refused", pixels(w, t, SIZE)? == before, true);
+    Ok(())
+}
+
+/// Several images of one pass, each with what its place in the shader gives.
+fn targets<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
+    let (a, b, c) = (w.image(SIZE.0, SIZE.1, RGBA)?, w.image(SIZE.0, SIZE.1, BGRA)?, w.image(SIZE.0, SIZE.1, RGBA)?);
+    let (left, whole) = (filled(w, &block((0, 0, 8, 12), 0.5, [1.0, 0.0, 0.25, 1.0]), Use::Vertex)?, filled(w, &block((0, 0, 16, 12), 0.5, [0.0, 0.25, 0.0, 1.0]), Use::Vertex)?);
+    let (numbers, light) = (ColorSpace::Encoded, ColorSpace::Srgb);
+    let mut with = |fragment, others: &[(Format, ColorSpace)], f: &dyn Fn(&mut Drawing)| { let mut d = Drawing { others: others.to_vec(), ..drawing(None, Format::Rgba8, numbers) }; f(&mut d); pipeline(w, fragment, d) };
+    let (two, lit, sum) = (with("pair.frag.o", &[(Format::Bgra8, numbers)], &|_| {})?, with("pair.frag", &[(Format::Bgra8, light)], &|_| {})?, with("pair.frag.o", &[(Format::Bgra8, numbers)], &|d| d.blend = ColorBlend::Add)?);
+    let (first, four) = (with("plain.frag.o", &[(Format::Bgra8, numbers)], &|_| {})?, with("pair.frag.o", &[(Format::Bgra8, light)], &|d| d.samples = Samples::Four)?);
+    let three = with("pair.frag.o", &[(Format::Bgra8, light), (Format::Rgba8, numbers)], &|_| {})?;
+    s.is("a place without an image", with("pair.frag.o", &[], &|_| {}), Err(Error::Pipeline(aurora_gfx::agx::pipeline::Error::Output { location: 1 })));
+    s.is("five images", with("pair.frag.o", &[(Format::Rgba8, numbers); 4], &|_| {}), Err(Error::Pipeline(aurora_gfx::agx::pipeline::Error::Limit)));
+    let on = |image, color, space| Other { image, color, space };
+    let some = |others, draws| Pass { others, ..pass(a, None, BLACK, draws) };
+    let one = |p, v| draw(p, None, words(&[0]), v);
+    let push = |mut d: Draw, n: usize| { d.push.truncate(n); d };
+    let put = |p, v| push(one(p, v), 0);
+    // (Red and blue are the other way round in the second.)
+    let see = |w: &mut Worker<H>, x| Ok::<_, Error>((at(&pixels(w, a, SIZE)?, x, 5), at(&pixels(w, b, SIZE)?, x, 5)));
+    let grey = Load::Clear([0.0, 0.4, 0.25, 1.0]);
+    w.pass(&some(vec![on(b, grey, numbers)], vec![put(two, left)]))?;
+    s.is("two images", (see(w, 3)?, see(w, 12)?), (([255, 0, 64, 255], [191, 255, 0, 255]), ([0, 0, 0, 255], [64, 102, 0, 255])));
+    w.pass(&Pass { color: Load::Keep, ..some(vec![on(b, Load::Keep, numbers)], vec![put(sum, whole)]) })?;
+    s.is("added to both", (see(w, 3)?, see(w, 12)?), (([255, 64, 64, 255], [255, 255, 255, 255]), ([0, 64, 0, 255], [255, 255, 255, 255])));
+    // One is only cleared, or only kept, and the area is that of all of them.
+    w.pass(&Pass { area: part(0, 0, 8, 12), ..some(vec![on(b, grey, numbers)], vec![one(first, whole)]) })?;
+    s.is("one without a colour", (see(w, 3)?, see(w, 12)?), (([0, 64, 0, 255], [64, 102, 0, 255]), ([0, 64, 0, 255], [255, 255, 255, 255])));
+    // Each has its own space, for what it is cleared to and for every draw.
+    w.pass(&Pass { space: light, ..some(vec![on(b, grey, light)], vec![put(two, left)]) })?;
+    s.is("cleared to light", (see(w, 3)?, see(w, 12)?), (([255, 0, 64, 255], [191, 255, 0, 255]), ([0, 0, 0, 255], [137, 170, 0, 255])));
+    w.pass(&some(vec![on(b, grey, numbers)], vec![put(two, whole), put(lit, left)]))?;
+    s.is("one draw of light", (see(w, 3)?, see(w, 12)?), (([255, 0, 64, 255], [225, 255, 0, 255]), ([0, 64, 0, 255], [255, 191, 255, 255])));
+    w.pass(&some(vec![on(b, grey, numbers), on(c, Load::Clear([0.2, 0.4, 0.6, 0.8]), numbers)], vec![put(three, left)]))?;
+    s.is("three images", (see(w, 3)?, at(&pixels(w, c, SIZE)?, 3, 3)), (([255, 0, 64, 255], [225, 255, 0, 255]), [51, 102, 153, 204]));
+    // Four samples: the first one's mean is that of numbers, the second one's that of light.
+    let mut half = put(four, left);
+    half.viewport.x = 0.5;
+    w.pass(&some(vec![on(b, Load::Clear([0.0, 0.0, 0.0, 1.0]), light)], vec![half.clone()]))?;
+    let (x, y) = see(w, 0)?;
+    let near = |v: u8, to: u8| v.abs_diff(to) <= 1;
+    s.is("four samples", (near(x[0], 128) && x[1] == 0 && near(x[2], 32), y[2] == 0 && near(y[1], 188) && near(y[0], 165), see(w, 4)?), (true, true, ([255, 0, 64, 255], [225, 255, 0, 255])));
+
+    // Refused, and nothing of it drawn.
+    let before = (pixels(w, a, SIZE)?, pixels(w, b, SIZE)?);
+    let (d, small) = (w.image(SIZE.0, SIZE.1, Holds::Depth)?, w.image(SIZE.0, SIZE.1 - 1, BGRA)?);
+    let (white, several) = (Load::Clear([1.0; 4]), w.texture(SIZE.0, SIZE.1, Format::Bgra8, 2)?);
+    let show = w.render((spirv("plain.vert.o"), "main"), (spirv("show.frag"), "main"), Drawing { others: vec![(Format::Bgra8, numbers)], ..drawing(None, Format::Rgba8, numbers) })?;
+    let group = w.group(show, &[(0, 0, With::TextureAndSampler(c, numbers, Sampler::new(Filter::Nearest, Wrap::Edge)))])?;
+    let itself = Draw { group: Some(group), ..draw(show, None, floats(&[0.0; 4]), whole) };
+    for (what, p, e) in [
+        ("one image for two", some(vec![], vec![put(two, whole)]), Error::Target), ("two images for one", some(vec![on(b, white, numbers), on(c, white, numbers)], vec![put(two, whole)]), Error::Target),
+        ("another format", some(vec![on(c, white, numbers)], vec![put(two, whole)]), Error::Target), ("another size", some(vec![on(small, white, numbers)], vec![put(two, whole)]), Error::Target),
+        ("depths for colours", some(vec![on(d, white, numbers)], vec![put(two, whole)]), Error::Target), ("one of several sizes", some(vec![on(several, white, numbers)], vec![put(two, whole)]), Error::Target),
+        ("the first one twice", some(vec![on(a, white, numbers)], vec![]), Error::Aliased), ("another one twice", some(vec![on(b, white, numbers), on(b, white, numbers)], vec![]), Error::Aliased),
+        ("no such image", some(vec![on(whole, white, numbers)], vec![]), Error::Unknown), ("kept with four samples", some(vec![on(b, Load::Keep, numbers)], vec![half]), Error::Target),
+        ("a texture it draws on", Pass { target: c, ..some(vec![on(b, white, numbers)], vec![itself]) }, Error::Aliased),
+    ] { s.is(what, w.pass(&p), Err(e)); }
+    s.is("after what was refused", (pixels(w, a, SIZE)?, pixels(w, b, SIZE)?) == before, true);
     Ok(())
 }
 

@@ -10,7 +10,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use gfx::agx::{level_size, levels, compute::{self, serve::ipc::{self, Answer, Ask}, wire}};
-pub use gfx::agx::pipeline::{Attribute, ColorBlend, Compare, Cull, Depth, Drawing, Front, IndexFormat, Load, Sampler, Samples, Stencil, StencilFace, StencilOp, Topology, VertexBuffer, VertexFormat, Viewport, Wrap};
+pub use gfx::agx::pipeline::{Attribute, ColorBlend, Compare, Cull, Depth, Drawing, Front, IndexFormat, Load, Other, Sampler, Samples, Stencil, StencilFace, StencilOp, Topology, VertexBuffer, VertexFormat, Viewport, Wrap};
 pub use gfx::agx::{render::{Area, ColorSpace, Filter}, Format};
 use core::ops::Range;
 
@@ -85,7 +85,7 @@ impl Draw {
         Draw { pipeline, group: None, push: Vec::new(), vertices: Vec::new(), indices: None, range, copies: 0..1, base_vertex: 0, viewport, scissor: None, mark: 0 }
     }
 }
-/// Draws on an image, inside `area`, one after the other: all of them, or nothing if one is refused.
+/// Draws on an image, inside `area`, and on those beside it, one after the other: all of them, or nothing if one is refused.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pass {
     pub target: Image,
@@ -93,7 +93,11 @@ pub struct Pass {
     pub depth_image: Option<Image>,
     pub area: Area,
     /// What the area is before the first draw. A colour to clear it to is light where `space` says so.
-    pub color: Load<[f32; 4]>, pub space: ColorSpace, pub depth: Load<f32>,
+    pub color: Load<[f32; 4]>, pub space: ColorSpace,
+    /// At most three more images of the same size, which a shader gives colours for at location 1, 2 and 3: one for each of
+    /// [`Drawing::others`]. Each is another one, and begins with what is said for it.
+    pub others: Vec<Other<Image>>,
+    pub depth: Load<f32>,
     /// The marks at first. Only for a depth image that has them.
     pub stencil: Load<u8>,
     pub draws: Vec<Draw>,
@@ -101,7 +105,7 @@ pub struct Pass {
 impl Pass {
     /// Nothing yet, on what there is of the image. To write only what is different: `Pass { draws, ..Pass::new(image, area) }`.
     pub fn new(target: Image, area: Area) -> Self {
-        Pass { target, depth_image: None, area, color: Load::Keep, space: ColorSpace::Encoded, depth: Load::Keep, stencil: Load::Keep, draws: Vec::new() }
+        Pass { target, depth_image: None, area, color: Load::Keep, space: ColorSpace::Encoded, others: Vec::new(), depth: Load::Keep, stencil: Load::Keep, draws: Vec::new() }
     }
 }
 
@@ -443,5 +447,6 @@ fn known(p: &Pass, there: impl Fn(u32) -> Option<u32>) -> Option<compute::Pass> 
         pipeline: there(d.pipeline.0)?, group: maybe(d.group.map(|g| g.0))?, push: d.push.clone(), vertices: d.vertices.iter().map(|v| Some((there(v.0.0)?, v.1))).collect::<Option<_>>()?,
         indices: match d.indices { None => None, Some((b, at, f)) => Some((there(b.0)?, at, f)) }, range: d.range.clone(), copies: d.copies.clone(), base_vertex: d.base_vertex, viewport: d.viewport, scissor: d.scissor, mark: d.mark,
     })).collect::<Option<_>>()?;
-    Some(compute::Pass { target: there(p.target.0)?, depth_image: maybe(p.depth_image.map(|i| i.0))?, area: p.area, color: p.color, space: p.space, depth: p.depth, stencil: p.stencil, draws })
+    let others = p.others.iter().map(|o| Some(Other { image: there(o.image.0)?, color: o.color, space: o.space })).collect::<Option<_>>()?;
+    Some(compute::Pass { target: there(p.target.0)?, depth_image: maybe(p.depth_image.map(|i| i.0))?, area: p.area, color: p.color, space: p.space, others, depth: p.depth, stencil: p.stencil, draws })
 }

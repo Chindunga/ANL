@@ -57,14 +57,22 @@ pub fn run(bytes: &[u8], vertex: &Arc<Shader>, fragment: &Arc<Shader>) -> Done {
     let attributes = vs.inputs().iter().map(|p| Attribute { location: p.location, offset: 16 * p.location, format: match p.number { aurora_gfx::agx::shader::Number::Float => VertexFormat::Float(4), aurora_gfx::agx::shader::Number::Int => VertexFormat::Int(4), _ => VertexFormat::Uint(4) } }).collect();
     let mut how = Drawing::new(Format::Rgba8);
     how.buffers = vec![VertexBuffer { stride: 512, per_copy: false, attributes }];
+    // As many images as it has colours for, and never more than there may be.
+    let more = fs.outputs().iter().map(|o| o.location as usize).max().unwrap_or(0).min(MAX_TARGETS - 1);
+    how.others = vec![(Format::Bgra8, ColorSpace::Srgb); more];
     let Ok(pipeline) = RenderPipeline::new(layout, vs, fs, how) else { return Done::NoPipeline };
     let v = buffers.create(BufferDesc { bytes: 512 * 6, usage: Usage::TRANSFER_DST.with(Usage::VERTEX) }).unwrap();
     buffers.write(v, 0, &(0..128 * 6).flat_map(|k: u32| (((k * 7919) % 41) as f32 / 10.0 - 2.0).to_le_bytes()).collect::<Vec<_>>()).unwrap();
     let mut d = Draw::new(Arc::new(pipeline), Viewport::whole(8, 6), 0..6);
     (d.groups, d.push, d.vertex_buffers) = (groups, push, vec![(v, 0)]);
-    let target = images.create(ImageDesc::new(8, 6, Format::Rgba8)).unwrap();
-    images.barrier(target, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
-    let pass = Pass { area: Area::new(0, 0, 8, 6).unwrap(), color: Load::Clear([0.0; 4]), space: ColorSpace::Encoded, depth: Load::Keep, stencil: Load::Keep, draws: vec![d] };
+    let mut on = |format| {
+        let i = images.create(ImageDesc::new(8, 6, format)).unwrap();
+        images.barrier(i, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
+        i
+    };
+    let target = on(Format::Rgba8);
+    let others = (0..more).map(|_| Other { image: on(Format::Bgra8), color: Load::Keep, space: ColorSpace::Encoded }).collect();
+    let pass = Pass { area: Area::new(0, 0, 8, 6).unwrap(), color: Load::Clear([0.0; 4]), space: ColorSpace::Encoded, others, depth: Load::Keep, stencil: Load::Keep, draws: vec![d] };
     let _ = queue.submit_shaded_pass(&pass, &mut images, &mut buffers, target, None);
     Done::Ran
 }

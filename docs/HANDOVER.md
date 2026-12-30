@@ -22,7 +22,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
-| (the commit with this line) | Settings with a sidebar (claude) | DESIGN.md, "Prism"; `gfx/src/sysui.rs` (`settings`, `settings_tab`, `settings_page`), `gfx/src/icons/page.rs`, `Canvas::beside`; what is on a page counts from the page, in tests by `settings_page` and in the QEMU scripts by `settings_at`; suites `accessibility`, `app-permissions`, `prism`, `services`, `display`, `backup`, `clock`, `print` and `wifi` click there |
+| (the commit with this line) | Several images of one pass (claude) | AGX.md, "Pipelines, groups and passes": `pipeline::Other`, `Canvas::give` in `gfx/src/agx/pipeline/draw.rs`, `Formats` in `gfx/src/agx/venus/device/draw.rs`; jobs `split*`, rules `targets`, `several` in `gputest` |
+| `c11c66c` | Settings with a sidebar (claude) | DESIGN.md, "Prism"; `gfx/src/sysui.rs` (`settings`, `settings_tab`, `settings_page`), `gfx/src/icons/page.rs`, `Canvas::beside`; what is on a page counts from the page, in tests by `settings_page` and in the QEMU scripts by `settings_at`; suites `accessibility`, `app-permissions`, `prism`, `services`, `display`, `backup`, `clock`, `print` and `wifi` click there |
 | `41984dd` | The grid in Models (claude) | `apps/models`: `logic/src/grid.rs`, `src/grid.vert`, `src/grid.frag`; test `the_grid_has_round_squares_and_lies_below_the_model`, suite `gpu-vulkan` |
 | `c8ead19` | Textures in several sizes (claude) | AGX.md, "Pipelines, groups and passes": `gfx/src/agx/levels.rs`, `Texture::pick` in `gfx/src/agx/pipeline/world.rs`, `Slope::Both` in `gfx/src/agx/shader/run.rs`; jobs `levels*`, `gputest` in the machine |
 | `5b1dcd5` | Slopes in shaders (claude) | AGX.md, "Pipelines, groups and passes": `Canvas::fours` in `gfx/src/agx/pipeline/draw.rs`, `Machine::slopes` in `gfx/src/agx/shader/run.rs`; jobs `slopes*` and `edges` |
@@ -176,13 +177,13 @@ Graphics, in the order in which one thing needs the other:
 
 1. Done: viewport, vertex formats, resource binding and pipeline checks; what happens without memory (test `short`); that parts drawn
    again give the whole picture (tests `shaders`, `what_is_drawn_again_is_enough`, `damage`); old frames, alpha and colours (`surface.rs`, `colors.rs`).
-   Open: several colour targets, indirect draws.
+   Open: indirect draws, sizes of a texture that are drawn on.
 2. The device boundary for virtual machines is chosen: an encoder of our own for
    Venus (`gfx/src/agx/venus.rs`), no port of Mesa. Programs compute and draw through
    it: `gpud`, one for each program, with the display driver as its way to
    the host ([ADR 0015](adr/0015-programs-and-the-gpu.md), suite `gpu-vulkan`).
-   Next: an app that draws (a viewer for STL and OBJ models, with the SDK alone),
-   and pictures that reach the desktop without a copy through the program.
+   Two apps do, with the SDK alone: Fractals and Models. Next: pictures that reach
+   the desktop without a copy through the program.
 3. Connect native surfaces to the desktop through a lifecycle-aware IPC
    protocol. Test resizing, rotation, hotplug, suspend and protected screens.
    Preserve fallback when the backend or device is unavailable.

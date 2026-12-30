@@ -27,6 +27,7 @@ fn drawing(r: &mut Rng) -> Drawing {
         topology: r.of(&[Topology::Triangles, Topology::Strip]), cull: r.of(&[Cull::None, Cull::Front, Cull::Back]), front: r.of(&[Front::CounterClockwise, Front::Clockwise]),
         depth: r.maybe(|r| Depth { compare: r.of(&COMPARES), write: r.yes() }), stencil: r.maybe(|r| Stencil { front: face(r), back: face(r), read: r.next() as u8, write: r.next() as u8 }), blend: r.of(&[ColorBlend::Replace, ColorBlend::Over, ColorBlend::Premultiplied, ColorBlend::Add]),
         space: r.space(), format: r.of(&[Format::Rgba8, Format::Bgra8]), samples: r.of(&[Samples::One, Samples::Four]),
+        others: if r.yes() { r.list(3, |r| (r.of(&[Format::Rgba8, Format::Bgra8]), r.space())) } else { vec![] },
     }
 }
 fn pass(r: &mut Rng) -> Pass {
@@ -36,7 +37,9 @@ fn pass(r: &mut Rng) -> Pass {
         pipeline: r.id(), group: r.maybe(Rng::id), push: r.list(40, |r| r.next() as u8), vertices: r.list(3, |r| (r.id(), r.next())), indices: r.maybe(|r| (r.id(), r.next(), r.of(&[IndexFormat::U16, IndexFormat::U32]))),
         range: r.next()..r.next(), copies: r.next()..r.next(), base_vertex: r.next() as i32, viewport: Viewport { x: r.f(), y: r.f(), width: r.f(), height: r.f(), near: r.f(), far: r.f() }, scissor: r.maybe(Rng::area), mark: r.next() as u8 & marks,
     };
-    Pass { target: r.id(), depth_image: r.maybe(Rng::id), area: r.area(), color: if r.yes() { Load::Clear([r.f(), r.f(), r.f(), r.f()]) } else { Load::Keep }, space: r.space(),
+    let color = |r: &mut Rng| if r.yes() { Load::Clear([r.f(), r.f(), r.f(), r.f()]) } else { Load::Keep };
+    let others = if r.yes() { r.list(4, |r| Other { image: r.id(), color: color(r), space: r.space() }) } else { vec![] };
+    Pass { target: r.id(), depth_image: r.maybe(Rng::id), area: r.area(), color: color(r), space: r.space(), others,
         depth: if r.yes() { Load::Clear(r.f()) } else { Load::Keep }, stencil: if marks > 0 && r.yes() { Load::Clear(r.next() as u8) } else { Load::Keep }, draws: r.list(5, draw) }
 }
 fn group(r: &mut Rng) -> Vec<(u32, u32, With)> {
@@ -55,16 +58,16 @@ fn what_is_written_is_read_as_it_was() {
     }
 }
 
-/// Programs built before there were marks and samples (SDK 1.25) say nothing of them, and are heard; what says nothing of them is as it was then.
+/// Programs built before there were marks, samples and several images (SDK 1.25) say nothing of them, and are heard; what says nothing of them is as it was then.
 #[test]
 fn without_marks_it_is_as_before_there_were_any() {
     let mut r = Rng(11);
     for _ in 0..500 {
         let (d, p) = (drawing(&mut r), pass(&mut r));
-        let (old, before) = (Drawing { stencil: None, samples: Samples::One, ..d.clone() }, Pass { stencil: Load::Keep, draws: p.draws.iter().map(|d| Draw { mark: 0, ..d.clone() }).collect(), ..p.clone() });
+        let (old, before) = (Drawing { stencil: None, samples: Samples::One, others: vec![], ..d.clone() }, Pass { stencil: Load::Keep, others: vec![], draws: p.draws.iter().map(|d| Draw { mark: 0, ..d.clone() }).collect(), ..p.clone() });
         let (all, said) = (wire::drawing(&d), wire::drawing(&old));
         assert_eq!(all[..said.len()], said);
-        assert_eq!(all.len() - said.len(), if d.stencil.is_some() { 44 } else { 0 } + if d.samples == Samples::Four { 8 } else { 0 });
+        assert_eq!(all.len() - said.len(), if d.stencil.is_some() { 44 } else { 0 } + if d.samples == Samples::Four { 8 } else { 0 } + if d.others.is_empty() { 0 } else { 8 + 8 * d.others.len() });
         assert_eq!(wire::read_drawing(&said), Some(old));
         let (all, said) = (wire::pass(&p), wire::pass(&before));
         assert_eq!(all[..said.len()], said);
@@ -91,7 +94,7 @@ fn whatever_comes_is_something_or_nothing() {
     }
     assert!(some > 1000 && none > 1000, "{some} were something, {none} nothing");
     // A great number of draws that are not there takes no memory.
-    let mut b = wire::pass(&Pass { draws: vec![], stencil: Load::Keep, ..pass(&mut r) });
+    let mut b = wire::pass(&Pass { draws: vec![], stencil: Load::Keep, others: vec![], ..pass(&mut r) });
     let n = b.len();
     b[n - 4..].fill(0xFF);
     assert_eq!(wire::read_pass(&b), None);

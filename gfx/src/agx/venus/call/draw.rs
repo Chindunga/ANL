@@ -201,21 +201,20 @@ pub fn create_sampler(s: &mut Stream, d: Device, linear: [bool; 2], wrap: [u32; 
 pub fn create_sampler_answer(r: &mut Reply) -> Result<i32, Garbled> { made(r, CREATE_SAMPLER, 1) }
 pub fn destroy_sampler(s: &mut Stream, d: Device, x: Sampler) { destroy(s, DESTROY_SAMPLER, d.0, x.0) }
 
-/// Drawing on an image of `color`, and a depth image of `depth` if there is one; each (format, whether it is cleared first). For the
-/// marks of the depth image, if it has them, whether they are. `samples`: if there are more than one for a pixel, a last image of `color` gets their
-/// mean, and they are kept only if `kept`.
-pub fn create_render_pass(s: &mut Stream, d: Device, color: (u32, bool), depth: Option<(u32, bool, Option<bool>)>, samples: u32, kept: bool, id: RenderPass) {
-    let color = (color.0, color.1, None);
+/// Drawing on images of `colors`, and a depth image of `depth` if there is one; each (format, whether it is cleared first). For the
+/// marks of the depth image, if it has them, whether they are. `samples`: if there are more than one for a pixel, as many images of the same
+/// colours at the end get their mean, and they are kept only if `kept`.
+pub fn create_render_pass(s: &mut Stream, d: Device, colors: &[(u32, bool)], depth: Option<(u32, bool, Option<bool>)>, samples: u32, kept: bool, id: RenderPass) {
     // (0: kept, 1: cleared or forgotten, 2: whatever is there; without marks nobody cares about them, before and after.)
     let on = |((format, clear, marks), how): ((u32, bool, Option<bool>), Arranged)| {
         let last = !kept as u32;
         let (first_mark, last_mark) = marks.map_or((2, 1), |clear| (clear as u32, last));
         ([format, samples, clear as u32, last, first_mark, last_mark], how)
     };
-    let mut all = Vec::from([on((color, Arranged::Color))]);
+    let mut all: Vec<_> = colors.iter().map(|c| on(((c.0, c.1, None), Arranged::Color))).collect();
     all.extend(depth.map(|d| on((d, Arranged::Depth))));
-    let mean = all.len() as u32;
-    if samples > 1 { all.push(([color.0, 1, 2, 0, 2, 1], Arranged::Color)); }
+    let (n, mean) = (colors.len() as u32, all.len() as u32);
+    if samples > 1 { all.extend(colors.iter().map(|c| ([c.0, 1, 2, 0, 2, 1], Arranged::Color))); }
     create(s, CREATE_RENDER_PASS, d.0, id.0, |s| {
         s.plain(kind::RENDER_PASS);
         s.u32(0);
@@ -227,9 +226,10 @@ pub fn create_render_pass(s: &mut Stream, d: Device, color: (u32, bool), depth: 
         s.list(&[()], |s, _| {
             s.u32(0); s.u32(0);
             s.u32(0); s.none();
-            s.list(&[()], |s, _| { s.u32(0); s.i32(Arranged::Color as i32) });
-            if samples > 1 { s.array(&[()], |s, _| { s.u32(mean); s.i32(Arranged::Color as i32) }); } else { s.none(); }
-            if depth.is_some() { s.some(); s.u32(1); s.i32(Arranged::Depth as i32); } else { s.none(); }
+            let from = |first: u32| -> Vec<u32> { (first..first + n).collect() };
+            s.list(&from(0), |s, i| { s.u32(*i); s.i32(Arranged::Color as i32) });
+            if samples > 1 { s.array(&from(mean), |s, i| { s.u32(*i); s.i32(Arranged::Color as i32) }); } else { s.none(); }
+            if depth.is_some() { s.some(); s.u32(n); s.i32(Arranged::Depth as i32); } else { s.none(); }
             s.u32(0); s.none();
         });
         s.u32(0); s.none();
@@ -268,8 +268,8 @@ pub struct Fixed<'a> {
     pub with_depth: bool,
     /// None: replaced. Factors of the colour that comes and the one that is there, then those of their alphas.
     pub blend: Option<[u32; 4]>,
-    /// Whether the fragment shader gives a colour.
-    pub color: bool,
+    /// For each image of colours whether the fragment shader gives one.
+    pub colors: &'a [bool],
     pub samples: u32,
 }
 pub fn create_graphics(s: &mut Stream, d: Device, f: &Fixed, l: PipelineLayout, p: RenderPass, id: Pipeline) {
@@ -308,9 +308,9 @@ pub fn create_graphics(s: &mut Stream, d: Device, f: &Fixed, l: PipelineLayout, 
         } else { s.none(); }
         head(s, kind::BLEND);
         s.u32(0); s.u32(3);
-        s.list(&[f.blend], |s, b| {
-            let [a, b, c, d] = b.unwrap_or([1, 0, 1, 0]);
-            for v in [f.blend.is_some() as u32, a, b, 0, c, d, 0, if f.color { 0xF } else { 0 }] { s.u32(v); }
+        s.list(f.colors, |s, given| {
+            let [a, b, c, d] = f.blend.unwrap_or([1, 0, 1, 0]);
+            for v in [f.blend.is_some() as u32, a, b, 0, c, d, 0, if *given { 0xF } else { 0 }] { s.u32(v); }
         });
         s.array(&[0.0; 4], |s, v| s.f32(*v));
         head(s, kind::DYNAMIC);
@@ -327,17 +327,17 @@ pub fn create_graphics_answer(r: &mut Reply) -> Result<i32, Garbled> { made(r, C
 pub type Rect = (u32, u32, u32, u32);
 fn rect(s: &mut Stream, a: Rect) { for v in [a.0, a.1, a.2, a.3] { s.u32(v); } }
 /// `clear`: what is there first, where the pass clears.
-pub fn begin_pass(s: &mut Stream, c: Commands, p: RenderPass, f: Frame, area: Rect, color: [f32; 4], depth: Option<(f32, u8)>) {
+pub fn begin_pass(s: &mut Stream, c: Commands, p: RenderPass, f: Frame, area: Rect, colors: &[[f32; 4]], depth: Option<(f32, u8)>) {
     call(s, BEGIN_PASS, 0);
     s.u64(c.0);
     s.some();
     s.plain(kind::PASS_BEGIN);
     s.u64(p.0); s.u64(f.0);
     rect(s, area);
-    let n = 1 + depth.is_some() as usize;
+    let n = colors.len() + depth.is_some() as usize;
     s.u32(n as u32);
     s.count(n);
-    s.u32(0); numbers(s, color);
+    for c in colors { s.u32(0); numbers(s, *c); }
     if let Some((z, mark)) = depth { s.u32(1); s.f32(z); s.u32(mark.into()); }
     s.i32(0);
 }

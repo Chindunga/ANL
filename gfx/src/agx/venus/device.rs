@@ -155,7 +155,7 @@ const MOST_FAMILIES: usize = 16;
 const ANSWER: usize = 2048;
 const PAGE: u64 = 4096;
 /// The features AGX uses where they are.
-const FEATURES: u64 = 1 << call::WIDE_INDICES | 1 << call::VERTEX_STORAGE | 1 << call::FRAGMENT_STORAGE | 1 << call::READ_ANY_FORMAT | 1 << call::WRITE_ANY_FORMAT;
+const FEATURES: u64 = 1 << call::WIDE_INDICES | 1 << call::VERTEX_STORAGE | 1 << call::FRAGMENT_STORAGE | 1 << call::READ_ANY_FORMAT | 1 << call::WRITE_ANY_FORMAT | 1 << call::EACH_ITS_OWN;
 const DEVICE_LOST: i32 = -4;
 
 fn went(how: i32) -> Result<(), Error> { if how < 0 { Err(if how == DEVICE_LOST { Error::Lost } else { Error::Vulkan(how) }) } else { Ok(()) } }

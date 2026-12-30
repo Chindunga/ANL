@@ -23,6 +23,8 @@ pub const MAX_DRAWS: usize = 4096;
 pub const MAX_VERTICES: u32 = 1 << 24;
 /// Most pixels along a side of an image that is drawn on.
 pub const MAX_SIDE: u32 = 16384;
+/// Most images of colours a pass draws on.
+pub const MAX_TARGETS: usize = 4;
 /// Most workgroups in one direction.
 pub const MAX_GROUPS: u32 = 65535;
 /// Sets are numbered from 0 to 3.
@@ -308,13 +310,16 @@ pub struct Drawing {
     /// `Encoded`: it gives the image's numbers.
     pub space: ColorSpace,
     pub format: Format,
+    /// The images of colours beside the first, for what the fragment shader gives at location 1, 2 and 3: the format of each, and how it gives
+    /// that one's colours. All of them are blended the same way; one that the shader gives nothing for stays as it is.
+    pub others: Vec<(Format, ColorSpace)>,
     /// The same for all pipelines of a [`Pass`].
     pub samples: Samples,
 }
 impl Drawing {
     /// Triangles that replace what is there, without vertex buffers and depth.
     pub fn new(format: Format) -> Self {
-        Self { buffers: Vec::new(), topology: Topology::Triangles, cull: Cull::None, front: Front::CounterClockwise, depth: None, stencil: None, blend: ColorBlend::Replace, space: ColorSpace::Encoded, format, samples: Samples::One }
+        Self { buffers: Vec::new(), topology: Topology::Triangles, cull: Cull::None, front: Front::CounterClockwise, depth: None, stencil: None, blend: ColorBlend::Replace, space: ColorSpace::Encoded, format, others: Vec::new(), samples: Samples::One }
     }
 }
 
@@ -335,7 +340,7 @@ impl RenderPipeline {
         let position = vertex.gives(BuiltIn::Position).ok_or(Error::Position)?;
         // Every input of the vertex shader is somewhere in the buffers.
         let mut fetches: Vec<Fetch> = Vec::new();
-        if how.buffers.len() > super::shader::MAX_LOCATIONS as usize { return Err(Error::Limit); }
+        if how.buffers.len() > super::shader::MAX_LOCATIONS as usize || how.others.len() >= MAX_TARGETS { return Err(Error::Limit); }
         for (k, b) in how.buffers.iter().enumerate() {
             if !b.stride.is_multiple_of(4) || b.stride > 2048 { return Err(Error::Range); }
             for a in &b.attributes {
@@ -358,7 +363,7 @@ impl RenderPipeline {
             links.extend((0..p.count).map(|k| Link { from: from.at + p.component - from.component + k, to: p.at + k, blend: p.blend }));
         }
         // (All four numbers of the colour: what a GPU makes of those that are missing is its own business.)
-        if let Some(p) = fragment.outputs().iter().find(|p| p.location != 0 || p.number != Number::Float || p.count != 4) { return Err(Error::Output { location: p.location }); }
+        if let Some(p) = fragment.outputs().iter().find(|p| p.location as usize > how.others.len() || p.number != Number::Float || p.count != 4) { return Err(Error::Output { location: p.location }); }
         Ok(Self { layout, vertex, fragment, slots, how, links, fetches, position })
     }
     pub fn layout(&self) -> &Arc<Layout> { &self.layout }
@@ -418,13 +423,17 @@ impl Draw {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Load<T> { Keep, Clear(T) }
 
-/// Draws on one image, inside `area`. `stencil`: the marks at first. `color`: what a clear leaves, given as the pipeline's shaders give colours, in `space`.
+/// An image of colours beside the first of a pass, as large as that: what it begins with, and in which space that is given.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Other<I> { pub image: I, pub color: Load<[f32; 4]>, pub space: ColorSpace }
+
+/// Draws on one image, inside `area`, and on as many `others` as its pipelines have. `stencil`: the marks at first. `color`: what a clear leaves, given as the pipeline's shaders give colours, in `space`.
 ///
 /// A pass of pipelines with [`Samples::Four`] has its own colours, depths and marks, four of each for a pixel, and only while it lasts: it has no
 /// depth image, begins with colours of its own (and with depths and marks if a pipeline looks at them), and leaves the mean of the
-/// four colours in the image: of their light if `space` is [`ColorSpace::Srgb`].
+/// four colours in each image: of their light if that one's `space` is [`ColorSpace::Srgb`].
 #[derive(Clone)]
-pub struct Pass { pub area: Area, pub color: Load<[f32; 4]>, pub space: ColorSpace, pub depth: Load<f32>, pub stencil: Load<u8>, pub draws: Vec<Draw> }
+pub struct Pass { pub area: Area, pub color: Load<[f32; 4]>, pub space: ColorSpace, pub others: Vec<Other<ImageHandle>>, pub depth: Load<f32>, pub stencil: Load<u8>, pub draws: Vec<Draw> }
 
 impl Pass {
     /// Of its pipelines.
@@ -479,17 +488,25 @@ impl SoftwareQueue {
         let refused = |error| RunError::Submit { draw: 0, error };
         let desc = images.attachment(target).map_err(SubmitError::ImageTarget).map_err(refused)?;
         super::inside(pass.area, desc).map_err(refused)?;
+        let mut formats = [None; MAX_TARGETS - 1];
         if depth.as_ref().is_some_and(|d| (d.width, d.height) != (desc.width, desc.height)) { return Err(RunError::Target { draw: 0 }); }
+        if pass.others.len() >= MAX_TARGETS { return Err(RunError::Target { draw: 0 }); }
+        for (n, o) in pass.others.iter().enumerate() {
+            if o.image == target || pass.others[..n].iter().any(|p| p.image == o.image) { return Err(RunError::Aliased { draw: 0 }); }
+            let d = images.attachment(o.image).map_err(SubmitError::ImageTarget).map_err(refused)?;
+            if (d.width, d.height) != (desc.width, desc.height) { return Err(RunError::Target { draw: 0 }); }
+            formats[n] = Some(d.format);
+        }
         if pass.draws.len() > MAX_DRAWS { return Err(RunError::Range { draw: MAX_DRAWS }); }
         let samples = pass.samples();
         // What the draws find: depths, and marks.
         let (deep, marks) = if samples == Samples::One { (depth.is_some(), depth.as_ref().is_some_and(|d| d.marks.is_some())) } else { (pass.depth != Load::Keep, pass.stencil != Load::Keep) };
-        if samples != Samples::One && (depth.is_some() || pass.color == Load::Keep) || pass.depth != Load::Keep && !deep || pass.stencil != Load::Keep && !marks { return Err(RunError::Target { draw: 0 }); }
+        if samples != Samples::One && (depth.is_some() || pass.color == Load::Keep || pass.others.iter().any(|o| o.color == Load::Keep)) || pass.depth != Load::Keep && !deep || pass.stencil != Load::Keep && !marks { return Err(RunError::Target { draw: 0 }); }
         if let Load::Clear(z) = pass.depth { if !(0.0..=1.0).contains(&z) { return Err(RunError::Range { draw: 0 }); } }
         for (n, d) in pass.draws.iter().enumerate() {
             check_groups(&d.pipeline.layout, &d.groups, &d.push, n)?;
             let how = &d.pipeline.how;
-            if how.format != desc.format || how.samples != samples || how.depth.is_some() && !deep || how.stencil.is_some() && !marks { return Err(RunError::Target { draw: n }); }
+            if how.format != desc.format || !how.others.iter().map(|o| Some(o.0)).eq(formats[..pass.others.len()].iter().copied()) || how.samples != samples || how.depth.is_some() && !deep || how.stencil.is_some() && !marks { return Err(RunError::Target { draw: n }); }
             if !d.viewport.valid() || d.vertex_buffers.len() != d.pipeline.how.buffers.len() { return Err(RunError::Range { draw: n }); }
             if d.range.start > d.range.end || d.copies.start > d.copies.end || d.range.len() as u64 * d.copies.len().max(1) as u64 > u64::from(MAX_VERTICES) { return Err(RunError::Range { draw: n }); }
         }
@@ -500,7 +517,8 @@ impl SoftwareQueue {
         for (n, d) in pass.draws.iter().enumerate() { canvas.draw(d, n, &mut world, images, buffers, &mut left)?; }
         self.run(|| {
             world.keep(images, buffers);
-            if let Ok((_, to)) = images.color_attachment_mut(target) { canvas.leave(to, depth); }
+            for (n, h) in core::iter::once(target).chain(pass.others.iter().map(|o| o.image)).enumerate() { if let Ok((_, to)) = images.color_attachment_mut(h) { canvas.leave(n, to); } }
+            canvas.leave_depth(depth);
         }).map_err(refused)
     }
 

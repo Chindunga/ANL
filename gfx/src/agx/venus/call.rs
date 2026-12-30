@@ -199,6 +199,8 @@ pub struct Properties {
     pub stage_samplers: u32, pub stage_textures: u32, pub stage_images: u32,
     /// Numbers a vertex shader takes and gives, and a fragment shader takes; and buffers of vertices.
     pub attributes: u32, pub vertex_buffers: u32, pub vertex_gives: u32, pub fragment_takes: u32,
+    /// Colours, buffers and images that a fragment shader writes to, together.
+    pub fragment_gives: u32,
     /// Pixels of a viewport and of what is drawn on.
     pub viewport: [u32; 2], pub frame: [u32; 2],
 }
@@ -230,7 +232,8 @@ pub fn properties_answer(r: &mut Reply) -> Result<Properties, Garbled> {
     // Tessellation and geometry.
     r.skip(8 + 5)?;
     let fragment_takes = r.u32()?;
-    r.skip(3)?;
+    r.skip(2)?;
+    let fragment_gives = r.u32()?;
     let shared_bytes = r.u32()?;
     let three = |r: &mut Reply| -> Result<[u32; 3], Garbled> { r.exactly(3)?; Ok([r.u32()?, r.u32()?, r.u32()?]) };
     let groups = three(r)?;
@@ -245,7 +248,7 @@ pub fn properties_answer(r: &mut Reply) -> Result<Properties, Garbled> {
     // Layers, samples, clipping, points and lines, copies; sparse memory.
     r.skip(5 + 7 + 2 + 4 + 8 + 4 + 6 + 5)?;
     Ok(Properties { version, vendor, device, kind, name, uniform_range, storage_range, push_bytes, allocations, sets, stage_storage, stage_uniform, shared_bytes, groups, group_invocations, group_size,
-        image, stage_samplers, stage_textures, stage_images, attributes, vertex_buffers, vertex_gives, fragment_takes, viewport, frame })
+        image, stage_samplers, stage_textures, stage_images, attributes, vertex_buffers, vertex_gives, fragment_takes, fragment_gives, viewport, frame })
 }
 
 /// The families of queues: what each can do, and how many there are of it. Room for `most`.
@@ -303,6 +306,8 @@ pub fn shareable_answer(r: &mut Reply) -> Result<bool, Garbled> {
 pub const WIDE_INDICES: u32 = 1;
 pub const VERTEX_STORAGE: u32 = 25;
 pub const FRAGMENT_STORAGE: u32 = 26;
+/// Images of colours that a pipeline draws on may differ in what is done to them.
+pub const EACH_ITS_OWN: u32 = 3;
 pub const READ_ANY_FORMAT: u32 = 31;
 pub const WRITE_ANY_FORMAT: u32 = 32;
 /// A device with one queue and these features (a bit for each). `robustBufferAccess`, which every device has, is always among

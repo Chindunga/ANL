@@ -1,5 +1,5 @@
 //! What an app asks of the GPU worker, against the worker's own side of it (`gfx::agx::compute::serve`) on the processor.
-use appkit::gpu::{Area, Attribute, Bound, ColorSpace, Compare, Depth, Draw, Drawing, Error, Filter, Format, Gone, IndexFormat, Kind, Load, Pass, Queue, Said, Sampler, Samples, Stencil, StencilFace, StencilOp, VertexBuffer, VertexFormat, Viewport, What, Wire, Wrap, PART};
+use appkit::gpu::{Area, Attribute, Bound, ColorSpace, Compare, Depth, Draw, Drawing, Error, Filter, Format, Gone, IndexFormat, Kind, Load, Pass, Other, Queue, Said, Sampler, Samples, Stencil, StencilFace, StencilOp, VertexBuffer, VertexFormat, Viewport, What, Wire, Wrap, PART};
 use gfx::agx::compute::{serve::{ipc, serve, Shared}, Limits, Nowhere, Worker};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -209,6 +209,30 @@ fn marks_say_where_is_drawn() {
         let here = (2..6).contains(&x) && (2..6).contains(&y) && !(x < 4 && y < 4);
         assert_eq!(p, if here { [51, 102, 153, 255] } else { [0; 4] }, "at {x}, {y}");
     }
+}
+
+/// One square, and what is missing from its colour to white, in two pictures at once.
+#[test]
+fn a_shader_draws_on_several_images() {
+    let mut q = Queue::new(Line::new(Limits::default()));
+    let how = Drawing { others: vec![(Format::Bgra8, ColorSpace::Encoded)], ..drawing(None) };
+    let p = q.render((shader!("plain.vert"), "main"), (shader!("pair.frag"), "main"), how.clone());
+    let alone = q.render((shader!("plain.vert"), "main"), (shader!("pair.frag"), "main"), drawing(None));
+    let many = q.render((shader!("plain.vert"), "main"), (shader!("pair.frag"), "main"), Drawing { others: [how.others[0]; 4].to_vec(), ..how });
+    let (a, b, small) = (q.image(8, 8, Format::Rgba8), q.image(8, 8, Format::Bgra8), q.image(7, 8, Format::Bgra8));
+    let corners = q.buffer(96, Kind::Vertex);
+    q.write(corners, 0, [[-1.0f32, -1.0], [3.0, -1.0], [-1.0, 3.0]].iter().flat_map(|c| [c[0], c[1], 0.25, 1.0, 0.2, 0.4, 0.6, 1.0]).flat_map(f32::to_le_bytes).collect());
+    let other = Other { image: b, color: Load::Clear([0.0, 0.0, 1.0, 1.0]), space: ColorSpace::Encoded };
+    let d = Draw { vertices: vec![(corners, 0)], ..Draw::new(p, Viewport { x: 0.0, y: 0.0, width: 4.0, height: 8.0, near: 0.0, far: 1.0 }, 0..3) };
+    let pass = Pass { color: Load::Clear([0.0; 4]), others: vec![other], draws: vec![Draw { scissor: Some(area(0, 0, 4, 8)), ..d }], ..Pass::new(a, area(0, 0, 8, 8)) };
+    let good = q.pass(pass.clone());
+    let bad = [vec![], vec![Other { image: a, ..other }], vec![Other { image: small, ..other }], vec![other, other]].map(|others| q.pass(Pass { others, ..pass.clone() }));
+    let (one, two) = (q.download(a, area(3, 5, 2, 1)), q.download(b, area(3, 5, 2, 1)));
+    let s = all(&mut q);
+    assert_eq!(s[1..3], [Said::Refused(What::Pipeline(alone), Error::Parts(Some(1))), Said::Refused(What::Pipeline(many), Error::Limit)]);
+    assert_eq!(s[3], Said::Done(good));
+    assert_eq!(s[4..8], bad.map(|b| Said::Refused(What::Run(b), Error::Wrong)));
+    assert_eq!(s[8..], [Said::Data(one, vec![51, 102, 153, 255, 0, 0, 0, 0]), Said::Data(two, vec![102, 153, 204, 255, 255, 0, 0, 255])]);
 }
 
 /// A square that ends in the middle of pixels: they have half of its colour. The pass has depths of its own, and takes no others.

@@ -22,6 +22,7 @@ const HEAP_BYTES: usize = 12 << 20;
 static FLOW: &[u8] = include_bytes!("../../../gfx/shaders/flow.comp.o.spv");
 static UNTIL: &[u8] = include_bytes!("../../../gfx/shaders/until.comp.o.spv");
 static PLAIN: [&[u8]; 2] = [include_bytes!("../../../gfx/shaders/plain.vert.o.spv"), include_bytes!("../../../gfx/shaders/plain.frag.o.spv")];
+static PAIR: &[u8] = include_bytes!("../../../gfx/shaders/pair.frag.o.spv");
 static FITTING: &[u8] = include_bytes!("../../../gfx/shaders/fitting.frag.o.spv");
 static SHOW: &[u8] = include_bytes!("../../../gfx/shaders/show.frag.o.spv");
 const NUMBERS: usize = 8 * 16 * 8;
@@ -91,7 +92,7 @@ fn picture([first, second, depths, corners, blocks, odd, show, group]: [u32; 8])
     let area = Area::new(0, 0, WIDE as usize, HIGH as usize).unwrap_or_else(|_| exit(1));
     let draw = |pipeline, group, push: Vec<u8>, range| compute::Draw { pipeline, group, push, vertices: alloc::vec![(corners, 0)], indices: None, range, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(WIDE, HIGH), scissor: None, mark: 1 };
     let by = [1.0 / WIDE as f32, -1.0 / HIGH as f32, 0.0, -(HIGH as f32)].iter().flat_map(|f| f.to_le_bytes()).collect();
-    let pass = |target, depth_image, depth, stencil, draws| compute::Pass { target, depth_image, area, color: Load::Clear([0.0, 0.2, 0.4, 1.0]), space: ColorSpace::Encoded, depth, stencil, draws };
+    let pass = |target, depth_image, depth, stencil, draws| compute::Pass { target, depth_image, area, color: Load::Clear([0.0, 0.2, 0.4, 1.0]), space: ColorSpace::Encoded, others: Vec::new(), depth, stencil, draws };
     let two = alloc::vec![draw(blocks, None, alloc::vec![0; 4], 6..246), draw(odd, None, alloc::vec![0; 4], 0..6)];
     [pass(first, Some(depths), Load::Clear(1.0), Load::Clear(4), two), pass(second, None, Load::Keep, Load::Keep, alloc::vec![draw(show, Some(group), by, 0..6)])]
 }
@@ -187,6 +188,37 @@ fn draws(g: &mut Gpu) -> Result<bool, Error> {
     Ok(good)
 }
 
+/// Two pictures at once: what one has of a colour the other has not, also where only a part of a pixel is covered.
+fn several(g: &mut Gpu) -> Result<bool, Error> {
+    use aurora_userland::gpuipc::{BGRA, RGBA};
+    let data = corners();
+    let b = g.buffer(data.len() as u32, Kind::Vertex)?;
+    g.write(b, 0, &data)?;
+    let (one, two) = (g.image(WIDE, HIGH, RGBA)?, g.image(WIDE, HIGH, BGRA)?);
+    let mut good = true;
+    let mut out = [0; 2].map(|_: u8| alloc::vec![0; (WIDE * HIGH * 4) as usize]);
+    for samples in [Samples::One, Samples::Four] {
+        let p = g.render(PLAIN[0], PAIR, &wire::drawing(&Drawing { samples, others: alloc::vec![(Format::Bgra8, ColorSpace::Encoded)], ..drawing(Format::Rgba8) }))?;
+        let mut pass = smooth([one.0, b.0, p.0]);
+        (pass.depth, pass.stencil) = (Load::Keep, Load::Keep);
+        for d in &mut pass.draws { d.push.clear(); }
+        pass.others = alloc::vec![Other { image: two.0, color: Load::Clear([1.0, 0.8, 0.6, 1.0]), space: ColorSpace::Encoded }];
+        g.pass(&wire::pass(&pass))?;
+        for (i, to) in [one, two].into_iter().zip(&mut out) { g.download(i, (0, 0), (WIDE, HIGH), to)?; }
+        // (A half may be rounded either way in each, and a mean once more.)
+        let rest = |a: &[u8], b: &[u8]| (0..3).all(|i| (254..=256).contains(&(u32::from(a[i]) + u32::from(b[2 - i])))) && a[3] == 255 && b[3] == 255;
+        good &= out[0].chunks_exact(4).zip(out[1].chunks_exact(4)).all(|(a, b)| rest(a, b));
+        // (Something is there at all.)
+        good &= out[0].chunks_exact(4).any(|a| a != [0, 51, 102, 255]);
+        pass.others[0].image = one.0;
+        good &= g.pass(&wire::pass(&pass)) == Err(Error::Wrong);
+        g.drop_pipeline(p)?;
+    }
+    for i in [one, two] { g.drop_image(i)?; }
+    g.drop_buffer(b)?;
+    Ok(good)
+}
+
 /// A texture of noise in seven sizes: seen from nearer and further away the right one is there, pixel for pixel.
 fn sizes(g: &mut Gpu) -> Result<bool, Error> {
     use aurora_userland::gpuipc::RGBA;
@@ -210,7 +242,7 @@ fn sizes(g: &mut Gpu) -> Result<bool, Error> {
         let push = [scale / TEXTURE.0 as f32, scale / TEXTURE.1 as f32, 0.0, 0.0].iter().flat_map(|f: &f32| f.to_le_bytes()).collect();
         let area = Area::new(0, 0, WIDE as usize, HIGH as usize).map_err(|_| Error::Wrong)?;
         let draw = compute::Draw { pipeline: p.0, group: Some(group.0), push, vertices: alloc::vec![(b.0, 0)], indices: None, range: 0..6, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(WIDE, HIGH), scissor: None, mark: 0 };
-        g.pass(&wire::pass(&compute::Pass { target: picture.0, depth_image: None, area, color: Load::Clear([0.0; 4]), space: ColorSpace::Encoded, depth: Load::Keep, stencil: Load::Keep, draws: alloc::vec![draw] }))?;
+        g.pass(&wire::pass(&compute::Pass { target: picture.0, depth_image: None, area, color: Load::Clear([0.0; 4]), space: ColorSpace::Encoded, others: Vec::new(), depth: Load::Keep, stencil: Load::Keep, draws: alloc::vec![draw] }))?;
         g.download(picture, (0, 0), (WIDE, HIGH), &mut out)?;
         // (The last ones have a single row, and every place is on it.)
         good &= out.chunks_exact(4).enumerate().all(|(i, c)| {
@@ -382,6 +414,7 @@ fn main() -> i32 {
     let each = |what: &str, r: Result<bool, Error>| { if let Err(e) = r { Line::new().s("gputest: ").s(name(e)).say(); } ok(what, r == Ok(true)); };
     each("a shader leaves what the interpreter makes of it", computes(&mut g));
     each("it draws what the interpreter draws", draws(&mut g));
+    each("two pictures come of one pass", several(&mut g));
     each("a texture is seen in the size that fits", sizes(&mut g));
     each("large buffers go there and come back", carries(&mut g));
     each("what is not there or does not fit is refused", refuses(&mut g));

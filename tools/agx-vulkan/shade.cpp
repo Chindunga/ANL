@@ -152,6 +152,7 @@ int main(int argc, char **argv) try {
     f13.dynamicRendering = VK_TRUE;
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13, {}};
     f2.features.fragmentStoresAndAtomics = VK_TRUE;
+    f2.features.independentBlend = VK_TRUE;
     f2.features.shaderStorageImageReadWithoutFormat = f2.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
     VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f2};
     di.queueCreateInfoCount = 1;
@@ -187,6 +188,9 @@ int main(int argc, char **argv) try {
     VkViewport viewport{};
     VkRect2D scissor{};
     VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    // What is drawn on beside the first image.
+    struct Other { VkFormat format; VkClearColorValue clear; string out; Image image, many; };
+    vector<Other> others;
 
     const VkSamplerAddressMode wraps[] = {VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER};
     auto make_sampler = [&](istream &in) {
@@ -289,6 +293,15 @@ int main(int argc, char **argv) try {
         }
         else if (what == "samples") in >> samples;
         else if (what == "srgb") format = VK_FORMAT_R8G8B8A8_SRGB;
+        else if (what == "other") {
+            uint32_t bgra, light;
+            Other o{};
+            in >> bgra >> light;
+            for (auto &v : o.clear.float32) in >> v;
+            in >> o.out;
+            o.format = bgra ? light ? VK_FORMAT_B8G8R8A8_SRGB : VK_FORMAT_B8G8R8A8_UNORM : light ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+            others.push_back(o);
+        }
         else if (what == "viewport") in >> viewport.x >> viewport.y >> viewport.width >> viewport.height >> viewport.minDepth >> viewport.maxDepth;
         else if (what == "scissor") in >> scissor.offset.x >> scissor.offset.y >> scissor.extent.width >> scissor.extent.height;
         else throw runtime_error("What is " + what);
@@ -392,11 +405,16 @@ int main(int argc, char **argv) try {
         at.dstColorBlendFactor = at.dstAlphaBlendFactor = blend == 3 ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         at.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-        cb.attachmentCount = 1;
-        cb.pAttachments = &at;
+        // (An image that the shader gives nothing for must be left alone: the third of split.frag's.)
+        vector<VkPipelineColorBlendAttachmentState> ats(1 + others.size(), at);
+        if (others.size() == 3) ats[2].colorWriteMask = 0;
+        cb.attachmentCount = uint32_t(ats.size());
+        cb.pAttachments = ats.data();
         VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
-        ri.colorAttachmentCount = 1;
-        ri.pColorAttachmentFormats = &format;
+        vector<VkFormat> formats{format};
+        for (auto &o : others) formats.push_back(o.format);
+        ri.colorAttachmentCount = uint32_t(formats.size());
+        ri.pColorAttachmentFormats = formats.data();
         ri.depthAttachmentFormat = deep;
         if (marked) ri.stencilAttachmentFormat = deep;
         VkGraphicsPipelineCreateInfo p{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, &ri};
@@ -412,12 +430,15 @@ int main(int argc, char **argv) try {
         p.layout = layout;
         VK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &p, nullptr, &pipeline));
         color = make_image(w, h, format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        auto drawn_on = [&](VkFormat f, uint32_t n) {
+            Image i = make_image(w, h, f, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, n);
+            to_layout(c, i, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            return i;
+        };
+        for (auto &o : others) { o.image = drawn_on(o.format, 1); if (samples > 1) o.many = drawn_on(o.format, samples); }
         depth = make_image(w, h, deep, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, samples);
         Image many{};
-        if (samples > 1) {
-            many = make_image(w, h, format, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, samples);
-            to_layout(c, many, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-        }
+        if (samples > 1) many = drawn_on(format, samples);
         to_layout(c, color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         to_layout(c, depth, both, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -440,8 +461,15 @@ int main(int argc, char **argv) try {
         VkRenderingInfo rn{VK_STRUCTURE_TYPE_RENDERING_INFO};
         rn.renderArea.extent = {w, h};
         rn.layerCount = 1;
-        rn.colorAttachmentCount = 1;
-        rn.pColorAttachments = &ca;
+        vector<VkRenderingAttachmentInfo> cas{ca};
+        for (auto &o : others) {
+            ca.imageView = samples > 1 ? o.many.view : o.image.view;
+            if (samples > 1) ca.resolveImageView = o.image.view;
+            ca.clearValue.color = o.clear;
+            cas.push_back(ca);
+        }
+        rn.colorAttachmentCount = uint32_t(cas.size());
+        rn.pColorAttachments = cas.data();
         rn.pDepthAttachment = &da;
         if (marked) rn.pStencilAttachment = &da;
         vkCmdBeginRendering(c, &rn);
@@ -459,6 +487,10 @@ int main(int argc, char **argv) try {
             outs.push_back({b, name});
         };
         out(color, VK_IMAGE_ASPECT_COLOR_BIT, 4, color_out);
+        for (auto &o : others) {
+            to_layout(c, o.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            out(o.image, VK_IMAGE_ASPECT_COLOR_BIT, 4, o.out);
+        }
         // (What is only there while it is drawn nobody reads.)
         if (samples == 1) out(depth, VK_IMAGE_ASPECT_DEPTH_BIT, 4, depth_out);
         if (marked && samples == 1) out(depth, VK_IMAGE_ASPECT_STENCIL_BIT, 1, stencil_out);

@@ -84,14 +84,14 @@ fn marking(m: StencilFace) -> [u32; 4] {
     };
     [op(m.fail), op(m.pass), op(m.depth_fail), compare(m.compare)]
 }
-struct Fixing { buffers: Vec<(u32, bool)>, attributes: Vec<(u32, u32, u32, u32)>, color: bool }
+struct Fixing { buffers: Vec<(u32, bool)>, attributes: Vec<(u32, u32, u32, u32)>, colors: Vec<bool> }
 impl Draws {
     fn fixed(&self, modules: &[call::Module], with_depth: bool) -> Option<Fixed<'_>> {
         let h = &self.how;
         let &[vertex, fragment] = modules else { return None };
         Some(Fixed {
             stages: [(vertex, &self.names[0]), (fragment, &self.names[1])], buffers: &self.fixed.buffers, attributes: &self.fixed.attributes, strip: h.topology == Topology::Strip,
-            cull: match h.cull { Cull::None => 0, Cull::Front => 1, Cull::Back => 2 }, clockwise: h.front == Front::Clockwise, with_depth, color: self.fixed.color,
+            cull: match h.cull { Cull::None => 0, Cull::Front => 1, Cull::Back => 2 }, clockwise: h.front == Front::Clockwise, with_depth, colors: &self.fixed.colors,
             depth: h.depth.map(|d| (compare(d.compare), d.write)), stencil: h.stencil.map(|s| ([marking(s.front), marking(s.back)], s.read.into(), s.write.into())), samples: h.samples.count() as u32,
             // 0: nothing of it, 1: all, 6: as much as the new alpha says, 7: the rest of that.
             blend: match h.blend { ColorBlend::Replace => None, ColorBlend::Over => Some([6, 7, 1, 7]), ColorBlend::Premultiplied => Some([1, 7, 1, 7]), ColorBlend::Add => Some([1, 1, 1, 1]) },
@@ -105,17 +105,23 @@ fn vertex_format(f: VertexFormat) -> u32 {
     }
 }
 
-/// A kind of pass: the format drawn in, and whether the colours are cleared first; if there is a depth image, what it holds, and whether its
+/// The formats of the images of colours; 0: there is none more.
+type Formats = [u32; pipeline::MAX_TARGETS];
+fn listed(all: impl Iterator<Item = u32>) -> Formats { let mut out = Formats::default(); for (to, f) in out.iter_mut().zip(all) { *to = f; } out }
+/// As a pipeline draws on them.
+fn drawn_as(how: &Drawing) -> Formats { listed(core::iter::once((how.format, how.space)).chain(how.others.iter().copied()).map(|(f, s)| format_of(f, s))) }
+/// A kind of pass: the formats drawn in, and whether each one's colours are cleared first; if there is a depth image, what it holds, and whether its
 /// depths and its marks are. `kept`: whether samples are still needed after it.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Way { format: u32, clear: bool, depth: Option<(Holds, bool, bool)>, samples: Samples, kept: bool }
-impl Way { fn clears(&self) -> bool { self.clear || self.depth.is_some_and(|d| d.1 || d.2) } }
+struct Way { formats: Formats, clear: [bool; pipeline::MAX_TARGETS], depth: Option<(Holds, bool, bool)>, samples: Samples, kept: bool }
+impl Way { fn clears(&self) -> bool { self.clear.contains(&true) || self.depth.is_some_and(|d| d.1 || d.2) } }
 /// Things made once and used again.
 #[derive(Default)]
 pub(super) struct Ready { staging: Option<Buffer>, samplers: Vec<(Sampler, call::Sampler)>, passes: Vec<(Way, call::RenderPass)>, frames: Vec<Framed>,
     /// What passes with more than one sample draw on: colours, and depths if they look at them.
     own: Vec<Image> }
-struct Framed { frame: call::Frame, color: call::Image, format: u32, depth: Option<call::Image>, own: Option<call::Image> }
+/// A frame is known by the views of all its images.
+struct Framed { frame: call::Frame, on: Vec<call::View> }
 const MOST_FRAMES: usize = 64;
 /// Images are copied in pieces of so many bytes.
 const STAGING: u64 = 4 << 20;
@@ -137,9 +143,9 @@ impl<'a> Draw<'a> {
         Self { pipeline, group: None, push: &[], vertices: Vec::new(), indices: None, range: vertices, copies: 0..1, base_vertex: 0, viewport, scissor: None, mark: 0 }
     }
 }
-/// Draws on an image, inside `area`. (See [`pipeline::Pass`].)
+/// Draws on an image, inside `area`, and on the `others` beside it. (See [`pipeline::Pass`].)
 #[derive(Clone)]
-pub struct Pass<'a> { pub area: Area, pub color: Load<[f32; 4]>, pub space: ColorSpace, pub depth: Load<f32>, pub stencil: Load<u8>, pub draws: Vec<Draw<'a>> }
+pub struct Pass<'a> { pub area: Area, pub color: Load<[f32; 4]>, pub space: ColorSpace, pub others: Vec<pipeline::Other<&'a Image>>, pub depth: Load<f32>, pub stencil: Load<u8>, pub draws: Vec<Draw<'a>> }
 
 /// Draws that can be one pass of the device: all in one format, and none needs what another writes.
 struct Run { draws: Range<usize>, way: Way }
@@ -163,17 +169,18 @@ impl<H: Host> Device<H> {
         Ok(i)
     }
     /// Images for a pass with more than one sample, as large as the one it draws on: colours, and with them depths and marks if it wants them.
-    fn own(&mut self, size: (u32, u32), format: Format, deep: Option<Holds>, samples: Samples) -> Result<(Image, Option<Image>), Error> {
-        let wants = [Some(Holds::Color(format)), deep];
-        let fits = |i: &Image, h: Holds| (i.0.size, i.0.holds, i.0.samples) == (size, h, samples);
-        if !wants.iter().flatten().all(|h| self.ready.own.iter().any(|i| fits(i, *h))) {
+    /// (In the order they are asked for.)
+    fn own(&mut self, size: (u32, u32), wants: &[Holds], samples: Samples) -> Result<Vec<Image>, Error> {
+        let mut there = self.ready.own.clone();
+        let mut found: Vec<Option<Image>> = wants.iter().map(|h| there.iter().position(|i| (i.0.size, i.0.holds, i.0.samples) == (size, *h, samples)).map(|n| there.swap_remove(n))).collect();
+        if found.iter().any(Option::is_none) {
             // (One set of them is enough: whoever draws two pictures in turn mostly has them of one size.)
-            self.ready.own.retain(|i| wants.iter().flatten().any(|h| fits(i, *h)));
+            self.ready.own = found.iter().flatten().cloned().collect();
+            drop(there);
             self.sweep();
-            for h in wants.into_iter().flatten() { if !self.ready.own.iter().any(|i| fits(i, h)) { let i = self.image_of(size.0, size.1, h, samples, 1)?; self.ready.own.push(i); } }
+            for (to, h) in found.iter_mut().zip(wants).filter(|(to, _)| to.is_none()) { let i = self.image_of(size.0, size.1, *h, samples, 1)?; self.ready.own.push(i.clone()); *to = Some(i); }
         }
-        let find = |h: Holds| self.ready.own.iter().find(|i| fits(i, h)).cloned();
-        Ok((find(Holds::Color(format)).ok_or(Error::Limit)?, deep.and_then(find)))
+        Ok(found.into_iter().flatten().collect())
     }
     /// Whether it is only there for passes with more than one sample.
     pub(super) fn passing(&self, i: &Arc<Picture>) -> bool { self.ready.own.iter().any(|o| Arc::ptr_eq(&o.0, i)) }
@@ -222,7 +229,7 @@ impl<H: Host> Device<H> {
     pub(super) fn forget(&mut self, i: &Picture) {
         let d = self.device;
         let (mut frames, mut gone) = (core::mem::take(&mut self.ready.frames), Vec::new());
-        frames.retain(|f| { let of = f.color == i.image || f.depth == Some(i.image) || f.own == Some(i.image); if of { gone.push(f.frame); } !of });
+        frames.retain(|f| { let of = i.views.iter().any(|v| f.on.contains(v)); if of { gone.push(f.frame); } !of });
         self.ready.frames = frames;
         self.tell(|s| {
             for f in gone { call::destroy_frame(s, d, f); }
@@ -311,12 +318,16 @@ impl<H: Host> Device<H> {
         let fits = |i: &Port| vs.outputs().iter().any(|o| (o.location, o.component) == (i.location, i.component) && (o.count == i.count || o.count > i.count && self.adapter.version >= VERSION_1_3));
         if !fs.inputs().iter().all(fits) { return Err(Error::Unsupported); }
         let fixed = Fixing {
-            buffers: how.buffers.iter().map(|b| (b.stride, b.per_copy)).collect(), color: !fs.outputs().is_empty(),
+            buffers: how.buffers.iter().map(|b| (b.stride, b.per_copy)).collect(), colors: (0..=how.others.len() as u32).map(|n| fs.outputs().iter().any(|o| o.location == n)).collect(),
             attributes: how.buffers.iter().enumerate().flat_map(|(k, b)| b.attributes.iter().map(move |a| (a.location, k as u32, vertex_format(a.format), a.offset))).collect(),
         };
-        if how.stencil.is_some() && !self.adapter.marks { return Err(Error::Unsupported); }
+        let writes = fs.outputs().len() + fs.bindings().iter().filter(|b| matches!(b.resource, Resource::Storage { .. } | Resource::Image { .. })).count();
+        if writes > p.fragment_gives as usize { return Err(Error::Limit); }
+        // (Not every device can leave one image alone while it draws on another.)
+        let alike = fixed.colors.iter().all(|c| *c == fixed.colors[0]);
+        if how.stencil.is_some() && !self.adapter.marks || !alike && self.adapter.features >> call::EACH_ITS_OWN & 1 == 0 { return Err(Error::Unsupported); }
         let deep = deep(&how);
-        let way = Way { format: format_of(how.format, how.space), clear: false, depth: deep.map(|h| (h, false, false)), samples: how.samples, kept: true };
+        let way = Way { formats: drawn_as(&how), clear: Default::default(), depth: deep.map(|h| (h, false, false)), samples: how.samples, kept: true };
         let draws = Draws { how, fixed, names: [vertex.1.into(), fragment.1.into()], others: Default::default() };
         self.build(&[(vertex.0, &vs), (fragment.0, &fs)], call::STAGES_DRAW, wants, Some(draws), |d, modules, layout, draws| {
             let f = draws.and_then(|x| x.fixed(modules, deep.is_some())).ok_or(Error::Unsupported)?;
@@ -332,22 +343,18 @@ impl<H: Host> Device<H> {
     fn render_pass(&mut self, way: Way) -> Result<call::RenderPass, Error> {
         if let Some(p) = self.ready.passes.iter().find(|p| p.0 == way) { return Ok(p.1); }
         let (d, id) = (self.device, call::RenderPass(self.name()));
-        self.done(Until::Called, |s| call::create_render_pass(s, d, (way.format, way.clear), way.depth.map(|(h, z, m)| (depth_format(h), z, (h == Holds::DepthStencil).then_some(m))), way.samples.count() as u32, way.kept, id), call::create_render_pass_answer)?;
+        let colors: Vec<_> = way.formats.into_iter().zip(way.clear).filter(|c| c.0 != 0).collect();
+        self.done(Until::Called, |s| call::create_render_pass(s, d, &colors, way.depth.map(|(h, z, m)| (depth_format(h), z, (h == Holds::DepthStencil).then_some(m))), way.samples.count() as u32, way.kept, id), call::create_render_pass_answer)?;
         self.ready.passes.push((way, id));
         Ok(id)
     }
-    /// (Whatever a pass clears, the images are the same to it.) `own`: what it draws on before it is in `target`.
-    fn frame(&mut self, pass: call::RenderPass, target: &Image, space: ColorSpace, depth: Option<&Image>, own: Option<&Image>) -> Result<call::Frame, Error> {
-        let Holds::Color(f) = target.0.holds else { return Err(Error::Target) };
-        let (format, deep, first) = (format_of(f, space), depth.map(|d| d.0.image), own.map(|o| o.0.image));
-        if let Some(f) = self.ready.frames.iter().find(|f| (f.color, f.format, f.depth, f.own) == (target.0.image, format, deep, first)) { return Ok(f.frame); }
+    /// (Whatever a pass clears, the images are the same to it.) `on`: a view of each image, in the order the pass names them.
+    fn frame(&mut self, pass: call::RenderPass, on: Vec<call::View>, size: (u32, u32)) -> Result<call::Frame, Error> {
+        if let Some(f) = self.ready.frames.iter().find(|f| f.on == on) { return Ok(f.frame); }
         let (d, id) = (self.device, call::Frame(self.name()));
         if self.ready.frames.len() >= MOST_FRAMES { let old = core::mem::take(&mut self.ready.frames); self.tell(|s| for f in old { call::destroy_frame(s, d, f.frame) }); }
-        let mut views = vec![own.unwrap_or(target).view(space)];
-        views.extend(depth.map(|d| d.view(ColorSpace::Encoded)));
-        views.extend(own.map(|_| target.view(space)));
-        self.done(Until::Called, |s| call::create_frame(s, d, pass, &views, target.0.size, id), call::create_frame_answer)?;
-        self.ready.frames.push(Framed { frame: id, color: target.0.image, format, depth: deep, own: first });
+        self.done(Until::Called, |s| call::create_frame(s, d, pass, &on, size, id), call::create_frame_answer)?;
+        self.ready.frames.push(Framed { frame: id, on });
         Ok(id)
     }
 
@@ -355,60 +362,76 @@ impl<H: Host> Device<H> {
     /// when it is done. It is checked whole before anything is drawn.
     pub fn pass(&mut self, pass: &Pass, target: &Image, depth: Option<&Image>) -> Result<(), Error> {
         if self.lost { return Err(Error::Lost); }
-        if !target.is_of(&self.of) || depth.is_some_and(|d| !d.is_of(&self.of)) { return Err(Error::Foreign); }
-        let (Holds::Color(format), 1) = (target.0.holds, target.0.levels) else { return Err(Error::Target) };
-        let (size, frame) = (target.0.size, self.adapter.properties.frame);
+        // The images of colours, the first and those beside it: each with what it begins with, and how that is said.
+        let targets: Vec<_> = core::iter::once((target, pass.color, pass.space)).chain(pass.others.iter().map(|o| (o.image, o.color, o.space))).collect();
+        if targets.iter().any(|t| !t.0.is_of(&self.of)) || depth.is_some_and(|d| !d.is_of(&self.of)) { return Err(Error::Foreign); }
+        let (size, frame, mut needs, mut formats) = (target.0.size, self.adapter.properties.frame, Needed::new(), Vec::new());
+        if targets.len() > pipeline::MAX_TARGETS { return Err(Error::Target); }
+        for (n, (i, ..)) in targets.iter().enumerate() {
+            if targets[..n].iter().any(|t| Arc::ptr_eq(&t.0.0, &i.0)) { return Err(Error::Aliased); }
+            let (Holds::Color(f), 1, true) = (i.0.holds, i.0.levels, i.0.size == size) else { return Err(Error::Target) };
+            formats.push(f);
+            needs.push((i.0.clone(), Arranged::Color));
+        }
         let samples = pass.draws.first().and_then(|d| Some(d.pipeline.drawing()?.samples)).unwrap_or_default();
         let one = samples == Samples::One;
         if depth.is_some_and(|d| matches!(d.0.holds, Holds::Color(_)) || d.0.size != size) || depth.is_none() && pass.depth != Load::Keep && one { return Err(Error::Target); }
         // (A pass with more than one sample has depths and marks of its own, if it says what they begin with.)
-        let has = if one { depth.map(|d| d.0.holds) } else if depth.is_some() || pass.color == Load::Keep { return Err(Error::Target) } else if pass.stencil != Load::Keep { Some(Holds::DepthStencil) } else { (pass.depth != Load::Keep).then_some(Holds::Depth) };
+        let has = if one { depth.map(|d| d.0.holds) } else if depth.is_some() || targets.iter().any(|t| t.1 == Load::Keep) { return Err(Error::Target) } else if pass.stencil != Load::Keep { Some(Holds::DepthStencil) } else { (pass.depth != Load::Keep).then_some(Holds::Depth) };
         if pass.stencil != Load::Keep && has != Some(Holds::DepthStencil) { return Err(Error::Target); }
         if size.0 > frame[0] || size.1 > frame[1] || !self.adapter.draws { return Err(Error::Unsupported); }
         let area = pass.area.bounds();
         if area.2 > size.0 as usize || area.3 > size.1 as usize { return Err(Error::Range); }
         if pass.draws.len() > pipeline::MAX_DRAWS || matches!(pass.depth, Load::Clear(z) if !(0.0..=1.0).contains(&z)) { return Err(Error::Range); }
-        let mut needs = vec![(target.0.clone(), Arranged::Color)];
-        let clears = |space, first: bool| Way { format: format_of(format, space), clear: first && pass.color != Load::Keep, depth: has.map(|h| (h, first && (!one || pass.depth != Load::Keep), first && pass.stencil != Load::Keep)), samples, kept: true };
-        let (mut runs, mut stored) = (vec![Run { draws: 0..0, way: clears(pass.space, true) }], Vec::<(u64, bool)>::new());
+        let own_way = listed(formats.iter().zip(&targets).map(|(f, t)| format_of(*f, t.2)));
+        let mut clear = [false; pipeline::MAX_TARGETS];
+        for (c, t) in clear.iter_mut().zip(&targets) { *c = t.1 != Load::Keep; }
+        let clears = |formats, first: bool| Way { formats, clear: clear.map(|c| first && c), depth: has.map(|h| (h, first && (!one || pass.depth != Load::Keep), first && pass.stencil != Load::Keep)), samples, kept: true };
+        let (mut runs, mut stored) = (vec![Run { draws: 0..0, way: clears(own_way, true) }], Vec::<(u64, bool)>::new());
         for (n, d) in pass.draws.iter().enumerate() {
-            let (b, how) = self.checked(d, format, samples, has, pass)?;
+            let (b, how) = self.checked(d, &formats, samples, has, pass)?;
             let theirs = d.group.map_or(&[][..], |g| &g.0.stored);
             if let Some(g) = d.group { for (i, how) in &g.0.images { need(&mut needs, i, *how)?; } }
-            let own = format_of(format, how.space);
+            let own = drawn_as(how);
             let Some(run) = runs.last_mut() else { continue };
             let waits = theirs.iter().any(|(i, w)| stored.iter().any(|(j, v)| i == j && (*w || *v)));
-            if waits || run.way.format != own {
-                if n == 0 && !run.way.clears() { run.way.format = own; } else { runs.push(Run { draws: n..n, way: clears(how.space, false) }); stored.clear(); }
+            if waits || run.way.formats != own {
+                if n == 0 && !run.way.clears() { run.way.formats = own; } else { runs.push(Run { draws: n..n, way: clears(own, false) }); stored.clear(); }
             }
             stored.extend_from_slice(theirs);
             if let Some(r) = runs.last_mut() { r.draws.end = n + 1; }
             if let Some(h) = has.filter(|_| has != deep(how)) { self.beside(b, h)?; }
         }
         let mut depth = depth.cloned();
-        let mut own = None;
+        let mut own = Vec::new();
         if !one {
-            // The mean is that of the pass's own space, and after the last of them nothing is left.
-            if runs.last().is_some_and(|r| r.way.format != format_of(format, pass.space)) { let n = pass.draws.len(); runs.push(Run { draws: n..n, way: clears(pass.space, false) }); }
+            // The mean is that of the pass's own spaces, and after the last of them nothing is left.
+            if runs.last().is_some_and(|r| r.way.formats != own_way) { let n = pass.draws.len(); runs.push(Run { draws: n..n, way: clears(own_way, false) }); }
             if let Some(r) = runs.last_mut() { r.way.kept = false; }
-            let (colors, deep) = self.own(size, format, has, samples)?;
-            needs.push((colors.0.clone(), Arranged::Color));
-            (own, depth) = (Some(colors), deep);
+            let wants: Vec<_> = formats.iter().map(|f| Holds::Color(*f)).chain(has).collect();
+            own = self.own(size, &wants, samples)?;
+            depth = own.get(formats.len()).cloned();
+            own.truncate(formats.len());
+            for i in &own { needs.push((i.0.clone(), Arranged::Color)); }
         }
         if let Some(d) = &depth { needs.push((d.0.clone(), Arranged::Depth)); }
         let mut ways = Vec::new();
         for r in &runs {
             let p = self.render_pass(r.way)?;
-            let space = if r.way.format == format_of(format, ColorSpace::Srgb) { ColorSpace::Srgb } else { ColorSpace::Encoded };
-            ways.push((p, self.frame(p, target, space, depth.as_ref(), own.as_ref())?));
+            let seen = |i: &Image, n: usize| i.view(if r.way.formats[n] == format_of(formats[n], ColorSpace::Srgb) { ColorSpace::Srgb } else { ColorSpace::Encoded });
+            let on = targets.iter().enumerate().map(|(n, t)| seen(own.get(n).unwrap_or(t.0), n));
+            // (What has samples of its own leaves their mean in the images themselves.)
+            let mean = targets.iter().enumerate().filter(|_| !own.is_empty()).map(|(n, t)| seen(t.0, n));
+            let on = on.chain(depth.iter().map(|d| d.view(ColorSpace::Encoded))).chain(mean).collect();
+            ways.push((p, self.frame(p, on, size)?));
         }
-        let color = match pass.color { Load::Clear(v) => v.map(|v| v.max(0.0).min(1.0)), Load::Keep => [0.0; 4] };
+        let colors: Vec<_> = targets.iter().map(|t| match t.1 { Load::Clear(v) => v.map(|v| v.max(0.0).min(1.0)), Load::Keep => [0.0; 4] }).collect();
         let first = has.map(|_| (match pass.depth { Load::Clear(z) => z, Load::Keep => 1.0 }, match pass.stencil { Load::Clear(m) => m, Load::Keep => 0 }));
         self.work(&needs, |s, c| {
             let mut bound = (0, 0);
             for (k, (r, (p, f))) in runs.iter().zip(&ways).enumerate() {
                 if k > 0 { let all = (call::PIPELINE_ALL, call::ACCESS_ANY); call::barrier(s, c, all, all); }
-                call::begin_pass(s, c, *p, *f, rect(area), color, first);
+                call::begin_pass(s, c, *p, *f, rect(area), &colors, first);
                 for d in &pass.draws[r.draws.clone()] { drawn(s, c, d, area, has, &mut bound); }
                 call::end_pass(s, c);
             }
@@ -416,12 +439,12 @@ impl<H: Host> Device<H> {
     }
 
     /// Everything a draw asks for is there.
-    fn checked<'d>(&self, d: &'d Draw, format: Format, samples: Samples, has: Option<Holds>, pass: &Pass) -> Result<(&'d Arc<Built>, &'d Drawing), Error> {
+    fn checked<'d>(&self, d: &'d Draw, formats: &[Format], samples: Samples, has: Option<Holds>, pass: &Pass) -> Result<(&'d Arc<Built>, &'d Drawing), Error> {
         let b = &d.pipeline.0;
         let Some(x) = &b.draws else { return Err(Error::Unsupported) };
         let mine = |of: &Arc<()>| Arc::ptr_eq(of, &self.of);
         if !mine(&b.of) || d.group.is_some_and(|g| !mine(&g.0.of)) || d.vertices.iter().map(|v| v.0).chain(d.indices.map(|i| i.0)).any(|b| !mine(&b.0.of)) { return Err(Error::Foreign); }
-        if x.how.format != format || x.how.samples != samples || x.how.depth.is_some() && (has.is_none() || samples != Samples::One && pass.depth == Load::Keep) || x.how.stencil.is_some() && has != Some(Holds::DepthStencil) { return Err(Error::Target); }
+        if !core::iter::once(x.how.format).chain(x.how.others.iter().map(|o| o.0)).eq(formats.iter().copied()) || x.how.samples != samples || x.how.depth.is_some() && (has.is_none() || samples != Samples::One && pass.depth == Load::Keep) || x.how.stencil.is_some() && has != Some(Holds::DepthStencil) { return Err(Error::Target); }
         match d.group {
             // (Sets go with every pipeline whose layout is the same.)
             Some(g) => if g.0.with.wants != b.wants || g.0.with.draws.is_none() { return Err(Error::Foreign); },
@@ -457,7 +480,7 @@ impl<H: Host> Device<H> {
         let of = (has == Holds::DepthStencil) as usize;
         let Some(x) = b.draws.as_ref().filter(|x| x.others[of].load(Relaxed) == 0) else { return Ok(()) };
         let f = x.fixed(&b.modules, true).ok_or(Error::Unsupported)?;
-        let id = self.graphics(&f, b.layout, Way { format: format_of(x.how.format, x.how.space), clear: false, depth: Some((has, false, false)), samples: x.how.samples, kept: true })?;
+        let id = self.graphics(&f, b.layout, Way { formats: drawn_as(&x.how), clear: Default::default(), depth: Some((has, false, false)), samples: x.how.samples, kept: true })?;
         x.others[of].store(id.raw(), Relaxed);
         Ok(())
     }

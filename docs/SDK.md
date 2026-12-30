@@ -338,6 +338,10 @@ such a pass have them. It has no `depth_image`: depths and marks are its own and
 16 bytes more for each pixel, up to 48 with depths and marks, of the memory for the app's images (`Error::Limit` where there is not so much).
 On the processor it takes a fifth to a half longer than one with a sample for each pixel. So an app draws like that when the picture stands still.
 
+Several pictures at once: what a shader for pixels gives at `layout(location = 1)`, `2` and `3` goes to the images in `Pass::others`, which are as large
+as the first; the pipeline names the format of each in `Drawing::others`. A shape is drawn once then, and leaves its colour, which way it
+faces and anything else a later pass wants to know about each pixel. In all it is less work than a pass for each picture.
+
 Write `Drawing`, `Draw` and `Pass` with what is different and the rest from `new`: `Pass { draws, ..Pass::new(image, area) }`. Later versions
 may add fields to these three, and an app written like that goes on compiling.
 

@@ -13,7 +13,7 @@ mod any;
 macro_rules! ours { ($($n:literal)*) => { [$(include_bytes!(concat!("../../gfx/shaders/", $n, ".spv")), include_bytes!(concat!("../../gfx/shaders/", $n, ".o.spv")),)*] } }
 static OURS: [&[u8]; 14] = ours!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "until.comp");
 static VERTEX: [&[u8]; 4] = ours!("plain.vert" "world.vert");
-static FRAGMENT: [&[u8]; 16] = ours!("plain.frag" "world.frag" "marks.frag" "show.frag" "slopes.frag" "edges.frag" "levels.frag" "fitting.frag");
+static FRAGMENT: [&[u8]; 20] = ours!("plain.frag" "world.frag" "marks.frag" "show.frag" "slopes.frag" "edges.frag" "levels.frag" "fitting.frag" "split.frag" "pair.frag");
 const LIMITS: Limits = Limits { bytes: 1 << 20, images: 1 << 20, objects: 24, steps: 200_000 };
 
 /// The input, byte by byte; zeros after its end.
@@ -39,6 +39,7 @@ fn drawing(f: &mut From) -> Drawing {
             fail: [StencilOp::Zero, StencilOp::Replace, StencilOp::DecrementClamp][f.byte() as usize % 3], depth_fail: StencilOp::Invert, pass: [StencilOp::IncrementWrap, StencilOp::IncrementClamp, StencilOp::DecrementWrap][f.byte() as usize % 3] }) }),
         blend: [ColorBlend::Replace, ColorBlend::Over, ColorBlend::Add][f.byte() as usize % 3], space, format: if f.byte() < 200 { Format::Rgba8 } else { Format::Bgra8 },
         samples: if f.byte() < 170 { Samples::One } else { Samples::Four },
+        others: (0..f.byte() as usize % 9 / 2).map(|n| (if n == 1 { Format::Bgra8 } else { Format::Rgba8 }, space)).collect(),
     }
 }
 fn viewport(f: &mut From) -> Viewport { let mut v = || f32::from(f.byte()) - 64.0; Viewport { x: v(), y: v(), width: v(), height: v(), near: 0.0, far: 1.0 } }
@@ -104,8 +105,9 @@ fn asked(mut f: From) {
                 };
                 let (target, depth_image) = (of(f.byte()), Some(f.byte()).filter(|b| *b > 100).map(of));
                 let area = Area::new(0, 0, 1 + f.byte() as usize % 32, 1 + f.byte() as usize % 32).unwrap();
+                let others = (0..f.byte() % 7 / 2).map(|n| Other { image: of(f.byte()), color: if n == 2 { Load::Keep } else { Load::Clear([0.25; 4]) }, space: ColorSpace::Srgb }).collect();
                 let draws = (0..f.byte() % 4).map(|_| draw(&mut f)).collect();
-                let mut b = wire::pass(&compute::Pass { target, depth_image, area, color: Load::Clear([0.5; 4]), space: ColorSpace::Encoded, depth: if depth_image.is_some() != (f.byte() > 200) { Load::Clear(1.0) } else { Load::Keep }, stencil: if depth_image.is_some() && f.byte() > 128 || f.byte() > 230 { Load::Clear(3) } else { Load::Keep }, draws });
+                let mut b = wire::pass(&compute::Pass { target, depth_image, area, color: Load::Clear([0.5; 4]), space: ColorSpace::Encoded, others, depth: if depth_image.is_some() != (f.byte() > 200) { Load::Clear(1.0) } else { Load::Keep }, stencil: if depth_image.is_some() && f.byte() > 128 || f.byte() > 230 { Load::Clear(3) } else { Load::Keep }, draws });
                 if f.byte() % 4 == 0 { let at = f.word() as usize % b.len(); b[at] = f.byte(); }
                 m.0[..b.len()].copy_from_slice(&b);
                 q.a = b.len() as u32;
@@ -172,7 +174,8 @@ fn answered(mut f: From) {
             13 => if let (Some(p), Some(x)) = (pipelines.get(i % pipelines.len().max(1)), images.get(b as usize % images.len().max(1))) {
                 let d = Draw { group: groups.last().copied(), vertices: buffers.iter().map(|b| (*b, 0)).collect(), push: vec![op; i], ..Draw::new(*p, Viewport::whole(9, 9), 0..3) };
                 let draws = vec![d; if a > 253 { 9000 } else { a as usize % 5 }];
-                q.pass(Pass { depth_image: images.first().copied().filter(|_| b > 128), stencil: if b > 200 { Load::Clear(b) } else { Load::Keep }, draws, ..Pass::new(*x, Area::new(0, 0, 9, 9).unwrap()) });
+                let others = images.iter().take(b as usize % 6 / 2).map(|i| Other { image: *i, color: Load::Keep, space: ColorSpace::Srgb }).collect();
+                q.pass(Pass { others, depth_image: images.first().copied().filter(|_| b > 128), stencil: if b > 200 { Load::Clear(b) } else { Load::Keep }, draws, ..Pass::new(*x, Area::new(0, 0, 9, 9).unwrap()) });
             },
             _ => for _ in 0..a % 4 { if let Some(s) = q.step() { heard(s, &mut reads, &mut lost); } },
         }

@@ -672,6 +672,11 @@ says) and every invocation 2^22 of them.
   their light where the pass's `space` is `Srgb`, else of the numbers. For the time of the pass a pixel takes 16 bytes more, 32 with depths
   and 48 with marks on a device (32 here); without room for them the pass is refused with `Limit`. A device keeps them for the next pass of that size
   until an image needs the room, and does not write them to memory if it can do without. The mean may differ by one between devices.
+- **Several images at once** (`Drawing::others`, `Pass::others`): what a shader for pixels gives at location 1, 2 and 3 goes to as many more images
+  beside the first, four in all. They are of one size and each is another one; each has its own format, its own space, for what it gives and for
+  what it is cleared to, and with four samples its own mean. Blending, the area and the depth image are the same for all of them. An image that the shader has no colour
+  for stays as it was, and a colour for a place that the pipeline does not have is an error when the pipeline is made (`Output`). On a device that needs
+  `independentBlend`, which every known one has; without it, only pipelines that leave some image alone are refused as unsupported.
 - **Slopes** say how a value changes from one pixel to the next: a line can be as wide far away as it is near. The pixels of such a shader
   are drawn four at a time, two next to two from an even place on, as Vulkan has it; those of the four that are not drawn run for the others to
   compare with, and neither write to memory nor count. All slopes are the finest there are: from the pixel beside, and from the one above or below.
@@ -695,7 +700,7 @@ says) and every invocation 2^22 of them.
 
 ### How it is checked
 
-`scripts/test-agx-shaders.sh` runs 20 jobs, each with the shaders as `glslang` makes them and after `spirv-opt -O`, on the
+`scripts/test-agx-shaders.sh` runs 22 jobs, each with the shaders as `glslang` makes them and after `spirv-opt -O`, on the
 interpreter and on the machine's Vulkan 1.3 device through `tools/agx-vulkan/shade.cpp`, with the validation layers, and
 compares numbers, pixels, depths and marks. `--keep` writes what the device made to `gfx/shaders/expected`, which the host test
 `shaders` compares with where there is no Vulkan. `--compile` makes the SPIR-V anew. With lavapipe (Mesa 25.2.8) all agree.
@@ -719,7 +724,7 @@ and the fuzz target `spirv` change words of these shaders and run what still pas
 
 ### What is open here
 
-- Several colour targets, indirect draws, sizes of a texture that are drawn on. (Samples that one would read in a shader, or keep between passes.)
+- Indirect draws, sizes of a texture that are drawn on, images of more than 8 bits for each colour. (Samples that one would read in a shader, or keep between passes.)
 - Speed. The interpreter is for comparing and for small pictures; the desktop's own drawing does not go through it.
 
 ## A Vulkan device behind messages (Venus) · 2026-12-29
@@ -756,7 +761,7 @@ How it is checked:
 
 - `scripts/test-agx-venus.sh` talks to the real other side, virglrenderer with its render server and lavapipe behind it, with
   Vulkan's validation and synchronization layers on. All 15 jobs of `gfx/tests/shaders/jobs.rs`, plain and optimized,
-  leave what the interpreter leaves, and the rules in `gfx/tests/compute/rules.rs` (clearing, depths, marks with every comparison and operation, four samples, textures, shaders that write, some 60 refusals)
+  leave what the interpreter leaves, and the rules in `gfx/tests/compute/rules.rs` (clearing, depths, marks with every comparison and operation, four samples, several images, textures, shaders that write, some 75 refusals)
   get the answers they get from the processor in the host test `compute`; nonsense in the stream loses the device within its time limit. The layers found three
   faults the results had not shown: a command buffer begun again without a pool that allows it, and buffers, then images, that were not
   declared shareable. The workflow `agx-vulkan.yml` runs it.

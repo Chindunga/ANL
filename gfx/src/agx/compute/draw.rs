@@ -1,6 +1,6 @@
 //! Pictures of a [`Worker`]: images, pipelines that draw, and passes, on a device or on the processor.
 use super::*;
-use crate::agx::{pipeline::{Drawing, IndexFormat, Load, RenderPipeline, Sampler, Samples, Viewport, MAX_SIDE}, render::{Area, ColorSpace}, resources::ImageHandle, state::{ImageBarrier, ImageState}, venus::device::{Given, Holds}, level_pixels, level_size, most_levels, Format, ImageDesc};
+use crate::agx::{pipeline::{Drawing, IndexFormat, Load, Other, RenderPipeline, Sampler, Samples, Viewport, MAX_SIDE}, render::{Area, ColorSpace}, resources::ImageHandle, state::{ImageBarrier, ImageState}, venus::device::{Given, Holds}, level_pixels, level_size, most_levels, Format, ImageDesc};
 use core::ops::Range;
 
 /// Something for a binding, by the numbers of buffers and images.
@@ -20,9 +20,9 @@ pub struct Draw {
     pub range: Range<u32>, pub copies: Range<u32>, pub base_vertex: i32,
     pub viewport: Viewport, pub scissor: Option<Area>, pub mark: u8,
 }
-/// Draws on an image, inside `area`. (See [`pipeline::Pass`].)
+/// Draws on an image, inside `area`, and on the `others` beside it. (See [`pipeline::Pass`].)
 #[derive(Clone, Debug, PartialEq)]
-pub struct Pass { pub target: u32, pub depth_image: Option<u32>, pub area: Area, pub color: Load<[f32; 4]>, pub space: ColorSpace, pub depth: Load<f32>, pub stencil: Load<u8>, pub draws: Vec<Draw> }
+pub struct Pass { pub target: u32, pub depth_image: Option<u32>, pub area: Area, pub color: Load<[f32; 4]>, pub space: ColorSpace, pub others: Vec<Other<u32>>, pub depth: Load<f32>, pub stencil: Load<u8>, pub draws: Vec<Draw> }
 
 /// An image of the processor's.
 pub(super) struct Seen { pixels: Pixels, size: (u32, u32), holds: Holds, levels: u32 }
@@ -226,7 +226,7 @@ impl<H: Host> Worker<H> {
         // What a pass with more than one sample has of its own is memory of images as well, while it lasts.
         let samples = pass.draws.first().map_or(Samples::One, |d| match self.things.get(&d.pipeline) { Some(Thing::Pipeline(Pipeline::There(p))) => p.drawing().map_or(Samples::One, |d| d.samples), Some(Thing::Pipeline(Pipeline::Draws(p))) => p.drawing().samples, _ => Samples::One });
         if samples != Samples::One {
-            let ((w, h), pixel) = (target.size(), 4 + if pass.stencil != Load::Keep { 8 } else if pass.depth != Load::Keep { 4 } else { 0 });
+            let ((w, h), pixel) = (target.size(), 4 + 4 * pass.others.len() as u64 + if pass.stencil != Load::Keep { 8 } else if pass.depth != Load::Keep { 4 } else { 0 });
             if u64::from(w) * u64::from(h) * pixel * samples.count() as u64 > self.limits.images.saturating_sub(self.used_images()) { return Err(Error::Limit); }
         }
         match (target, depth) {
@@ -241,6 +241,8 @@ impl<H: Host> Worker<H> {
         let Place::Device(device) = &mut self.place else { return Err(Error::Unknown) };
         let things = &self.things;
         let buffer = |id: u32| match things.get(&id) { Some(Thing::Buffer(Buffer::There(b))) => Ok(b), _ => Err(Error::Unknown) };
+        let mut others = Vec::new();
+        for o in &pass.others { others.push(Other { image: match things.get(&o.image) { Some(Thing::Image(Image::There(i))) => i, _ => return Err(Error::Unknown) }, color: o.color, space: o.space }); }
         let mut draws = Vec::new();
         for d in &pass.draws {
             let Some(Thing::Pipeline(Pipeline::There(pipeline))) = things.get(&d.pipeline) else { return Err(Error::Unknown) };
@@ -250,7 +252,7 @@ impl<H: Host> Worker<H> {
             let indices = match d.indices { None => None, Some((b, at, f)) => Some((buffer(b)?, u64::from(at), f)) };
             draws.push(device::Draw { pipeline, group, push: &d.push, vertices, indices, range: d.range.clone(), copies: d.copies.clone(), base_vertex: d.base_vertex, viewport: d.viewport, scissor: d.scissor, mark: d.mark });
         }
-        Ok(device.pass(&device::Pass { area: pass.area, color: pass.color, space: pass.space, depth: pass.depth, stencil: pass.stencil, draws }, target, depth)?)
+        Ok(device.pass(&device::Pass { area: pass.area, color: pass.color, space: pass.space, others, depth: pass.depth, stencil: pass.stencil, draws }, target, depth)?)
     }
     fn pass_here(&mut self, pass: &Pass, target: &Arc<Seen>, depth: Option<&Arc<Seen>>) -> Result<(), Error> {
         let Place::Processor(p) = &mut self.place else { return Err(Error::Unknown) };
@@ -258,6 +260,13 @@ impl<H: Host> Worker<H> {
         let buffer = |id: u32, what| match things.get(&id) { Some(Thing::Buffer(Buffer::Here(b))) if b.what == what => Ok(b.handle), Some(Thing::Buffer(_)) => Err(Error::Range), _ => Err(Error::Unknown) };
         let (Pixels::Color(to), 1, mut needs) = (target.pixels, target.levels, Needed::new()) else { return Err(Error::Target) };
         need(&mut needs, target, ImageState::ColorAttachment)?;
+        let mut others = Vec::new();
+        for o in &pass.others {
+            let Some(Thing::Image(Image::Here(i))) = things.get(&o.image) else { return Err(Error::Unknown) };
+            let (Pixels::Color(image), 1) = (i.pixels, i.levels) else { return Err(Error::Target) };
+            need(&mut needs, i, ImageState::ColorAttachment)?;
+            others.push(Other { image, color: o.color, space: o.space });
+        }
         let deep = match depth.map(|d| d.pixels) { None => None, Some(Pixels::Depth(n)) => Some(n), Some(Pixels::Color(_)) => return Err(Error::Target) };
         let mut draws = Vec::new();
         for d in &pass.draws {
@@ -278,7 +287,7 @@ impl<H: Host> Worker<H> {
         }
         p.arrange(&needs)?;
         p.queue.limit_steps(self.steps);
-        let pass = pipeline::Pass { area: pass.area, color: pass.color, space: pass.space, depth: pass.depth, stencil: pass.stencil, draws };
+        let pass = pipeline::Pass { area: pass.area, color: pass.color, space: pass.space, others, depth: pass.depth, stencil: pass.stencil, draws };
         let deep = match deep { None => None, Some(n) => Some(p.depths.get_mut(&n).ok_or(Error::Unknown)?) };
         p.queue.submit_shaded_pass(&pass, &mut p.images, &mut p.buffers, to, deep).map(|_| ()).map_err(run_error)
     }

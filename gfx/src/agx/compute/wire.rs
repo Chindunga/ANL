@@ -47,6 +47,7 @@ const WRAPS: [Wrap; 4] = [Wrap::Edge, Wrap::Repeat, Wrap::Mirror, Wrap::Border];
 
 const STENCIL: u32 = 1;
 const SAMPLES: u32 = 2;
+const OTHERS: u32 = 3;
 
 /// What a pipeline draws. (A number of a vertex that there is not, like `Float(5)`, is not said as it is, but refused either way.)
 pub fn drawing(d: &Drawing) -> Vec<u8> {
@@ -65,6 +66,10 @@ pub fn drawing(d: &Drawing) -> Vec<u8> {
         o.u(s.read.into()); o.u(s.write.into());
     }
     if d.samples != Samples::One { o.u(SAMPLES); o.u(d.samples.count() as u32); }
+    if !d.others.is_empty() {
+        o.u(OTHERS); o.u(d.others.len() as u32);
+        for (f, s) in &d.others { o.u(place(FORMATS, *f)); o.u(place(SPACES, *s)); }
+    }
     o.0
 }
 pub fn read_drawing(b: &[u8]) -> Option<Drawing> {
@@ -73,15 +78,16 @@ pub fn read_drawing(b: &[u8]) -> Option<Drawing> {
     let depth = if i.yes()? { Some(Depth { compare: at(COMPARES, i.u()?)?, write: i.yes()? }) } else { None };
     let buffers = i.list(3, |i| Some(VertexBuffer { stride: i.u()?, per_copy: i.yes()?, attributes: i.list(3, |i| Some(Attribute { location: i.u()?, offset: i.u()?, format: at(NUMBERS, i.u()?)? }))? }))?;
     let marking = |i: &mut In| Some(StencilFace { compare: at(COMPARES, i.u()?)?, fail: at(OPS, i.u()?)?, depth_fail: at(OPS, i.u()?)?, pass: at(OPS, i.u()?)? });
-    let (mut stencil, mut samples) = (None, Samples::One);
+    let (mut stencil, mut samples, mut others) = (None, Samples::One, Vec::new());
     while !i.0.is_empty() {
         match i.u()? {
             STENCIL if stencil.is_none() => stencil = Some(Stencil { front: marking(&mut i)?, back: marking(&mut i)?, read: i.byte()?, write: i.byte()? }),
             SAMPLES if samples == Samples::One && i.u()? == 4 => samples = Samples::Four,
+            OTHERS if others.is_empty() => others = i.list(2, |i| Some((at(FORMATS, i.u()?)?, at(SPACES, i.u()?)?)))?,
             _ => return None,
         }
     }
-    Some(Drawing { buffers, topology, cull, front, depth, stencil, blend, space, format, samples })
+    Some(Drawing { buffers, topology, cull, front, depth, stencil, blend, space, format, others, samples })
 }
 
 pub fn pass(p: &Pass) -> Vec<u8> {
@@ -103,9 +109,17 @@ pub fn pass(p: &Pass) -> Vec<u8> {
         o.0.extend_from_slice(&d.push);
         o.0.resize(o.0.len().next_multiple_of(4), 0);
     }
-    if p.stencil != Load::Keep || p.draws.iter().any(|d| d.mark != 0) {
+    // (Marks, then images beside the first: each only if there is something of it, or of what comes after.)
+    if p.stencil != Load::Keep || p.draws.iter().any(|d| d.mark != 0) || !p.others.is_empty() {
         match p.stencil { Load::Keep => o.u(0), Load::Clear(m) => { o.u(1); o.u(m.into()); } }
         for d in &p.draws { o.u(d.mark.into()); }
+    }
+    if !p.others.is_empty() {
+        o.u(p.others.len() as u32);
+        for t in &p.others {
+            o.u(t.image); o.u(place(SPACES, t.space));
+            match t.color { Load::Keep => o.u(0), Load::Clear(c) => { o.u(1); for v in c { o.f(v); } } }
+        }
     }
     o.0
 }
@@ -114,7 +128,8 @@ fn some(id: u32) -> Option<u32> { (id != 0).then_some(id) }
 pub fn read_pass(b: &[u8]) -> Option<Pass> {
     let mut i = In(b);
     let (target, depth_image, area, space) = (i.u()?, some(i.u()?), i.area()?, at(SPACES, i.u()?)?);
-    let color = if i.yes()? { Load::Clear([i.f()?, i.f()?, i.f()?, i.f()?]) } else { Load::Keep };
+    let color = |i: &mut In| Some(if i.yes()? { Load::Clear([i.f()?, i.f()?, i.f()?, i.f()?]) } else { Load::Keep });
+    let first = color(&mut i)?;
     let depth = if i.yes()? { Load::Clear(i.f()?) } else { Load::Keep };
     let mut draws = i.list(17, |i| {
         let (pipeline, group) = (i.u()?, some(i.u()?));
@@ -133,7 +148,8 @@ pub fn read_pass(b: &[u8]) -> Option<Pass> {
         if i.yes()? { stencil = Load::Clear(i.byte()?); }
         for d in &mut draws { d.mark = i.byte()?; }
     }
-    i.end(Pass { target, depth_image, area, color, space, depth, stencil, draws })
+    let others = if i.0.is_empty() { Vec::new() } else { i.list(3, |i| Some(Other { image: i.u()?, space: at(SPACES, i.u()?)?, color: color(i)? }))? };
+    i.end(Pass { target, depth_image, area, color: first, space, others, depth, stencil, draws })
 }
 
 /// Bytes of one thing of a group.
