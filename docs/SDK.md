@@ -145,7 +145,7 @@ Other behaviour:
 - **Changing the layout (1.4):** `set_rect` moves a control, and `set_visible` hides it from the screen, the keyboard and the screen reader.
 - **Questions (1.4):** `set_about(id, text)` is said before the name of a control by the screen reader: "Replace letter.txt? Cancel, button".
 - **What opens (1.2):** an open menu or choice lies over the other controls and takes every key and click. Escape, Tab or a press beside it closes it.
-- **Focus:** Tab and Shift-Tab move the keyboard focus through every enabled control except labels and images. A press moves it too, except on a menu, so that a menu works on the control in use.
+- **Focus:** Tab and Shift-Tab move the keyboard focus through every enabled control except labels and images. A press moves it too, except on a menu, so that a menu works on the control in use. While another window has the keyboard (`Event::Focus(false)`), the controls show no caret and no ring, what is chosen or marked in them is grey, and an open menu closes; `Ui::focus` stays as it was. High contrast keeps its colours.
 - **Drawing:** `Ui` draws only what changed. The runner submits only those rectangles, under the surface contract (generation, stride, release on return).
 - **Changing content:** `set_text`, `insert`, `set_checked`, `set_items`, `select`, `set_enabled` and `focus` change controls from the app. The read methods are `text`, `checked`, `selected`, `selection`, `selected_text`, `caret` and `focused`.
 
@@ -344,7 +344,7 @@ Several pictures at once: what a shader for pixels gives at `layout(location = 1
 as the first; the pipeline names the format of each in `Drawing::others`. A shape is drawn once then, and leaves its colour, which way it
 faces and anything else a later pass wants to know about each pixel. In all it is less work than a pass for each picture.
 
-How much to draw a shader can say itself: `Draw::counts` names a storage buffer with the numbers of corners and copies, `.run_counted(group, push, (buffer, at))` one with the numbers
+How much to draw a shader can say itself: `Draw::counts` names a storage buffer with the numbers of corners and copies, for one draw or for many that follow each other there, `.run_counted(group, push, (buffer, at))` one with the numbers
 of workgroups. So a first shader looks which of many things are in sight, and only those are drawn, without the app waiting for the answer. The numbers are
 checked like the app's own.
 

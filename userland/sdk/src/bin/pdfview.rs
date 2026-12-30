@@ -172,7 +172,6 @@ static TEXTS: Words = Words { languages: &["de", "fr", "ar", "he"], rows: &[
 
 fn log(s: &str) { Line::new().s("pdfview: ").s(s).say(); }
 fn split(path: &str) -> (&str, &str) { path.rsplit_once('/').map_or(("", path), |(d, n)| (if d.is_empty() { "/" } else { d }, n)) }
-fn rect(a: Area) -> [f32; 4] { [a.x0 as f32, a.y0 as f32, a.x1 as f32, a.y1 as f32] }
 
 impl Viewer {
     /// Where the pages are, in the window.

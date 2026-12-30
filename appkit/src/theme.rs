@@ -38,12 +38,20 @@ impl Theme {
             on_accent: accent_foreground(self.accent), focus: self.accent,
         }
     }
+    /// The colours of a window behind another: what is chosen there is grey. (Not in high contrast, where everything stays as clear as
+    /// it can be.)
+    pub fn palette_behind(&self) -> Palette {
+        let p = self.palette();
+        if self.contrast() { return p; }
+        let grey = gfx::canvas::mix(p.dim, p.bg, 0.4);
+        Palette { accent: grey, on_accent: accent_foreground(grey), focus: grey, ..p }
+    }
     /// A size in pixels at this scale.
     pub fn px(&self, v: f32) -> f32 { v * self.scale as f32 / 100.0 }
 }
 
 /// Select black or white using WCAG relative luminance.
-fn accent_foreground(accent: u32) -> u32 {
+pub(crate) fn accent_foreground(accent: u32) -> u32 {
     fn linear(v: u32) -> f32 {
         let c = v as f32 / 255.0;
         if c <= 0.04045 { c / 12.92 } else {

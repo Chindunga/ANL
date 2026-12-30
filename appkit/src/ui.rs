@@ -148,6 +148,8 @@ pub struct Ui {
     pub(crate) about: Vec<(WidgetId, String)>,
     /// Text areas where Tab is typed.
     tabs: Vec<WidgetId>,
+    /// Another window has the keyboard.
+    behind: bool,
     /// What was typed into fields that show dots.
     pub(crate) secrets: Vec<(WidgetId, String)>,
     /// The scroll bar being dragged: its control, and where in the handle it was taken.
@@ -184,7 +186,7 @@ const AHEAD_MS: u64 = 1000;
 
 impl Ui {
     pub fn new(w: u32, h: u32, theme: Theme) -> Ui {
-        let mut u = Ui { lang: (gfx::intl::LOCALES[1], crate::words::Words::NONE), fixed: Vec::new(), scale: Scale::ONE, shown: Vec::new(), widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), rows: Default::default(), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), secrets: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), counted: 0, ahead: (String::new(), 0), taken: (0, 0), drags: Default::default(), bar: false };
+        let mut u = Ui { lang: (gfx::intl::LOCALES[1], crate::words::Words::NONE), fixed: Vec::new(), scale: Scale::ONE, shown: Vec::new(), widgets: Vec::new(), focus: None, pressed: None, damage: Vec::new(), widths: Widths::new(theme.px(TEXT)), rows: Default::default(), theme, w: w as i32, h: h as i32, goal: None, anchor: None, history: Vec::new(), hidden: Vec::new(), found: None, about: Vec::new(), tabs: Vec::new(), secrets: Vec::new(), drag: None, popup: None, pointed: None, now: 0, presses: (0, 0, 0, 0), counted: 0, ahead: (String::new(), 0), taken: (0, 0), drags: Default::default(), bar: false, behind: false };
         u.invalidate_all();
         u
     }
@@ -216,6 +218,25 @@ impl Ui {
     pub(crate) fn idx(&self, id: WidgetId) -> Option<usize> { self.widgets.iter().position(|w| w.id == id) }
     pub fn widget(&self, id: WidgetId) -> Option<&Widget> { self.idx(id).map(|i| &self.widgets[i]) }
     pub fn widgets(&self) -> &[Widget] { &self.widgets }
+    /// The window has the keyboard now, or another one does. Behind that no caret shows and nothing is in the person's colour: these say
+    /// where the keys go.
+    fn in_front(&mut self, on: bool) {
+        if self.behind == !on { return; }
+        self.behind = !on;
+        if !on { self.close_popup(); }
+        for i in 0..self.widgets.len() {
+            let coloured = match &self.widgets[i].kind {
+                Kind::CheckBox { checked } => *checked,
+                Kind::List { selected, .. } => selected.is_some(),
+                Kind::TextField { .. } | Kind::TextArea { .. } => self.selected_bytes(i).is_some(),
+                _ => false,
+            };
+            if coloured || self.focus == Some(i) { self.touch(i); }
+        }
+    }
+    /// The colours that the controls have now.
+    fn colours(&self) -> crate::theme::Palette { if self.behind { self.theme.palette_behind() } else { self.theme.palette() } }
+
     pub(crate) fn touch(&mut self, i: usize) { let r = self.at(i).grow(3); self.damage.push(r); }
 
     /// Whether the window is laid out from the right, as for a person whose language is written that way (1.22). An app puts its
@@ -415,6 +436,7 @@ impl Ui {
             Event::Menu { x, y } => self.menu_at(x, y, &mut out),
             Event::Over { x, y } => self.over(Some((x, y))),
             Event::Away | Event::DropText { .. } => self.over(None),
+            Event::Focus(on) => self.in_front(on),
             Event::Touch(t) if t.id == 0 => if self.pointed.take() != Some((t.x, t.y, t.phase)) { self.pointer(t.x, t.y, t.phase, &mut out) },
             _ => {}
         }
@@ -713,7 +735,7 @@ impl Ui {
     /// the selection goes on. Returns where the line begins.
     #[allow(clippy::too_many_arguments)]
     fn draw_row(&self, i: usize, (a, b): (usize, usize), cv: &mut Canvas, fonts: &mut Fonts, left: f32, base: f32, (y, h): (i32, i32), fg: gfx::Color) {
-        let (size, pal) = (self.theme.px(TEXT), self.theme.palette());
+        let (size, pal) = (self.theme.px(TEXT), self.colours());
         let Some((text, _)) = text_of(&self.widgets[i].kind) else { return };
         let (row, x) = self.row(i, (a, b));
         let left = left + x;
@@ -734,7 +756,7 @@ impl Ui {
 
     fn draw_widget(&self, i: usize, cv: &mut Canvas, fonts: &mut Fonts) {
         let w = &self.widgets[i];
-        let pal = self.theme.palette();
+        let pal = self.colours();
         let size = self.theme.px(TEXT);
         let (at, flips) = (self.at(i), self.flips(i));
         let (x, y, ww, hh) = (at.x as f32, at.y as f32, at.w as f32, at.h as f32);
@@ -742,7 +764,7 @@ impl Ui {
         let line = |cv: &mut Canvas, fonts: &mut Fonts, (l, r): (f32, f32), base: f32, s: &str, c: gfx::Color| {
             if flips { fonts.draw_right(cv, Face::Regular, size, r, base, s, c, 1.0); } else { fonts.draw(cv, Face::Regular, size, l, base, s, c, 1.0, 0.0); }
         };
-        let focused = self.focus == Some(i);
+        let focused = self.focus == Some(i) && !self.behind;
         let pressed = self.pressed == Some(i);
         let fg = if w.enabled { pal.fg } else { pal.dim };
         let mid = y + hh * 0.5 + size * 0.36;
@@ -798,12 +820,13 @@ impl Ui {
                 let rows = (at.h / row_h).max(1) as usize;
                 let bar = if items.len() > rows { scroll::BAR_W } else { 0 };
                 let (left, right) = if flips { (bar, 0) } else { (0, bar) };
+                let lit = if focused { pal.accent } else { gfx::canvas::mix(pal.field, pal.accent, 0.45) };
                 for (k, item) in items.iter().enumerate().skip(*top).take(rows) {
                     let ry = y + ((k - top) as i32 * row_h) as f32;
                     let sel = *selected == Some(k);
-                    if sel { cv.fill_rect(at.x + 2 + left, ry as i32 + 1, at.w - 4 - bar, row_h - 2, pal.accent, if focused { 1.0 } else { 0.45 }); }
+                    if sel { cv.fill_rect(at.x + 2 + left, ry as i32 + 1, at.w - 4 - bar, row_h - 2, lit, 1.0); }
                     let t = fonts.fit(Face::Regular, size, item, ww - 14.0 - bar as f32, "\u{2026}");
-                    line(cv, fonts, (x + 8.0 + left as f32, x + ww - 8.0 - right as f32), ry + row_h as f32 * 0.5 + size * 0.36, &t, if sel { pal.on_accent } else { fg });
+                    line(cv, fonts, (x + 8.0 + left as f32, x + ww - 8.0 - right as f32), ry + row_h as f32 * 0.5 + size * 0.36, &t, if sel { crate::theme::accent_foreground(lit) } else { fg });
                 }
                 self.draw_bar(i, cv);
             }
@@ -1814,6 +1837,39 @@ pub(crate) mod tests {
             for c in &cv.px { o.extend([(c >> 16) as u8, (c >> 8) as u8, *c as u8]); }
             std::fs::write(f, o).unwrap();
         }
+    }
+
+    /// Behind another window nothing says that the keys go here; back in front all is as it was. Only what changes is drawn.
+    #[test]
+    fn behind_another_window_nothing_is_in_colour() {
+        for dark in [false, true] {
+            let (mut u, mut fonts) = (Ui::new(320, 240, Theme { dark, ..Theme::default() }), fonts());
+            let mut cv = Canvas::new(320, 240, 0);
+            u.text_field(1, Rect::new(10, 10, 300, 28), "");
+            u.set_text(1, "Some words");
+            u.check_box(2, Rect::new(10, 50, 140, 24), "On", true);
+            u.list(3, Rect::new(10, 80, 300, 90), vec!["one".into(), "two".into()]);
+            u.select(3, Some(1));
+            u.label(4, Rect::new(10, 180, 300, 20), "Nothing of this changes");
+            u.focus(Some(1));
+            u.select_text(1, 5, 10);
+            u.draw(&mut cv, &mut fonts, 16);
+            let front = cv.px.clone();
+            let colour = |cv: &Canvas| cv.px.iter().filter(|p| { let c = [**p >> 16 & 255, **p >> 8 & 255, **p & 255]; c.iter().max().unwrap() - c.iter().min().unwrap() > 60 }).count();
+            assert!(colour(&cv) > 1000);
+            u.event(&Event::Focus(true));
+            assert!(!u.needs_draw(), "it had the keyboard already");
+            u.event(&Event::Focus(false));
+            let drawn = u.draw(&mut cv, &mut fonts, 16);
+            assert!(drawn.iter().all(|r| r.3 <= 176) && drawn.len() == 3, "{drawn:?}");
+            assert_eq!(colour(&cv), 0, "dark: {dark}");
+            u.event(&Event::Focus(true));
+            u.draw(&mut cv, &mut fonts, 16);
+            assert!(cv.px == front);
+        }
+        // With high contrast what is chosen stays as clear as it was.
+        let t = Theme { dark: true, accent: gfx::theme::CONTRAST_ACCENT, ..Theme::default() };
+        assert!(t.contrast() && t.palette_behind() == t.palette());
     }
 
     #[test]
