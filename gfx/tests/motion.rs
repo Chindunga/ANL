@@ -512,3 +512,70 @@ fn panels_come_to_their_place() {
         }
     }
 }
+
+/// The knob of a switch slides when it is turned, and only the switch is drawn again on the screen meanwhile. Turned back on its way it goes back
+/// from there. The switch of another page, though it is in the same place, is there at once; and so is every one where nothing moves.
+#[test]
+fn switches_slide() {
+    use aurora_gfx::sysui;
+    for (scale, rtl) in [(100, false), (100, true), (150, false)] {
+        let s = Scale::from_percent(scale).unwrap();
+        let mut p = Someone { who: "alice", question: None };
+        let mut d = begun(Desktop::on_screen_of(s.px(1280), s.px(800), Some(s), fonts(), &mut p, Vec::new(), "08:30".into()));
+        d.locale.rtl = rtl;
+        let mut now = 1000;
+        d.ensure_open(App::Settings, &mut p);
+        let r = d.wins.last().unwrap().r;
+        let page = sysui::settings_page(r);
+        // A point of the window, where it is on the screen.
+        let at = |x: f32, y: f32| (if rtl { r.x + r.w - (x - r.x) } else { x }, y);
+        let press = |d: &mut Desktop, p: &mut Someone, (x, y): (f32, f32)| { d.handle(Event::Pointer { x: x as i32, y: y as i32 }, p); d.handle(Event::Button(true), p); d.handle(Event::Button(false), p); };
+        let tab = sysui::settings_tab(r.w, 2);
+        press(&mut d, &mut p, at(r.x + tab.x + 20.0, r.y + tab.y + tab.h * 0.5));
+        let q = sysui::again_rect(page.w);
+        let there = at(page.x + q.x + q.w - 39.0, page.y + q.y + 23.0);
+        // (The pointer is beside it, so that it covers nothing.)
+        let row = at(page.x + q.x + 30.0, page.y + q.y + 23.0);
+        press(&mut d, &mut p, row);
+        frames(&mut d, &mut now);
+        let wide = d.back().pw;
+        // The switch, in pixels, and where its knob is: the middle of what is white in its middle row, as a part of the way.
+        let px = |v: f32| s.px(v as usize) as usize;
+        let (x0, x1, mid) = (px(there.0 - 23.0), px(there.0 + 23.0), px(there.1));
+        let knob = |f: &[u32]| {
+            let white: Vec<usize> = (x0..x1).filter(|x| [0, 8, 16].iter().all(|s| f[mid * wide + x] >> s & 255 > 250)).collect();
+            assert!(white.len() > px(14.0), "{} pixels of a knob", white.len());
+            let m = (white[0] + white[white.len() - 1]) as f32 * 0.5;
+            let part = (m - x0 as f32 - px(12.0) as f32) / (px(22.0) as f32);
+            if rtl { 1.0 - part } else { part }
+        };
+        let rest = d.back().px.clone();
+        let from = knob(&rest).round();
+        let turn = |d: &mut Desktop, p: &mut Someone, now: &mut u64| { press(d, p, row); frames(d, now) };
+        let all = turn(&mut d, &mut p, &mut now);
+        let ways: Vec<f32> = all.iter().map(|f| (knob(f) - from).abs()).collect();
+        assert!((10..18).contains(&all.len()) && ways[0] < 0.3 && ways[ways.len() - 1] > 0.95 && ways.windows(2).all(|w| w[1] >= w[0] - 0.03), "{scale}, {rtl}: {ways:?}");
+        // The first picture has the light on the row, too; after that nothing but the switch changes.
+        for w in all.windows(2) {
+            let off = (0..w[0].len()).filter(|&i| w[0][i] != w[1][i]).find(|i| !(x0 - 2..x1 + 3).contains(&(i % wide)) || (i / wide).abs_diff(mid) > px(14.0));
+            assert_eq!(off.map(|i| (i % wide, i / wide)), None, "{scale}, {rtl}");
+        }
+        assert!(d.trace.iter().any(|l| l.starts_with("settings: a switch turned in ")), "{:?}", d.trace);
+        // Back, and on its way back again.
+        press(&mut d, &mut p, row);
+        d.render();
+        for _ in 0..3 { now += 16; d.tick(now, &mut p); d.render(); }
+        let half = (knob(&d.back().px) - from).abs();
+        assert!(half > 0.1 && half < 0.9, "{half}");
+        let all = turn(&mut d, &mut p, &mut now);
+        let first = (knob(&all[0]) - from).abs();
+        assert!((first - half).abs() < 0.3 && (knob(all.last().unwrap()) - from).abs() > 0.95, "{first} after {half}");
+        // Another page has a switch near there, too, and nothing of it slides; nor does anything where windows do not move.
+        press(&mut d, &mut p, at(r.x + tab.x + 20.0, r.y + sysui::settings_tab(r.w, 4).y + 10.0));
+        assert_eq!(frames(&mut d, &mut now).len(), 1, "{scale}, {rtl}");
+        press(&mut d, &mut p, at(r.x + tab.x + 20.0, r.y + tab.y + tab.h * 0.5));
+        frames(&mut d, &mut now);
+        d.set_effect("windows", false);
+        assert_eq!(turn(&mut d, &mut p, &mut now).len(), 1, "{scale}, {rtl}");
+    }
+}

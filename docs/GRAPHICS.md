@@ -648,6 +648,11 @@ Next:
      lower, and settle within 240 ms without going past. Clicks count at the place they are on their way to. A panel is drawn as always
      and knows nothing of it: `Canvas::lift` moves what is beneath out of the way, and `land` moves it back together with the panel, so that glass
      and shadow lie on what is really there.
+   - **Switches that slide** (`gfx/src/knobs.rs`): the knob of a switch in Settings goes to the other side within 200 ms, a little longer than
+     high on its way, and the colour comes with it. Each window's canvas remembers the switches that were drawn on it and what each said; when one says something else
+     the next time, it begins where it was. So it slides whoever turned it, also with a command in the Terminal, and turned back on its way it goes back from
+     there. The switches of another page, app or person are there at once. The window is drawn again for each step and only the pixels that differ are presented: the switch.
+     It is for the same computers as windows that move, and the screen reader says the new state at once.
    - **Frame pacing** (`video::pace`): the desktop's frames are presented at most once per refresh: 60 a second, or what the monitor
      says ("What a screen says about itself"). A frame asked for sooner waits for the next one, and the changes made meanwhile go out with it (the
      compositor keeps adding to the damage until it renders). The pointer and video pictures are not held

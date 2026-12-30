@@ -175,7 +175,7 @@ impl Desktop {
         self.again.kept.clear();
         // Nobody needs to know any longer what was open.
         if !on { if let Err(e) = p.keep_windows("") { self.trace.push(format!("windows: the list stays: {}", e)); } }
-        self.mark(App::Settings);
+        self.mark_content(App::Settings);
     }
 
     // ------------------------------------------------------------ opening

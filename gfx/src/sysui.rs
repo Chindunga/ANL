@@ -30,17 +30,26 @@ pub(crate) fn button(cv: &mut Canvas, f: &mut Fonts, r: Rect, label: &str, prima
     if focus { cv.stroke_rrect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, 11.0, 2.0, acc, 1.0); }
 }
 
+/// A switch. Its knob slides when it is turned (see [`crate::knobs`]).
 pub(crate) fn toggle(cv: &mut Canvas, r: Rect, on: bool, dim: bool, acc: Color, pal: &Pal) {
-    let a = if dim { 0.45 } else { 1.0 };
+    let t = cv.knobs.draw((r.x as i32, r.y as i32), on);
+    let part = |off: f32, on: f32| off + (on - off) * t;
+    // On its way it is a little longer than it is high.
+    let (mid, long) = (part(r.x + r.h * 0.5, r.x + r.w - r.h * 0.5), 20.0 * t * (1.0 - t));
+    let knob = |cv: &mut Canvas, edge: f32, c: Color, a: f32| {
+        let q = r.h * 0.5 - edge;
+        if long == 0.0 { cv.fill_circle(mid, r.y + r.h * 0.5, q, c, a) } else { cv.fill_rrect(mid - q - long * 0.5, r.y + edge, 2.0 * q + long, 2.0 * q, q, c, a) }
+    };
     if cv.strong {
-        let (x, knob) = if on { (r.x + r.w - r.h * 0.5, BLACK) } else { (r.x + r.h * 0.5, WHITE) };
-        if on { cv.fill_rrect(r.x, r.y, r.w, r.h, r.h * 0.5, acc, if dim { 0.7 } else { 1.0 }); } else { cv.stroke_rrect(r.x, r.y, r.w, r.h, r.h * 0.5, 1.5, WHITE, 1.0); }
-        cv.fill_circle(x, r.y + r.h * 0.5, r.h * 0.5 - 4.0, knob, if dim { 0.7 } else { 1.0 });
+        let a = if dim { 0.7 } else { 1.0 };
+        if t > 0.0 { cv.fill_rrect(r.x, r.y, r.w, r.h, r.h * 0.5, acc, a * t); }
+        if t < 1.0 { cv.stroke_rrect(r.x, r.y, r.w, r.h, r.h * 0.5, 1.5, WHITE, 1.0); }
+        knob(cv, 4.0, mix(WHITE, BLACK, t), a);
         return;
     }
-    cv.fill_rrect(r.x, r.y, r.w, r.h, r.h * 0.5, if on { mix(acc, BLACK, 0.25) } else { pal.ink3 }, if on { a } else { 0.45 * a });
-    let kx = if on { r.x + r.w - r.h * 0.5 } else { r.x + r.h * 0.5 };
-    cv.fill_circle(kx, r.y + r.h * 0.5, r.h * 0.5 - 3.0, WHITE, a);
+    let a = if dim { 0.45 } else { 1.0 };
+    cv.fill_rrect(r.x, r.y, r.w, r.h, r.h * 0.5, mix(pal.ink3, mix(acc, BLACK, 0.25), t), part(0.45 * a, a));
+    knob(cv, 3.0, WHITE, a);
 }
 
 fn pill(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, text: &str, c: Color, pal: &Pal) -> f32 {

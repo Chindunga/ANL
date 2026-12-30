@@ -96,6 +96,8 @@ pub struct Canvas {
     pub strong: bool,
     /// This is a window behind another: its title bar is quiet, and what is chosen in it is a shade of this colour, which its words have.
     pub away: Option<Color>,
+    /// The switches that were drawn here, some of them on their way to the other side.
+    pub(crate) knobs: crate::knobs::Knobs,
 }
 
 impl Canvas {
@@ -109,7 +111,7 @@ impl Canvas {
     /// So many pixels large. (The last point may lie on its edge.)
     pub fn of_pixels(pw: usize, ph: usize, scale: Scale, c: Color) -> Self {
         let (w, h) = (scale.points(pw), scale.points(ph));
-        Self { w, h, pw, ph, scale, px: vec![c; pw * ph], clip: (0, 0, w, h), pclip: (0, 0, pw, ph), turned: 0, pturned: 0, flat: false, no_shadows: false, strong: false, away: None }
+        Self { w, h, pw, ph, scale, px: vec![c; pw * ph], clip: (0, 0, w, h), pclip: (0, 0, pw, ph), turned: 0, pturned: 0, flat: false, no_shadows: false, strong: false, away: None, knobs: Default::default() }
     }
     pub fn scale(&self) -> Scale { self.scale }
     /// A plain picture of another size, a point for every pixel, whose `px` the caller made fit.
@@ -198,9 +200,10 @@ impl Canvas {
     /// `up` rows are not shown. It is all of the colour `paper`, as that part is; where it stays so, this canvas is left as it was.
     /// (All pixels are where they belong if `x` and `up` are whole pixels, which multiples of 4 are at every scale.)
     pub fn beside(&mut self, x: usize, up: usize, paper: Color, draw: impl FnOnce(&mut Canvas)) {
-        let mut page = Canvas { flat: self.flat, no_shadows: self.no_shadows, strong: self.strong, away: self.away, ..Canvas::of_points(self.wide().saturating_sub(x), self.h + up, self.scale, paper) };
+        let mut page = Canvas { flat: self.flat, no_shadows: self.no_shadows, strong: self.strong, away: self.away, knobs: core::mem::take(&mut self.knobs), ..Canvas::of_points(self.wide().saturating_sub(x), self.h + up, self.scale, paper) };
         page.turn(if self.is_turned() { page.w } else { 0 });
         draw(&mut page);
+        self.knobs = core::mem::take(&mut page.knobs);
         let (left, first) = (if self.is_turned() { 0 } else { self.scale.px(x) }, self.scale.px(up));
         let (x0, y0, x1, y1) = self.pclip;
         for y in y0..y1.min(page.ph.saturating_sub(first)) {

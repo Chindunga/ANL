@@ -67,6 +67,7 @@
 - Files: a copy that went on while somebody else signed in and copied something too was reported as done, whether it was or not.
 - Ctrl+C pressed right after Enter is no longer lost. A long copy or a program went on before.
 - Windows open, close and go to the shelf with a short movement, on computers that draw fast enough. Menus, panels, notes, another desktop, and light and dark fade in and out, panels come a short way to their place, and the icons of the shelf glide to their places. Reduce Motion turns it off, and so does `theme effects windows off`.
+- Switches in Settings slide to the other side when they are turned, instead of jumping there.
 - Find keeps long names, paths and searches inside its panel. They ran out over the desktop before.
 - In Arabic and Hebrew everything runs from the right: the bar, the shelf, menus, panels and the sign-in screen, the system's own windows, and the windows of programs with their controls, menus, lists, scroll bars and the file dialog (SDK 1.22).
 - The light of Caps Lock on the keyboard shows whether it is on, on every keyboard that is connected (USB and PS/2). It stayed dark before.

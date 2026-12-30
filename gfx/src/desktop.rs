@@ -2325,6 +2325,7 @@ impl Desktop {
         }
         if let Some(t) = self.motion_wake() { soon(t); }
         if let Some(t) = self.fade_wake() { soon(t); }
+        if let Some(t) = self.knob_wake() { soon(t); }
         if let Some(t) = self.glance_wake() { soon(t); }
         if let Some(t) = self.shelf_wake() { soon(t); }
         if let Some(s) = &self.switcher { soon(s.2); }
@@ -2460,6 +2461,7 @@ impl Desktop {
         if self.glance_follow(p) { r = Redraw::Full; }
         self.previews_tick(p);
         if self.fade_tick() { r = Redraw::Full; }
+        if self.knob_tick() { r = Redraw::Full; }
         if self.shelf_tick(p) { r = Redraw::Full; }
         if let Some(l) = self.locked.as_mut() {
             if l.issued.is_some() && now_ms >= l.issued_until {
@@ -4762,6 +4764,7 @@ impl Desktop {
             return;
         }
         let sign = self.sign_of(self.wins[i].app);
+        let switches = (self.wins[i].app == App::Settings).then(|| (self.switches_of(), self.moves_windows().then_some(self.now)));
         let Desktop { wins, fonts, term, files, notes, settings, soft, player, user, admin, home, accent, .. } = self;
         let win = &mut wins[i];
         let (bw, bh) = (win.r.w as usize, win.r.h as usize);
@@ -4775,6 +4778,8 @@ impl Desktop {
         cv.px.fill(0);
         (cv.strong, cv.away, win.front) = (strong, away, front);
         cv.turn(if turned { bw } else { 0 });
+        let slid = cv.knobs.moving();
+        if let Some((of, now)) = switches { cv.knobs.begin(&of, now); }
         match win.app {
             App::Terminal => apps::terminal(cv, fonts, term, *accent),
             App::Files => apps::files(cv, fonts, files, user, *admin, home, *accent, &pal),
@@ -4793,6 +4798,26 @@ impl Desktop {
         if let Some(r) = ring { Self::focus_outline(cv, r, 10.0); }
         win.dirty = false;
         win.gen = win.gen.wrapping_add(1);
+        if slid && !cv.knobs.moving() { self.trace.push(format!("settings: a switch turned in {} step(s)", cv.knobs.steps())); }
+    }
+    /// Whose switches show in Settings, and on which page: others in the same places are not the same.
+    fn switches_of(&self) -> String {
+        let s = &self.settings;
+        let app = if s.page == 1 { s.perms.rows.get(s.perms.sel).map_or("", |r| &r.name) } else { "" };
+        format!("{} {} {}", s.page, self.user, app)
+    }
+    fn knob_tick(&mut self) -> bool {
+        let Some(i) = self.idx(App::Settings) else { return false };
+        let win = &mut self.wins[i];
+        let Some(k) = win.body.as_mut().map(|b| &mut b.knobs).filter(|k| k.moving()) else { return false };
+        if win.min || self.locked.is_some() { k.stop(); win.dirty = true; return false; }
+        k.tick(self.now);
+        self.mark_content(App::Settings);
+        true
+    }
+    fn knob_wake(&self) -> Option<u64> {
+        let k = &self.wins[self.idx(App::Settings)?].body.as_ref()?.knobs;
+        k.moving().then(|| if k.begun() { self.now + FRAME_MS } else { 0 })
     }
 
     /// Renders what changed, then has the compositor build the desktop layer: wallpaper, windows bottom to top,

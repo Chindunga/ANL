@@ -268,11 +268,11 @@ impl Compositor {
     pub fn present(&mut self, r: Region) { self.damage.add(r); self.marks = self.marks.wrapping_add(1); }
     /// Present `r` too, without counting a change (the pointer, a toast touched by other damage).
     pub fn also(&mut self, r: Region) { self.damage.add(r); }
-    /// Present the whole screen (without counting a change).
-    #[track_caller]
     /// Only a GPU layer moved or changed (`desktop.rs`, `Lift`): a frame is wanted, but nothing of the desktop
     /// layer is damaged.
     pub fn layer_moved(&mut self) { self.marks = self.marks.wrapping_add(1); self.layer_frame = true; }
+    /// Present the whole screen (without counting a change).
+    #[track_caller]
     pub fn present_full(&mut self) { self.whole_at(); self.damage.add_full(); }
     pub fn marks(&self) -> u32 { self.marks }
     /// After an entry point that asked for a frame: if it recorded no change, the change was untracked.

@@ -15,6 +15,7 @@ pub mod edid;
 pub mod enlarge;
 pub mod icons;
 pub mod keys;
+mod knobs;
 pub mod lock;
 pub mod menubar;
 pub mod paper;
