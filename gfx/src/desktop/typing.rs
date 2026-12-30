@@ -70,7 +70,7 @@ impl Desktop {
         if self.typing.told.is_none() { return; }
         let r = self.typing_note();
         self.comp.back.fill_rrect(r.x, r.y, r.w, r.h, 16.0, BLACK, 0.80);
-        self.fonts.draw_centered(&mut self.comp.back, Face::Semibold, 15.0, r.x + r.w * 0.5, r.y + 31.5, self.typing.keys.now().label(), WHITE, 1.0);
+        self.fonts.draw_in(&mut self.comp.back, Face::Semibold, 15.0, (r.x, r.w), r.y + 31.5, self.typing.keys.now().label(), WHITE, 1.0);
     }
 
     /// The signs' right edge: on the bar, or on the sign-in screen.

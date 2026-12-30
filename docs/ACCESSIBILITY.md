@@ -197,7 +197,7 @@ Settings > Accessibility, or `a11y` in the Terminal:
 | Setting | Values | Effect |
 | --- | --- | --- |
 | Screen reader | on, off | Captions and `reader:` lines. |
-| Text size | 100, 115, 130, 150, 200% | Every glyph is scaled (`Fonts::set_scale`). |
+| Text size | 100, 115, 130, 150, 200% | What is there to be read, in the Terminal, Notes and a quick look, grows as far, and its lines move apart. Words on buttons, in rows and title bars grow to 150% (`Fonts::set_scale`, `Fonts::reading`). |
 | Magnifier | off, 2x, 3x, 4x | The same as `a11y zoom <1..4>` and the keys below. |
 | High contrast | on, off | White on black, a yellow accent, nothing shows through, and an outline around every window, card and control (`gfx/src/surface.rs`). Words have at least 7 to 1 against what they are on; in the other looks 4.5 to 1 (test `legible`). Programs are told to use dark mode, and `Theme::contrast` tells them this one. |
 | Reduce motion | reduce, full | Turns animations off. |
@@ -250,7 +250,9 @@ its caret is (`SURF_ACCESS` in [SYSCALLS.md](SYSCALLS.md)) gets its field or win
 Not yet: text drawn anew at the larger size (it is the finished picture that is enlarged), a lens or docked view, and
 extended displays.
 
-**Text size limits.** Built-in windows keep their fixed layouts, so at 150% and 200% long labels can be clipped. Only the glyphs grow, not the rows and buttons around them.
+**Text size limits.** Built-in windows keep their layouts, so words on controls stop growing at 150%; a word that would not fit on its button is written as large as fits, and
+long names end with three dots earlier. The questions for permission and admin rights grow with their letters. `gfx/tests/apart.rs` goes through every window at each size and fails when
+two words are over each other or one is cut off. For larger controls, choose the size of everything (Settings > Appearance).
 
 ## Locales and message catalogs
 

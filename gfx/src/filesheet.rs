@@ -138,9 +138,9 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
     let (cancel, go) = buttons(w, h);
     let main = if s.ask.deletes() { ROSE } else { accent };
     cv.raised(cancel.x, cancel.y, cancel.w, cancel.h, 10.0, 0.10);
-    f.draw_centered(cv, Face::Semibold, T_BODY, cancel.x + cancel.w * 0.5, cancel.y + 23.0, tr("Cancel"), ON_GLASS, 1.0);
+    f.draw_in(cv, Face::Semibold, T_BODY, (cancel.x, cancel.w), cancel.y + 23.0, tr("Cancel"), ON_GLASS, 1.0);
     let ink = cv.accented(go.x, go.y, go.w, go.h, 10.0, main, 0.38);
-    f.draw_centered(cv, Face::Semibold, T_BODY, go.x + go.w * 0.5, go.y + 23.0, s.go(), ink, 1.0);
+    f.draw_in(cv, Face::Semibold, T_BODY, (go.x, go.w), go.y + 23.0, s.go(), ink, 1.0);
     for (r, stop) in [(cancel, Stop::Cancel), (go, Stop::Go)] { if s.at == stop { cv.stroke_rrect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, 12.0, 2.0, WHITE, 0.75); } }
 }
 

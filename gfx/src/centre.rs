@@ -143,7 +143,7 @@ pub fn buttons(cv: &mut Canvas, f: &mut Fonts, r: Rect, labels: &[&str], accent:
         let b = button_rect(r, labels, k);
         cv.raised_row(b.x, b.y, b.w, b.h, 12.0, k == 0, accent, 0.9, 0.16);
         let t = f.fit(Face::Semibold, T_SMALL, l, b.w - 14.0, "\u{2026}");
-        f.draw_centered(cv, Face::Semibold, T_SMALL, b.x + b.w * 0.5, b.y + 16.5, &t, if k == 0 { BLACK } else { ON_GLASS }, 1.0);
+        f.draw_in(cv, Face::Semibold, T_SMALL, (b.x, b.w), b.y + 16.5, &t, if k == 0 { BLACK } else { ON_GLASS }, 1.0);
     }
 }
 impl Note { pub fn labels(&self) -> Vec<&str> { self.acts.iter().map(|a| a.label()).collect() } }
@@ -189,10 +189,10 @@ fn rows(cv: &mut Canvas, f: &mut Fonts, c: &Centre, accent: Color, w: f32) {
     let k = clear_rect(w);
     cv.raised(k.x, k.y, k.w, k.h, 13.0, 0.10);
     let clear = f.fit(Face::Semibold, T_SMALL, tr("Clear"), k.w - 8.0, "\u{2026}");
-    f.draw_centered(cv, Face::Semibold, T_SMALL, k.x + k.w * 0.5, k.y + 17.5, &clear, ON_GLASS, 1.0);
+    f.draw_in(cv, Face::Semibold, T_SMALL, (k.x, k.w), k.y + 17.5, &clear, ON_GLASS, 1.0);
     if c.notes.is_empty() {
-        f.draw_centered(cv, Face::Regular, T_BODY, p.x + p.w * 0.5, p.y + 58.0 + 2.0 * ROW_H, tr("No notifications"), ON_GLASS_DIM, 1.0);
-        if c.dnd { f.draw_centered(cv, Face::Regular, T_SMALL, p.x + p.w * 0.5, p.y + 80.0 + 2.0 * ROW_H, tr("Do Not Disturb keeps new ones quiet; warnings still show"), ON_GLASS_DIM, 0.9); }
+        f.draw_in(cv, Face::Regular, T_BODY, (p.x, p.w), p.y + 58.0 + 2.0 * ROW_H, tr("No notifications"), ON_GLASS_DIM, 1.0);
+        if c.dnd { f.draw_in(cv, Face::Regular, T_SMALL, (p.x, p.w), p.y + 80.0 + 2.0 * ROW_H, tr("Do Not Disturb keeps new ones quiet; warnings still show"), ON_GLASS_DIM, 0.9); }
         return;
     }
     for (i, n) in c.notes.iter().skip(c.top).take(PANEL_ROWS).enumerate() {
@@ -213,7 +213,7 @@ fn rows(cv: &mut Canvas, f: &mut Fonts, c: &Centre, accent: Color, w: f32) {
     if c.notes.len() > PANEL_ROWS {
         let below = c.notes.len().saturating_sub(c.top + PANEL_ROWS);
         let t = match (c.top, below) { (0, n) => format!("{} older", n), (n, 0) => format!("{} newer", n), (a, b) => format!("{} newer \u{b7} {} older", a, b) };
-        f.draw_centered(cv, Face::Regular, T_LABEL, p.x + p.w * 0.5, p.y + p.h - 4.0, &t, ON_GLASS_DIM, 1.0);
+        f.draw_in(cv, Face::Regular, T_LABEL, (p.x, p.w), p.y + p.h - 4.0, &t, ON_GLASS_DIM, 1.0);
     }
 }
 

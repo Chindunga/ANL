@@ -3567,7 +3567,7 @@ impl Desktop {
                 if down == self.button { return Redraw::None; }
                 self.button = down;
                 if !down { return Redraw::None; }
-                let l = sysui::elevation_layout(self.w as f32, self.h as f32);
+                let l = sysui::elevation_layout(self.w as f32, self.h as f32, self.fonts.scale);
                 let (x, y) = self.over_at();
                 if l.cancel.contains(x, y) { self.elevate_answer(false, p) }
                 else if l.allow.contains(x, y) { self.elevate_answer(true, p) }
@@ -3596,7 +3596,7 @@ impl Desktop {
                 if down == self.button { return Redraw::None; }
                 self.button = down;
                 if !down { return Redraw::None; }
-                let l = sysui::prompt_layout(self.w as f32, self.h as f32);
+                let l = sysui::prompt_layout(self.w as f32, self.h as f32, self.fonts.scale);
                 let (x, y) = self.over_at();
                 if l.deny.contains(x, y) { self.prompt_answer(Answer::Deny, p) }
                 else if l.once.contains(x, y) { self.prompt_answer(Answer::Once, p) }
@@ -4292,13 +4292,13 @@ impl Desktop {
             root = root.child(self.over_node(f));
         }
         if let Some((req, f)) = &self.prompt {
-            let g = sysui::prompt_layout(wf, hf);
+            let g = sysui::prompt_layout(wf, hf, self.fonts.scale);
             let mut d = Node::new(Role::Dialog, tf("{} asks for {}", &[&crate::theme::said(&req.app), &tr(apppkg::Perms(req.perm).title())]), g.card).value(said(&req.what)).states(OWN_VALUE);
             for (i, (name, r)) in sysui::PROMPT_BUTTONS.iter().zip([g.deny, g.once, g.always]).enumerate() { d = d.child(Node::new(Role::Button, tr(name), r).pos(i, 3).states(if i == *f { FOCUSED } else { 0 })); }
             root = root.child(self.over_node(d));
         }
         if let Some(e) = &self.elevate {
-            let g = sysui::elevation_layout(wf, hf);
+            let g = sysui::elevation_layout(wf, hf, self.fonts.scale);
             let mut d = Node::new(Role::Dialog, tf("{} needs administrator rights", &[&e.req.program]), g.card).value(e.req.reason.clone()).states(OWN_VALUE)
                 .child(Node::new(Role::TextField, tr("Admin PIN or password"), g.field).value(secret_value(e.pin.chars().count())).states(FOCUSED))
                 .child(Node::new(Role::Button, tr("Don't allow"), g.cancel)).child(Node::new(Role::Button, tr("Allow"), g.allow));
@@ -5312,7 +5312,7 @@ impl Desktop {
         self.comp.back.stroke_rrect(r.x, r.y, r.w, r.h, 12.0, 1.5, if self.access.contrast { crate::theme::CONTRAST_ACCENT } else { WHITE }, 0.6);
         let mut text = self.caption.clone();
         while self.fonts.measure(crate::text::Face::Semibold, 17.0, &text, 0.0) > r.w - 32.0 && text.chars().count() > 4 { text.pop(); }
-        self.fonts.draw_centered(&mut self.comp.back, crate::text::Face::Semibold, 17.0, r.x + r.w * 0.5, r.y + 26.0, &text, WHITE, 1.0);
+        self.fonts.draw_in(&mut self.comp.back, crate::text::Face::Semibold, 17.0, (r.x, r.w), r.y + 26.0, &text, WHITE, 1.0);
     }
 
     /// Where the pointer is, in pixels. (It goes from pixel to pixel, also where a point has several.)

@@ -145,14 +145,14 @@ impl Desktop {
     /// Breaks its text into lines for the room there is.
     fn glance_flow(&mut self) {
         let r = room(place(self.w as f32, self.h as f32));
-        let now = (r.w, self.fonts.scale);
+        let now = (r.w, self.fonts.reading(|f| f.scale));
         let Some(g) = self.glance.as_mut() else { return };
         let (face, size) = g.letters();
         if let Body::Text { text, lines, for_room } = &mut g.body {
             if *for_room == now { return; }
-            (*lines, *for_room) = (self.fonts.wrap(face, size, text, r.w - 2.0 * MARGIN - 8.0), now);
+            (*lines, *for_room) = (self.fonts.reading(|f| f.wrap(face, size, text, r.w - 2.0 * MARGIN - 8.0)), now);
         }
-        g.top = g.top.min(g.last(r, self.fonts.scale));
+        g.top = g.top.min(g.last(r, now.1));
     }
 
     /// The picture that was asked for, `w` x `h` pixels of one that is `of` in its file, or why there is none.
@@ -198,7 +198,7 @@ impl Desktop {
     pub(super) fn glance_event(&mut self, ev: Event, p: &mut dyn Provider) -> Option<Redraw> {
         self.glance.as_ref()?;
         let panel = place(self.w as f32, self.h as f32);
-        let size = self.fonts.scale;
+        let size = self.fonts.reading(|f| f.scale);
         let page = |g: &Look| ((room(panel).h / (size * if g.is_code() { CODE_LINE } else { 22.0 })) as isize - 2).max(1);
         match ev {
             Event::Pointer { x, y } => { self.cursor = self.onto_outputs(x, y); return Some(Redraw::Cursor); }
@@ -230,7 +230,7 @@ impl Desktop {
     fn glance_scroll(&mut self, by: isize) -> Redraw {
         let r = room(place(self.w as f32, self.h as f32));
         let Some(g) = self.glance.as_mut() else { return Redraw::None };
-        let to = g.top.saturating_add_signed(by).min(g.last(r, self.fonts.scale));
+        let to = g.top.saturating_add_signed(by).min(g.last(r, self.fonts.reading(|f| f.scale)));
         if to == g.top { return Redraw::None; }
         g.top = to;
         self.glance_changed();
@@ -272,7 +272,7 @@ impl Desktop {
         cv.line(cx - 4.0, cy + 4.0, cx + 4.0, cy - 4.0, 1.7, ON_GLASS, 0.9);
         let b = open_at(p);
         let ink = cv.accented(b.x, b.y, b.w, b.h, 10.0, self.accent, 0.38);
-        f.draw_centered(cv, Face::Semibold, T_BODY, b.x + b.w * 0.5, b.y + 22.0, tr("Open"), ink, 1.0);
+        f.draw_in(cv, Face::Semibold, T_BODY, (b.x, b.w), b.y + 22.0, tr("Open"), ink, 1.0);
         // (One by one: each is a text of its own, with its own direction.)
         let mut x = p.x + 22.0;
         for (i, t) in g.facts(&when).iter().enumerate() {
@@ -289,16 +289,18 @@ impl Desktop {
                 cv.card(r.x, r.y, r.w, r.h, 10.0, &pal);
                 let was = cv.clip();
                 cv.set_clip(Some((r.x as usize, r.y as usize + 1, (r.x + r.w) as usize, (r.y + r.h) as usize - 1)));
-                let (s, shown) = (f.scale, lines.len());
-                let last = g.last(r, s);
-                if g.is_code() {
-                    cv.upright(r.x, r.w, |cv, x| for (i, l) in lines.iter().skip(g.top).enumerate() {
-                        let y = r.y + 10.0 + (14.0 + i as f32 * CODE_LINE) * s;
-                        if y > r.y + r.h - 4.0 { break; }
-                        f.draw(cv, Face::Mono, T_MONO, x + MARGIN, y, l, pal.ink2, 1.0, 0.0);
-                    });
-                } else { apps::written(cv, f, lines, g.top, r, r.y + 28.0 * s, self.accent, &pal); }
-                apps::draw_handle(cv, apps::bar_handle(Rect::new(r.x + r.w - 12.0, r.y + 8.0, 6.0, r.h - 16.0), shown as f32, (shown - last) as f32, g.top as f32), pal.ink3);
+                f.reading(|f| {
+                    let (s, shown) = (f.scale, lines.len());
+                    let last = g.last(r, s);
+                    if g.is_code() {
+                        cv.upright(r.x, r.w, |cv, x| for (i, l) in lines.iter().skip(g.top).enumerate() {
+                            let y = r.y + 10.0 + (14.0 + i as f32 * CODE_LINE) * s;
+                            if y > r.y + r.h - 4.0 { break; }
+                            f.draw(cv, Face::Mono, T_MONO, x + MARGIN, y, l, pal.ink2, 1.0, 0.0);
+                        });
+                    } else { apps::written(cv, f, lines, g.top, r, r.y + 28.0 * s, self.accent, &pal); }
+                    apps::draw_handle(cv, apps::bar_handle(Rect::new(r.x + r.w - 12.0, r.y + 8.0, 6.0, r.h - 16.0), shown as f32, (shown - last) as f32, g.top as f32), pal.ink3);
+                });
                 cv.set_clip(Some(was));
             }
             _ => {

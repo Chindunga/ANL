@@ -319,13 +319,13 @@ pub(crate) fn keys_signs(cv: &mut Canvas, f: &mut Fonts, right: f32, y: f32, (la
     if let Some(l) = layout {
         let r = keys_rect(right, y);
         cv.stroke_rrect(r.x, r.y, r.w, r.h, 4.5, 1.0, ON_GLASS, 0.6);
-        f.draw_centered(cv, Face::Semibold, 10.5, r.x + r.w * 0.5, y + 4.0, l.sign(), ON_GLASS, 1.0);
+        f.draw_in(cv, Face::Semibold, 10.5, (r.x, r.w), y + 4.0, l.sign(), ON_GLASS, 1.0);
         right = r.x - 6.0;
     }
     if caps {
         let r = keys_rect(right, y);
         cv.fill_rrect(r.x, r.y, r.w, r.h, 4.5, ON_GLASS, 0.92);
-        f.draw_centered(cv, Face::Semibold, 9.5, r.x + r.w * 0.5, y + 3.6, "CAPS", INK, 1.0);
+        f.draw_in(cv, Face::Semibold, 9.5, (r.x, r.w), y + 3.6, "CAPS", INK, 1.0);
     }
 }
 /// The account avatar at the right end of the bar (click to lock the screen).
@@ -363,7 +363,7 @@ pub fn bar_animated(cv: &mut Canvas, f: &mut Fonts, b: &BarInfo, w: f32, net_vis
     let base = cy + 4.5;
     icons::aurora_mark(cv, x + 20.0, cy, 9.0);
     f.draw(cv, Face::Semibold, T_BODY, BAR_NAME_X, base, b.app, ON_GLASS, 1.0, 0.0);
-    for (_, r, name) in b.menus { f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, base, name, ON_GLASS, 0.82); }
+    for (_, r, name) in b.menus { f.draw_in(cv, Face::Regular, T_BODY, (r.x, r.w), base, name, ON_GLASS, 0.82); }
     f.draw_centered(cv, Face::Semibold, T_BODY, w * 0.5, base, b.clock, ON_GLASS, 1.0);
     if b.unread {
         let half = f.measure(Face::Semibold, T_BODY, b.clock, 0.0) * 0.5;
@@ -814,14 +814,14 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &Blurr
         // Names and paths of any length end before that.
         let room = bx - 12.0 - (px + 68.0);
         let name = f.fit(Face::Semibold, 14.0, &e.name, room, "…");
-        f.draw(cv, Face::Semibold, 14.0, px + 68.0, ry + 21.0, &name, WHITE, 1.0, 0.0);
+        f.draw(cv, Face::Semibold, 14.0, px + 68.0, ry + 21.0 - f.apart(), &name, WHITE, 1.0, 0.0);
         let sub = match e.kind {
             Kind::App => String::from(tr("Application")),
             Kind::Setting => String::from(tr("Settings")),
             _ => tilde(&e.path, v.user),
         };
         let sub = f.fit(Face::Regular, 12.0, &sub, room, "…");
-        f.draw(cv, Face::Regular, 12.0, px + 68.0, ry + 38.0, &sub, ON_GLASS_DIM, 1.0, 0.0);
+        f.draw(cv, Face::Regular, 12.0, px + 68.0, ry + 38.0 + f.apart(), &sub, ON_GLASS_DIM, 1.0, 0.0);
         cv.fill_rrect(bx, ry + 13.0, bw, 22.0, 11.0, bc, 0.20);
         f.draw(cv, Face::Semibold, 11.0, bx + 9.0, ry + 28.0, badge, mix(bc, WHITE, 0.45), 1.0, 0.0);
         ry += 52.0;

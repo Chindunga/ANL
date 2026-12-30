@@ -168,7 +168,7 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
     let button = |cv: &mut Canvas, f: &mut Fonts, r: Rect, name: &str, on: bool| {
         let quiet = Pal { card: pal.hover, ..*pal };
         let ink = cv.choice(r.x, r.y, r.w, r.h, 10.0, on, acc, 0.30, pal.ink3, if cv.strong { pal } else { &quiet });
-        f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + r.h * 0.5 + 4.5, name, ink, 1.0);
+        f.draw_in(cv, Face::Semibold, T_BODY, (r.x, r.w), r.y + r.h * 0.5 + 4.5, name, ink, 1.0);
     };
     f.draw(cv, Face::Semibold, T_SECTION, 24.0, TOP + 12.0, page_name(PAGE), pal.ink, 1.0, 0.0);
     if s.rows.is_empty() {

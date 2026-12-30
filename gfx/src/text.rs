@@ -47,6 +47,9 @@ struct Fallback { script: Script, data: &'static [u8], font: Option<Font> }
 /// face is `FB + i` and `code` a glyph id.
 const FB: u8 = 16;
 
+/// Words on buttons, in rows and in title bars grow so far and no further. What a person reads grows on.
+pub const CONTROLS_MOST: f32 = 1.5;
+
 /// The second font of a face: not there, not needed yet, or unpacked.
 enum More { No, Packed(&'static [u8]), Font(Font) }
 
@@ -55,15 +58,19 @@ pub struct Fonts {
     more: [More; 3],
     fallbacks: Vec<Fallback>,
     cache: BTreeMap<(u8, u32, u32), (Metrics, Vec<u8>)>,
-    /// Text size multiplier (1.0 = as designed).
+    /// Text size multiplier (1.0 = as designed), as it is now: that of the words on controls, which have only so much room
+    /// ([`CONTROLS_MOST`]), or within [`Fonts::reading`] the one that was chosen (`chosen`).
     pub scale: f32,
+    chosen: f32,
+    reading: bool,
     /// For the tests: how all that was written since this was set stands out.
     pub written: Option<Vec<Written>>,
 }
 
-/// Words as they were written: their colour, and that of what they are on (the average of it).
+/// Words as they were written: their colour, and that of what they are on (the average of it); where they are, in points
+/// (left, the top of the capitals, right, the foot of a `g`), on which canvas, and how far that let them go to the right.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Written { pub text: String, pub size: f32, pub ink: Color, pub ground: Color }
+pub struct Written { pub text: String, pub size: f32, pub ink: Color, pub ground: Color, pub at: (f32, f32, f32, f32), pub on: usize, pub room: f32 }
 
 /// One glyph placed on a line: its cache key and pen position (x from the start, y up from the baseline).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -166,7 +173,7 @@ fn mirror(ch: char) -> char {
 impl Fonts {
     pub fn new(regular: &[u8], semibold: &[u8], mono: &[u8]) -> Self {
         let load = |b: &[u8]| Font::from_bytes(b, FontSettings::default()).expect("font");
-        Self { faces: alloc::vec![load(regular), load(semibold), load(mono)], more: [const { More::No }; 3], fallbacks: Vec::new(), cache: BTreeMap::new(), scale: 1.0, written: None }
+        Self { faces: alloc::vec![load(regular), load(semibold), load(mono)], more: [const { More::No }; 3], fallbacks: Vec::new(), cache: BTreeMap::new(), scale: 1.0, chosen: 1.0, reading: false, written: None }
     }
 
     /// Gives the font for a script the faces lack. It is not read before a character of it is asked for: that takes time and
@@ -196,8 +203,21 @@ impl Fonts {
     /// Sets the text scale (clamped to 1.0..=2.0) and drops the glyph cache.
     pub fn set_scale(&mut self, s: f32) {
         let s = s.clamp(1.0, 2.0);
-        if (s - self.scale).abs() > f32::EPSILON { self.scale = s; self.cache.clear(); }
+        if (s - self.chosen).abs() > f32::EPSILON { (self.chosen, self.scale) = (s, s.min(CONTROLS_MOST)); self.cache.clear(); }
     }
+    /// For what is there to be read, in the Terminal and in documents: letters in the size that was chosen, `scale`, by which
+    /// whoever draws them makes the lines higher.
+    pub fn reading<R>(&mut self, draw: impl FnOnce(&mut Fonts) -> R) -> R {
+        let was = (self.scale, self.reading);
+        (self.scale, self.reading) = (self.chosen, true);
+        let r = draw(self);
+        (self.scale, self.reading) = was;
+        r
+    }
+    /// Two lines that belong together, a name and what is said of it, go so far apart from their middle when letters are larger.
+    pub fn apart(&self) -> f32 { 5.0 * (self.scale - 1.0).max(0.0) }
+    /// So much lower do larger letters stand on a control: their middle stays where it is.
+    fn lower(&self, size: f32) -> f32 { if self.reading { 0.0 } else { size * 0.36 * (self.scale - 1.0) } }
 
     /// Glyphs in the cache.
     pub fn cached(&self) -> usize { self.cache.len() }
@@ -464,7 +484,9 @@ impl Fonts {
         if n == 0 || s.trim().is_empty() { return; }
         let ground = sum.iter().fold(0, |c, v| c << 8 | (v / n) as u32);
         let ink = crate::canvas::mix(ground, c, a.clamp(0.0, 1.0));
-        if let Some(v) = &mut self.written { v.push(Written { text: s.into(), size, ink, ground }); }
+        let tall = self.sz(size);
+        let (at, room) = ((x, baseline - tall * 0.72, x + w, baseline + tall * 0.2), cx1 as f32 / k);
+        if let Some(v) = &mut self.written { v.push(Written { text: s.into(), size, ink, ground, at, on: cv.px.as_ptr() as usize, room }); }
     }
 
     /// Draws `s` with its baseline at `baseline`. Returns the advance.
@@ -478,6 +500,7 @@ impl Fonts {
             return cv.upright(x, w, |cv, x| self.draw(cv, f, size, x, baseline, s, c, a, tracking));
         }
         let (c, a) = if cv.strong { (crate::surface::legible(c, a), 1.0) } else { (c, a) };
+        let baseline = baseline + self.lower(size);
         if self.written.is_some() { let w = self.measure(f, size, s, tracking); self.note(cv, s, size, (x, baseline, w), c, a); }
         self.room();
         if self.simple(f, s) {
@@ -499,6 +522,7 @@ impl Fonts {
     /// [`Fonts::draw`] for a line of a paragraph whose direction is known: what [`Fonts::cells`] says is where it is.
     pub fn draw_line(&mut self, cv: &mut Canvas, f: Face, size: f32, x: f32, baseline: f32, s: &str, right: bool, c: Color) {
         let (glyphs, w) = self.set(f, size, s, 0.0, Some(right), None);
+        let baseline = baseline + self.lower(size);
         let (points, size, c) = (size, self.sz(size), if cv.strong { crate::surface::legible(c, 1.0) } else { c });
         cv.upright(x, w, |cv, x| {
             if self.written.is_some() { self.note(cv, s, points, (x, baseline, w), c, 1.0); }
@@ -510,6 +534,30 @@ impl Fonts {
                          s: &str, c: Color, a: f32) {
         let w = self.measure(f, size, s, 0.0);
         self.draw(cv, f, size, cx - w * 0.5, baseline, s, c, a, 0.0);
+    }
+
+    /// How large letters have to be for each of these words to stay on its button (`(words, how wide)`): all alike, `size` if they do.
+    pub fn alike<'a>(&mut self, f: Face, size: f32, words: impl IntoIterator<Item = (&'a str, f32)>) -> f32 {
+        words.into_iter().fold(size, |s, (t, w)| s.min(size * (w - 8.0) / self.measure(f, size, t, 0.0).max(1.0)))
+    }
+    /// Draws with letters as large as `fits` allows: in the size that was chosen, or a smaller one, down to three fifths of that
+    /// they are made in. For what has to show whole, whatever is in it.
+    pub fn largest<R>(&mut self, fits: impl Fn(&mut Fonts) -> bool, draw: impl FnOnce(&mut Fonts) -> R) -> R {
+        let was = self.scale;
+        while self.scale > 0.6 && !fits(self) { self.scale = (self.scale - 0.1).max(0.6); }
+        let r = draw(self);
+        self.scale = was;
+        r
+    }
+
+    /// The words on a button that is from `x` on `w` wide, in its middle. Enlarged letters are only so large that they stay on it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_in(&mut self, cv: &mut Canvas, f: Face, size: f32, (x, w): (f32, f32), baseline: f32, s: &str, c: Color, a: f32) {
+        let was = self.scale;
+        let wide = self.measure(f, size, s, 0.0);
+        if wide > w - 8.0 { self.scale = (was * (w - 8.0) / wide).clamp(1.0, was); }
+        self.draw_centered(cv, f, size, x + w * 0.5, baseline, s, c, a);
+        self.scale = was;
     }
 
     pub fn draw_right(&mut self, cv: &mut Canvas, f: Face, size: f32, right: f32, baseline: f32,
@@ -777,8 +825,40 @@ mod tests {
         f.set_scale(1.5);
         let b = f.measure(Face::Regular, 13.0, "Settings", 0.0);
         assert!((b / a - 1.5).abs() < 0.05);
+        // On controls they grow so far; what is read, as far as was chosen, and then all is as before.
         f.set_scale(9.0);
-        assert_eq!(f.scale, 2.0);
+        assert_eq!(f.scale, 1.5);
+        assert_eq!(f.measure(Face::Regular, 13.0, "Settings", 0.0), b);
+        let c = f.reading(|f| { assert_eq!(f.scale, 2.0); f.measure(Face::Regular, 13.0, "Settings", 0.0) });
+        assert!((c / a - 2.0).abs() < 0.05);
+        assert_eq!(f.scale, 1.5);
+    }
+
+    /// Words on a button grow until they fill it.
+    #[test] fn words_stay_on_their_button() {
+        let mut f = fonts();
+        f.written = Some(Vec::new());
+        let mut cv = Canvas::new(200, 40, 0);
+        let own = f.measure(Face::Semibold, 14.0, "Restart", 0.0);
+        f.set_scale(1.5);
+        for w in [200.0, own * 1.2 + 8.0, own - 10.0] { f.draw_in(&mut cv, Face::Semibold, 14.0, (0.0, w), 25.0, "Restart", 0xFFFFFF, 1.0); }
+        let wide: Vec<f32> = f.written.take().unwrap().iter().map(|w| w.at.2 - w.at.0).collect();
+        assert!((wide[0] - own * 1.5).abs() < 2.0 && (wide[1] - own * 1.2).abs() < 2.0 && (wide[2] - own).abs() < 1.0, "{own}: {wide:?}");
+        assert_eq!(f.scale, 1.5);
+    }
+
+    /// Larger letters keep their middle on a control: as much is added above as below.
+    #[test] fn larger_letters_stay_in_the_middle() {
+        let rows = |s: f32| {
+            let mut f = fonts();
+            f.set_scale(s);
+            let mut cv = Canvas::new(80, 60, 0);
+            f.draw(&mut cv, Face::Regular, 14.0, 4.0, 35.0, "H", 0xFFFFFF, 1.0, 0.0);
+            let lit: Vec<usize> = (0..60).filter(|y| cv.px[y * 80..(y + 1) * 80].iter().any(|p| *p != 0)).collect();
+            (lit[0] as f32, *lit.last().unwrap() as f32)
+        };
+        let ((a, b), (c, d)) = (rows(1.0), rows(1.5));
+        assert!(d - c > (b - a) * 1.4 && ((a + b) - (c + d)).abs() <= 2.0, "{a} to {b}, then {c} to {d}");
     }
 
     #[test] fn random_text_never_panics() {

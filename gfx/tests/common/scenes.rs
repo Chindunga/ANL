@@ -2,39 +2,49 @@
 //! A desktop with everything over its windows that there is, one after the other, from the left and from the right.
 use aurora_gfx::a11y::{Node, Role};
 use aurora_gfx::provider::{ElevateReq, Machine, PromptReq};
-use aurora_gfx::{chrome, Desktop, Event, Key};
+use aurora_gfx::task_manager::{Layout, View};
+use aurora_gfx::text::Written;
+use aurora_gfx::{chrome, sysui, App, Desktop, Event, Key};
 use crate::common::fonts;
 use crate::full::Full;
 
 pub const W: f32 = 1280.0;
 
-pub struct One { pub d: Desktop, pub p: Full }
+/// `words`: all that was written, for every time the screen was drawn.
+pub struct One { pub d: Desktop, pub p: Full, pub words: Vec<Vec<Written>> }
 impl One {
     pub fn new(right: bool, scene: Scene) -> One { One::looking(right, "light", None, scene) }
     /// `look`: `light`, `dark` or `contrast`. `scale`: how many percent of the pixels.
-    pub fn looking(right: bool, look: &str, scale: Option<u32>, scene: Scene) -> One {
+    pub fn looking(right: bool, look: &str, scale: Option<u32>, scene: Scene) -> One { One::with(right, look, scale, 100, scene) }
+    /// `text`: how large the letters are, in percent.
+    pub fn with(right: bool, look: &str, scale: Option<u32>, text: u32, scene: Scene) -> One {
         let mut p = Full::default();
         let s = scale.and_then(aurora_gfx::scale::Scale::from_percent).unwrap_or(aurora_gfx::scale::Scale::ONE);
         let mut d = Desktop::on_screen_of(s.px(W as usize), s.px(800), Some(s), fonts(), &mut p, Vec::new(), "08:30".into());
         d.fonts.written = Some(Vec::new());
         if look == "contrast" { d.access_command("contrast", "on"); } else { d.set_theme(look == "dark"); }
+        if text != 100 { d.access_command("text", &text.to_string()); }
         d.locale.rtl = right;
         d.set_machine(Machine { volume: Some((30, false)), battery: Some((60, false)), ..Machine::default() });
         d.tick(1000, &mut p);
-        d.render();
-        let mut one = One { d, p };
+        let mut one = One { d, p, words: Vec::new() };
+        one.draw();
         scene(&mut one);
-        one.d.render();
+        one.draw();
         one.d.trace.clear();
         one.p.asked.clear();
         one
     }
-    pub fn key(&mut self, k: Key) { self.d.handle(Event::Key(k), &mut self.p); self.d.render(); }
+    fn draw(&mut self) {
+        self.d.render();
+        if let Some(w) = &mut self.d.fonts.written { let w = core::mem::take(w); if !w.is_empty() { self.words.push(w); } }
+    }
+    pub fn key(&mut self, k: Key) { self.d.handle(Event::Key(k), &mut self.p); self.draw(); }
     pub fn press(&mut self, x: f32, y: f32) {
         self.d.handle(Event::Pointer { x: x as i32, y: y as i32 }, &mut self.p);
         self.d.handle(Event::Button(true), &mut self.p);
         self.d.handle(Event::Button(false), &mut self.p);
-        self.d.render();
+        self.draw();
     }
     /// A press at a place given as for a desktop from the left.
     pub fn press_over(&mut self, x: f32, y: f32) { self.press(if self.d.locale.rtl { W - 1.0 - x.floor() } else { x.floor() }, y) }
@@ -89,3 +99,39 @@ pub fn title(o: &One, n: usize) -> (f32, f32) {
     let b = v[n - 1].bounds;
     (b.x + b.w * 0.5, b.y + b.h * 0.5)
 }
+
+/// Presses a control of a window.
+pub fn control(o: &mut One, app: App, b: aurora_gfx::desktop::Rect) {
+    let b = o.d.control_place(app, b).unwrap();
+    o.press(b.x + b.w * 0.5, b.y + b.h * 0.5);
+}
+
+/// The windows of the system, page by page.
+pub const WINDOWS: [(&str, Scene); 8] = [
+    ("a list", |o| {
+        let w = o.d.wins.iter().find(|w| w.app == App::Files).unwrap().r.w;
+        control(o, App::Files, aurora_gfx::filelist::view_buttons(w).unwrap()[1]);
+        assert!(o.d.files.view.rows);
+        o.key(Key::Down);
+    }),
+    ("settings", |o| {
+        o.d.ensure_open(App::Settings, &mut o.p);
+        let w = o.d.wins.iter().find(|w| w.app == App::Settings).unwrap().r.w;
+        for k in 0..sysui::SETTINGS_PAGES.len() { control(o, App::Settings, sysui::settings_tab(w, k)); }
+    }),
+    ("software", |o| { o.d.ensure_open(App::Software, &mut o.p); for k in 0..3 { control(o, App::Software, sysui::soft_tab(k)); } }),
+    ("tasks", |o| {
+        o.d.ensure_open(App::TaskManager, &mut o.p);
+        let r = o.d.wins.iter().find(|w| w.app == App::TaskManager).unwrap().r;
+        for v in View::ALL { control(o, App::TaskManager, Layout::new(r.w, r.h, v != View::Performance).tabs(v)); }
+    }),
+    ("notes", |o| { o.d.open_file("/home/alice/letter.txt", &mut o.p); }),
+    ("a quick look", |o| {
+        o.key(Key::Down); o.key(Key::Char(' '));
+        assert!(o.d.trace.iter().any(|l| l.contains("a quick look at")), "{:?}", o.d.trace);
+        // Everything in the folder, one after the other.
+        for _ in 0..8 { o.key(Key::Right); }
+    }),
+    ("the keys", |o| { o.d.handle(Event::Key(Key::ToggleFind), &mut o.p); }),
+    ("player", |o| { o.d.ensure_open(App::Player, &mut o.p); }),
+];

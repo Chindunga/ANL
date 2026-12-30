@@ -266,7 +266,7 @@ impl Desktop {
         let p = m.panel;
         let text = self.fonts.fit(Face::Semibold, 13.0, m.text, p.w - 16.0, "\u{2026}");
         self.comp.back.fill_rrect(p.x, p.y, p.w, p.h, 10.0, BLACK, 0.88);
-        self.fonts.draw_centered(&mut self.comp.back, Face::Semibold, 13.0, p.x + p.w * 0.5, p.y + 25.0, &text, WHITE, 1.0);
+        self.fonts.draw_in(&mut self.comp.back, Face::Semibold, 13.0, (p.x, p.w), p.y + 25.0, &text, WHITE, 1.0);
     }
 
     /// For the screen reader: what the keys do, and after each step where the window is or how large.

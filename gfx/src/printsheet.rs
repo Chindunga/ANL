@@ -285,9 +285,9 @@ pub fn panel(cv: &mut Canvas, f: &mut Fonts, s: &Sheet, accent: Color, w: f32, h
     let (cancel, print) = buttons(w, h);
     let can = !s.printers.is_empty();
     cv.raised(cancel.x, cancel.y, cancel.w, cancel.h, 10.0, 0.10);
-    f.draw_centered(cv, Face::Semibold, T_BODY, cancel.x + cancel.w * 0.5, cancel.y + 23.0, tr("Cancel"), ON_GLASS, 1.0);
+    f.draw_in(cv, Face::Semibold, T_BODY, (cancel.x, cancel.w), cancel.y + 23.0, tr("Cancel"), ON_GLASS, 1.0);
     let ink = if can { cv.accented(print.x, print.y, print.w, print.h, 10.0, accent, 0.38) } else { cv.raised(print.x, print.y, print.w, print.h, 10.0, 0.05); ON_GLASS_DIM };
-    f.draw_centered(cv, Face::Semibold, T_BODY, print.x + print.w * 0.5, print.y + 23.0, tr("Print"), ink, 1.0);
+    f.draw_in(cv, Face::Semibold, T_BODY, (print.x, print.w), print.y + 23.0, tr("Print"), ink, 1.0);
     for (at, r) in [(At::Cancel, cancel), (At::Print, print)] { if s.at == at { cv.stroke_rrect(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, 12.0, 1.5, ON_GLASS, 0.9); } }
 }
 
@@ -299,7 +299,7 @@ pub fn edit_button(w: f32) -> Rect { let r = title_button(w); Rect::new(r.x - r.
 pub fn draw_edit_button(cv: &mut Canvas, f: &mut Fonts, w: f32, pal: &Pal) { title_bar_button(cv, f, edit_button(w), tr("Edit"), pal) }
 fn title_bar_button(cv: &mut Canvas, f: &mut Fonts, r: Rect, name: &str, pal: &Pal) {
     if cv.strong { cv.raised(r.x, r.y, r.w, r.h, 9.0, 0.07); } else { cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, pal.ink, 0.07); }
-    f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 17.5, name, pal.ink2, 1.0);
+    f.draw_in(cv, Face::Semibold, T_BODY, (r.x, r.w), r.y + 17.5, name, pal.ink2, 1.0);
 }
 
 #[cfg(test)]

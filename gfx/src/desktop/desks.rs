@@ -79,7 +79,7 @@ impl Desktop {
             let on = i == self.desk;
             cv.fill_rrect(r.x + 23.0 + i as f32 * 38.0, r.y + 18.0, 30.0, 20.0, 4.0, if on { self.accent } else { WHITE }, if on { 1.0 } else { 0.28 });
         }
-        self.fonts.draw_centered(cv, Face::Semibold, 14.0, r.x + r.w * 0.5, r.y + 63.0, tr(NAMES[self.desk as usize]), WHITE, 1.0);
+        self.fonts.draw_in(cv, Face::Semibold, 14.0, (r.x, r.w), r.y + 63.0, tr(NAMES[self.desk as usize]), WHITE, 1.0);
     }
 
     pub(super) fn desk_node(&self) -> Option<crate::a11y::Node> {

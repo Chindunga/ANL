@@ -191,12 +191,15 @@ fn wrap_mono(line: &str, cols: usize) -> Vec<String> {
     chars.chunks(cols).map(|c| c.iter().collect()).collect()
 }
 
+/// How high a row of the Terminal is, with letters as they are made.
 const TERM_LINE: f32 = 18.0;
 
 /// How many characters fit in a row of a Terminal window `w` x `h`, how wide one is, and how many rows show.
 fn term_grid(f: &mut Fonts, w: f32, h: f32) -> (usize, f32, usize) {
-    let adv = f.measure(Face::Mono, T_MONO, "M", 0.0).max(1.0);
-    (((w - 36.0) / adv) as usize, adv, ((h - TITLE_H - 22.0) / TERM_LINE) as usize)
+    f.reading(|f| {
+        let adv = f.measure(Face::Mono, T_MONO, "M", 0.0).max(1.0);
+        (((w - 36.0) / adv) as usize, adv, ((h - TITLE_H - 22.0) / (TERM_LINE * f.scale)) as usize)
+    })
 }
 
 /// All rows the Terminal has in a window `w` x `h`, the command line's included, and how many show.
@@ -212,10 +215,15 @@ struct TermRow { mark: char, text: String, line: u64, from: usize }
 
 /// The rows a Terminal window has to show: of the written lines as many as are needed, those of the command line,
 /// and which of them all show.
-struct TermView { rows: Vec<TermRow>, input: Vec<String>, show: core::ops::Range<usize>, cols: usize, adv: f32 }
+/// `s`: how large the letters are.
+struct TermView { rows: Vec<TermRow>, input: Vec<String>, show: core::ops::Range<usize>, cols: usize, adv: f32, s: f32 }
+impl TermView {
+    fn line(&self) -> f32 { TERM_LINE * self.s }
+    /// Where the first row begins from above, and how far below that its letters stand.
+    fn first(&self) -> (f32, f32) { (TITLE_H + 11.0, 13.0 * self.s) }
+}
 
-/// Baseline of the first row, and where a row begins from the left.
-const TERM_TOP: f32 = TITLE_H + 24.0;
+/// Where a row begins from the left.
 const TERM_LEFT: f32 = 18.0;
 
 fn term_view(f: &mut Fonts, t: &TermState, w: f32, h: f32) -> TermView {
@@ -238,7 +246,7 @@ fn term_view(f: &mut Fonts, t: &TermState, w: f32, h: f32) -> TermView {
     let rows: Vec<TermRow> = tail.into_iter().rev().flatten().collect();
     let input = wrap_mono(&format!("{}{}", t.prompt, t.shown_input()), cols);
     let end = (rows.len() + input.len()).saturating_sub(t.scroll);
-    TermView { show: end.saturating_sub(shown)..end, rows, input, cols, adv }
+    TermView { show: end.saturating_sub(shown)..end, rows, input, cols, adv, s: f.reading(|f| f.scale) }
 }
 
 /// The row of the command line the caret is in, and how far along: the prompt and the typed characters before it,
@@ -256,14 +264,14 @@ pub fn term_spot(f: &mut Fonts, t: &TermState, w: f32, h: f32, line: Option<u64>
         Some(n) => { let k = v.rows.iter().position(|r| r.line == n)?; (k, 0.0, v.rows[k].text.chars().count() as f32 * v.adv) }
         None => { let (row, col) = term_caret(t, &v); (v.rows.len() + row, col as f32 * v.adv, v.adv) }
     };
-    v.show.contains(&row).then(|| Rect::new(TERM_LEFT + x, TERM_TOP - 13.0 + (row - v.show.start) as f32 * TERM_LINE, wide, TERM_LINE))
+    v.show.contains(&row).then(|| Rect::new(TERM_LEFT + x, v.first().0 + (row - v.show.start) as f32 * v.line(), wide, v.line()))
 }
 
 /// The place in the Terminal's text nearest to (`x`, `y`) in its window; `whole`: the character under it, not the gap
 /// between two. On the command line and below it, the end of the text.
 pub fn term_at(f: &mut Fonts, t: &TermState, w: f32, h: f32, x: f32, y: f32, whole: bool) -> TermPos {
     let v = term_view(f, t, w, h);
-    let row = v.show.start + ((y - TERM_TOP + TERM_LINE * 0.7) / TERM_LINE).max(0.0) as usize;
+    let row = v.show.start + ((y - v.first().0) / v.line()).max(0.0) as usize;
     let Some(r) = v.rows.get(row).filter(|_| row < v.show.end) else { return t.end() };
     let col = ((x - TERM_LEFT) / v.adv + if whole { 0.0 } else { 0.5 }).max(0.0) as usize;
     (r.line, r.from + col.min(r.text.chars().count()))
@@ -313,21 +321,21 @@ pub fn terminal(cv: &mut Canvas, f: &mut Fonts, t: &TermState, accent: Color) {
     f.draw(cv, Face::Semibold, T_BODY, 42.0, 27.5, title, ON_GLASS, 1.0, 0.0);
     f.draw(cv, Face::Regular, T_SMALL, tw + 72.0, 27.0, "Aura Shell", ON_GLASS_DIM, 1.0, 0.0);
     controls(cv, w - 8.0, TITLE_H * 0.5, true);
-    cv.upright(0.0, w, |cv, _| term_text(cv, f, t, accent));
+    f.reading(|f| cv.upright(0.0, w, |cv, _| term_text(cv, f, t, accent)));
 }
 
 /// What stands in the Terminal: from the left in every language.
 fn term_text(cv: &mut Canvas, f: &mut Fonts, t: &TermState, accent: Color) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     let v = term_view(f, t, w, h);
-    let lh = TERM_LINE;
+    let (lh, s) = (v.line(), v.s);
     // The bar shows while something older is looked at; at the prompt it would only be in the way.
     if t.scroll > 0 {
         let (total, rows) = term_extent(f, t, w, h);
         draw_handle(cv, bar_handle(term_track(w, h), total as f32, rows as f32, total.saturating_sub(rows + t.scroll) as f32), WHITE);
     }
     let sel = t.span();
-    let mut by = TERM_TOP;
+    let mut by = v.first().0 + v.first().1;
     let lx = TERM_LEFT;
     let plen = t.prompt.chars().count();
     let (row, col) = term_caret(t, &v);
@@ -345,7 +353,7 @@ fn term_text(cv: &mut Canvas, f: &mut Fonts, t: &TermState, accent: Color) {
             }
             if k == row {
                 let cx = lx + col as f32 * v.adv + 1.0;
-                cv.fill_rect(cx as i32, (by - 12.0) as i32, 8, 15, accent, 0.85);
+                cv.fill_rect(cx as i32, (by - 12.0 * s) as i32, (8.0 * s) as i32, (15.0 * s) as i32, accent, 0.85);
             }
             by += lh;
             continue;
@@ -356,7 +364,7 @@ fn term_text(cv: &mut Canvas, f: &mut Fonts, t: &TermState, accent: Color) {
             let col = |p: TermPos| if p.0 < *n { 0 } else if p.0 > *n { len } else { p.1.saturating_sub(*from).min(len) };
             // An empty line that is selected shows as one blank.
             let (c0, c1) = (col(a), if len == 0 && a.0 <= *n && b.0 > *n { 1 } else { col(b) });
-            if c1 > c0 { cv.fill_rect((lx + c0 as f32 * v.adv) as i32, (by - 13.0) as i32, ((c1 - c0) as f32 * v.adv + 0.5) as i32, lh as i32, accent, 0.42); }
+            if c1 > c0 { cv.fill_rect((lx + c0 as f32 * v.adv) as i32, (by - 13.0 * s) as i32, ((c1 - c0) as f32 * v.adv + 0.5) as i32, lh as i32, accent, 0.42); }
         }
         match *mark {
             PROMPT => {
@@ -846,8 +854,9 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
 
     // Signed-in user chip.
     icons::avatar(cv, f, 30.0, 25.0, 13.0, user, admin);
-    f.draw(cv, Face::Semibold, T_BODY, 52.0, 22.0, user, pal.ink, 1.0, 0.0);
-    f.draw(cv, Face::Regular, T_SMALL, 52.0, 37.0, if admin { tr("Administrator") } else { tr("Standard user") }, pal.ink3, 1.0, 0.0);
+    let k = f.apart();
+    f.draw(cv, Face::Semibold, T_BODY, 52.0, 22.0 - k, user, pal.ink, 1.0, 0.0);
+    f.draw(cv, Face::Regular, T_SMALL, 52.0, 37.0 + k * 0.4, if admin { tr("Administrator") } else { tr("Standard user") }, pal.ink3, 1.0, 0.0);
 
     // Search pill with its shortcut keycap.
     let (sx, sy, sw, sh) = RAIL_SEARCH;
@@ -856,9 +865,12 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
     icons::magnifier(cv, sx + 16.0, sy + sh * 0.5, 12.0, pal.ink3, 1.0);
     f.draw(cv, Face::Regular, T_BODY, sx + 30.0, sy + 19.5, tr("Search"), pal.ink3, 1.0, 0.0);
     let kw = f.measure(Face::Semibold, 10.0, tr("Ctrl Space"), 0.0) + 10.0;
-    cv.fill_rrect(sx + sw - kw - 6.0, sy + 7.0, kw, 16.0, 5.0, pal.surface2, 1.0);
-    cv.stroke_rrect(sx + sw - kw - 6.0, sy + 7.0, kw, 16.0, 5.0, 1.0, pal.hairline, 1.0);
-    f.draw(cv, Face::Semibold, 10.0, sx + sw - kw - 1.0, sy + 18.5, tr("Ctrl Space"), pal.ink3, 1.0, 0.0);
+    // (With large letters there is no room for it.)
+    if 36.0 + f.measure(Face::Regular, T_BODY, tr("Search"), 0.0) + kw + 6.0 <= sw {
+        cv.fill_rrect(sx + sw - kw - 6.0, sy + 7.0, kw, 16.0, 5.0, pal.surface2, 1.0);
+        cv.stroke_rrect(sx + sw - kw - 6.0, sy + 7.0, kw, 16.0, 5.0, 1.0, pal.hairline, 1.0);
+        f.draw(cv, Face::Semibold, 10.0, sx + sw - kw - 1.0, sy + 18.5, tr("Ctrl Space"), pal.ink3, 1.0, 0.0);
+    }
 
     for (k, row) in rail_rows(&s.devices, h).iter().enumerate() {
         let ry = row.y;
@@ -954,11 +966,11 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             let mut label = it.name.clone();
             while f.measure(Face::Semibold, T_BODY, &label, 0.0) > sl.w - 24.0 && label.chars().count() > 3 { label.pop(); }
             if label != it.name { label.pop(); label.push('…'); }
-            f.draw(cv, Face::Semibold, T_BODY, sl.x + 14.0, sl.y + 92.0, &label, pal.ink, 1.0, 0.0);
+            f.draw(cv, Face::Semibold, T_BODY, sl.x + 14.0, sl.y + 92.0 - f.apart(), &label, pal.ink, 1.0, 0.0);
             let sub = match s.sub.get(sl.item).copied().flatten() {
                 Some(0) => told("Empty"), Some(n) => crate::theme::items(n as u64), None => String::from(tr("Private")),
             };
-            f.draw(cv, Face::Regular, T_SMALL, sl.x + 14.0, sl.y + 110.0, &sub, pal.ink3, 1.0, 0.0);
+            f.draw(cv, Face::Regular, T_SMALL, sl.x + 14.0, sl.y + 110.0 + f.apart() * 0.4, &sub, pal.ink3, 1.0, 0.0);
         } else {
             let cy = sl.y + sl.h * 0.5;
             if sel { cv.fill_rrect(sl.x, sl.y + 1.0, sl.w, sl.h - 2.0, 9.0, acc, if pal.dark { 0.22 } else { 0.14 }); }
@@ -1015,7 +1027,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         let t = f.fit(Face::Regular, T_SMALL, &k.text, end - cx0 - 22.0, "\u{2026}");
         f.draw(cv, Face::Regular, T_SMALL, cx0 + 22.0, fy + 21.5, &t, pal.ink2, 1.0, 0.0);
         if cv.strong { cv.raised(b.x, b.y, b.w, b.h, 8.0, 0.0); } else { cv.fill_rrect(b.x, b.y, b.w, b.h, 8.0, pal.ink, if k.stopping { 0.03 } else { 0.08 }); }
-        f.draw_centered(cv, Face::Semibold, T_SMALL, b.x + b.w * 0.5, b.y + 15.5, crate::theme::tr("Stop"), if k.stopping { pal.ink3 } else { pal.ink }, 1.0);
+        f.draw_in(cv, Face::Semibold, T_SMALL, (b.x, b.w), b.y + 15.5, crate::theme::tr("Stop"), if k.stopping { pal.ink3 } else { pal.ink }, 1.0);
         return;
     }
     let status = match s.several() {
@@ -1025,8 +1037,9 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         }
         None => format!("{}  ·  {}", crate::theme::items(s.items.len() as u64), told(&s.free)),
     };
-    f.draw(cv, Face::Regular, T_SMALL, cx0 + 22.0, fy + 21.5, &status, pal.ink3, 1.0, 0.0);
     let nw = f.draw_right(cv, Face::Regular, T_SMALL, w - 20.0, fy + 21.5, &told(&s.note), pal.ink3, 1.0);
+    let status = f.fit(Face::Regular, T_SMALL, &status, w - 60.0 - nw - cx0 - 22.0, "\u{2026}");
+    f.draw(cv, Face::Regular, T_SMALL, cx0 + 22.0, fy + 21.5, &status, pal.ink3, 1.0, 0.0);
     icons::lock(cv, w - 38.0 - nw, fy + 11.0, 12.0, pal.ink3, 1.0);
 }
 
@@ -1067,8 +1080,10 @@ fn note_line(l: &str, s: f32) -> f32 { s * if l.starts_with("# ") { 36.0 } else 
 
 /// The lines of the document as a window `w` wide breaks them, and the first line of the last screenful.
 pub fn notes_extent(f: &mut Fonts, s: &NotesState, w: f32, h: f32) -> (usize, usize) {
-    let lines = f.wrap(Face::Regular, 14.0, &s.text, w - 56.0);
-    (lines.len(), last_screen(&lines, s, h, f.scale))
+    f.reading(|f| {
+        let lines = f.wrap(Face::Regular, 14.0, &s.text, w - 56.0);
+        (lines.len(), last_screen(&lines, s, h, f.scale))
+    })
 }
 fn last_screen(lines: &[String], s: &NotesState, h: f32, scale: f32) -> usize { last_first(lines, h - 20.0 - TITLE_H - 26.0 - if s.path.is_empty() { 0.0 } else { NOTES_HEAD }, scale) }
 /// The line that is first when the last one just shows in so much room.
@@ -1102,11 +1117,14 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
         cv.fill_rect(24, y as i32, (w - 48.0) as i32, 1, pal.hairline, 1.0);
         y += 28.0;
     }
-    let lines = f.wrap(Face::Regular, 14.0, &s.text, w - 56.0);
-    let (total, last) = (lines.len(), last_screen(&lines, s, h, f.scale));
-    let first = s.scroll.min(last);
-    draw_handle(cv, bar_handle(notes_track(w, h), total as f32, (total - last) as f32, first as f32), pal.ink3);
-    written(cv, f, &lines, first, Rect::new(0.0, 0.0, w, h - 16.0), y, acc, pal);
+    f.reading(|f| {
+        let lines = f.wrap(Face::Regular, 14.0, &s.text, w - 56.0);
+        let (total, last) = (lines.len(), last_screen(&lines, s, h, f.scale));
+        let first = s.scroll.min(last);
+        draw_handle(cv, bar_handle(notes_track(w, h), total as f32, (total - last) as f32, first as f32), pal.ink3);
+        // (Larger letters begin as far below the line as small ones.)
+        written(cv, f, &lines, first, Rect::new(0.0, 0.0, w, h - 16.0), y + 10.0 * (f.scale - 1.0), acc, pal);
+    });
 }
 
 /// A document's lines from the `first` on, across `r` and down to its end, the first of them standing on `y`.

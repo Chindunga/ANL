@@ -259,7 +259,7 @@ impl Desktop {
         let (r, text) = (self.pick_panel(), self.pick_text());
         let text = self.fonts.fit(Face::Semibold, 13.0, &text, r.w - 16.0, "\u{2026}");
         self.comp.back.fill_rrect(r.x, r.y, r.w, r.h, 10.0, BLACK, 0.88);
-        self.fonts.draw_centered(&mut self.comp.back, Face::Semibold, 13.0, r.x + r.w * 0.5, r.y + 25.0, &text, WHITE, 1.0);
+        self.fonts.draw_in(&mut self.comp.back, Face::Semibold, 13.0, (r.x, r.w), r.y + 25.0, &text, WHITE, 1.0);
     }
 
     /// For the screen reader: what the keys do, and after each step where the area is and how large.

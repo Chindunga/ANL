@@ -22,7 +22,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
-| (the commit with this line) | Quick look in Files (claude) | GRAPHICS.md, "Working with files in Files"; KERNEL.md, "The media decoder process". `gfx/src/desktop/glance.rs`, `aush/src/look.rs`, `kernel/src/still.rs`, `pictures::cover::whole`; `aurora-preview glance` draws it |
+| (the commit with this line) | Large text (claude) | ACCESSIBILITY.md, "Text size limits": `Fonts::reading`, `draw_in`, `alike`, `largest` in `gfx/src/text.rs`; test `apart` names what is over each other; `LOOK=150 aurora-preview` draws it |
+| `c2e77d1` | Quick look in Files (claude) | GRAPHICS.md, "Working with files in Files"; KERNEL.md, "The media decoder process". `gfx/src/desktop/glance.rs`, `aush/src/look.rs`, `kernel/src/still.rs`, `pictures::cover::whole`; `aurora-preview glance` draws it |
 | `1f58734` | Windows on small screens (claude) | They open with all of themselves on the screen: `gfx/src/desktop/place.rs`, tests `place` |
 | `9b1bc25` | Files sorted and as a list (claude) | GRAPHICS.md, "Working with files in Files". `gfx/src/filelist.rs`: orders, columns, dates; `aurora-preview list` draws it |
 | `e07acf3` | AGX and shell (GPT) | Checked SPIR-V framing, solid triangles, virtio fences and capset discovery, shelf counts, icons, motion |

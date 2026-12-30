@@ -240,8 +240,9 @@ pub fn capacity(h: f32) -> usize { ((h - TOP - 108.0 - 32.0) / ROW_H).max(1.0) a
 
 /// As much of `t` as is `w` wide; the end of it for what is being typed.
 fn fit(f: &mut Fonts, face: Face, size: f32, t: &str, w: f32, end: bool) -> String {
+    if !end { return f.fit(face, size, t, w, "\u{2026}"); }
     let mut t = String::from(t);
-    while !t.is_empty() && f.measure(face, size, &t, 0.0) > w { if end { t.remove(0); } else { t.pop(); } }
+    while !t.is_empty() && f.measure(face, size, &t, 0.0) > w { t.remove(0); }
     t
 }
 
@@ -264,8 +265,9 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, admin: bool, acc: C
     for (r, name, value) in [(language_rect(w), Msg::LanguageFormats, l.name), (keyboard_rect(w), Msg::KeyboardLayout, keys.as_str())] {
         cv.card(r.x, r.y, r.w, r.h, 14.0, pal);
         if s.boards && name == Msg::KeyboardLayout { cv.stroke_rrect(r.x, r.y, r.w, r.h, 14.0, 1.0, acc, 0.8); }
-        f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 28.0, msg(&l, name), pal.ink, 1.0, 0.0);
-        f.draw_right(cv, Face::Semibold, T_BODY, r.x + r.w - 40.0, r.y + 28.0, value, pal.ink2, 1.0);
+        let wide = f.draw_right(cv, Face::Semibold, T_BODY, r.x + r.w - 40.0, r.y + 28.0, value, pal.ink2, 1.0);
+        let name = f.fit(Face::Regular, T_BODY, msg(&l, name), r.w - 66.0 - wide, "\u{2026}");
+        f.draw(cv, Face::Regular, T_BODY, r.x + 16.0, r.y + 28.0, &name, pal.ink, 1.0, 0.0);
         f.draw_right(cv, Face::Regular, T_BODY, r.x + r.w - 16.0, r.y + 28.0, "\u{2192}", pal.ink3, 1.0);
     }
     let r = language_rect(w);
@@ -277,7 +279,7 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, admin: bool, acc: C
     let b = rename_rect(w);
     let on = admin && s.new_name().is_some();
     let ink = cv.choice(b.x, b.y, b.w, b.h, 12.0, on, acc, 0.30, pal.ink3, pal);
-    f.draw_centered(cv, Face::Semibold, T_BODY, b.x + b.w * 0.5, b.y + 23.5, tr("Rename"), ink, 1.0);
+    f.draw_in(cv, Face::Semibold, T_BODY, (b.x, b.w), b.y + 23.5, tr("Rename"), ink, 1.0);
     let note = if admin { tr("Letters, digits and dashes. The Terminal shows it.") } else { tr("An administrator can change the name, the clock and the time zone.") };
     let mut y = r.y + r.h + 20.0;
     for t in f.wrap(Face::Regular, T_SMALL, note, half(w) - 16.0) { f.draw(cv, Face::Regular, T_SMALL, 24.0, y, &t, pal.ink3, 1.0, 0.0); y += 16.0; }
@@ -297,19 +299,20 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, admin: bool, acc: C
         cv.card(r.x, r.y, r.w, r.h, 12.0, pal);
         cv.stroke_rrect(r.x, r.y, r.w, r.h, 12.0, 1.0, if s.when.is_some() { acc } else { pal.ink3 }, if s.when.is_some() { 0.8 } else { 0.25 });
         // Year, month, day, hour and minute go from the left in every language.
+        let size = f.alike(Face::Regular, T_BODY, [(when.part(0).as_str(), part_rect(w, 0).w + 8.0)]);
         cv.upright(r.x, r.w, |cv, left| for i in 0..5 {
             let mut c = part_rect(w, i);
             c.x += left - r.x;
             let on = s.when.is_some() && i == when.at;
             if on { cv.fill_rrect(c.x, c.y, c.w, c.h, 6.0, mix(acc, pal.card, 0.70), 1.0); }
             let ink = if can { pal.ink } else { pal.ink3 };
-            f.draw_centered(cv, Face::Regular, T_BODY, c.x + c.w * 0.5, r.y + 22.5, &when.part(i), ink, 1.0);
-            if let Some(t) = ["-", "-", "", ":"].get(i) { f.draw_centered(cv, Face::Regular, T_BODY, c.x + c.w + 4.0, r.y + 22.0, t, pal.ink3, 1.0); }
+            f.draw_centered(cv, Face::Regular, size, c.x + c.w * 0.5, r.y + 22.5, &when.part(i), ink, 1.0);
+            if let Some(t) = ["-", "-", "", ":"].get(i) { f.draw_centered(cv, Face::Regular, size, c.x + c.w + 4.0, r.y + 22.0, t, pal.ink3, 1.0); }
         });
         let b = set_rect(w);
         let on = can && s.when.is_some();
         let ink = cv.choice(b.x, b.y, b.w, b.h, 12.0, on, acc, 0.30, pal.ink3, pal);
-        f.draw_centered(cv, Face::Semibold, T_BODY, b.x + b.w * 0.5, b.y + 22.5, tr("Set"), ink, 1.0);
+        f.draw_in(cv, Face::Semibold, T_BODY, (b.x, b.w), b.y + 22.5, tr("Set"), ink, 1.0);
     }
 
     let r = zone_rect(w);

@@ -21,11 +21,11 @@ pub(crate) fn declared(mask: u16) -> Vec<Perms> { PERMS.iter().copied().filter(|
 fn button(cv: &mut Canvas, f: &mut Fonts, r: Rect, label: &str, primary: bool, focus: bool, acc: Color, pal: &Pal) {
     if primary {
         let ink = cv.accented(r.x, r.y, r.w, r.h, 9.0, acc, 0.38);
-        f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + r.h * 0.5 + 4.5, label, ink, 1.0);
+        f.draw_in(cv, Face::Semibold, T_BODY, (r.x, r.w), r.y + r.h * 0.5 + 4.5, label, ink, 1.0);
     } else {
         cv.card(r.x, r.y, r.w, r.h, 9.0, pal);
         cv.stroke_rrect(r.x, r.y, r.w, r.h, 9.0, 1.0, pal.ink3, 0.55);
-        f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + r.h * 0.5 + 4.5, label, pal.ink, 1.0);
+        f.draw_in(cv, Face::Semibold, T_BODY, (r.x, r.w), r.y + r.h * 0.5 + 4.5, label, pal.ink, 1.0);
     }
     if focus { cv.stroke_rrect(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0, 11.0, 2.0, acc, 1.0); }
 }
@@ -67,14 +67,14 @@ pub fn settings_tab(w: f32, i: usize) -> Rect {
 }
 
 pub fn settings_tabs(cv: &mut Canvas, f: &mut Fonts, page: usize, acc: Color, pal: &Pal) {
+    // Where one of them would be too long for its place, all are written smaller.
+    let size = f.alike(Face::Semibold, T_BODY, (0..SETTINGS_PAGES.len()).map(|i| (crate::theme::page_name(i), settings_tab(cv.w as f32, i).w)));
     for i in 0..SETTINGS_PAGES.len() {
         let name = crate::theme::page_name(i);
         let r = settings_tab(cv.w as f32, i);
         let face = if i == page { Face::Semibold } else { Face::Regular };
-        // A long word is written smaller.
-        let size = T_BODY * ((r.w - 8.0) / f.measure(face, T_BODY, name, 0.0).max(1.0)).min(1.0);
         let ink = cv.choice(r.x, r.y, r.w, r.h, 14.0, i == page, acc, 0.38, pal.ink2, pal);
-        f.draw_centered(cv, face, size, r.x + r.w * 0.5, r.y + 18.5, name, ink, 1.0);
+        f.draw_in(cv, face, size, (r.x, r.w), r.y + 18.5, name, ink, 1.0);
     }
 }
 
@@ -206,7 +206,7 @@ pub fn wifi(cv: &mut Canvas, f: &mut Fonts, s: &WifiPage, connected: bool, acc: 
     let can_forget = !s.known.is_empty();
     for (r, label, on) in [(disc, tr("Disconnect"), connected), (forget, tr("Forget selected network"), can_forget)] {
         let ink = cv.choice(r.x, r.y, r.w, r.h, 12.0, on, acc, 0.30, pal.ink3, pal);
-        f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 22.0, label, ink, 1.0);
+        f.draw_in(cv, Face::Semibold, T_BODY, (r.x, r.w), r.y + 22.0, label, ink, 1.0);
     }
     let y = wifi_known_top();
     f.draw(cv, Face::Semibold, T_SECTION, 24.0, y + 16.0, tr("Remembered networks"), pal.ink, 1.0, 0.0);
@@ -247,7 +247,7 @@ pub fn backups(cv: &mut Canvas, f: &mut Fonts, s: &BackupsState, admin: bool, ac
     let can_restore = !s.snaps.is_empty();
     for (r, label, on) in [(now, tr("Back up now"), admin), (restore, tr("Restore home folder"), can_restore)] {
         let ink = cv.choice(r.x, r.y, r.w, r.h, 12.0, on, acc, 0.30, pal.ink3, pal);
-        f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 22.0, label, ink, 1.0);
+        f.draw_in(cv, Face::Semibold, T_BODY, (r.x, r.w), r.y + 22.0, label, ink, 1.0);
     }
     let y = snap_top();
     f.draw(cv, Face::Semibold, T_SECTION, 24.0, y + 16.0, tr("Snapshots"), pal.ink, 1.0, 0.0);
@@ -374,9 +374,9 @@ pub fn permissions(cv: &mut Canvas, f: &mut Fonts, s: &PermsState, admin: bool, 
             f.draw(cv, Face::Regular, T_BODY, x, det.y + 128.0, tr("This app asks for no access beyond its own folders."), pal.ink2, 1.0, 0.0);
         } else {
             f.draw(cv, Face::Semibold, T_SMALL, x, det.y + 122.0, tr("Allow this app to"), pal.ink2, 1.0, 0.0);
-            if admin { let c = perm_chip_rect(det.w + 264.0, cv.h as f32, 0); f.draw_centered(cv, Face::Semibold, T_LABEL, c.x + c.w * 0.5, det.y + 122.0, tr("Everyone"), pal.ink3, 1.0); }
+            if admin { let c = perm_chip_rect(det.w + 264.0, cv.h as f32, 0); f.draw_in(cv, Face::Semibold, T_LABEL, (c.x, c.w), det.y + 122.0, tr("Everyone"), pal.ink3, 1.0); }
             let t = perm_toggle_rect(w, h, 0);
-            f.draw_centered(cv, Face::Semibold, T_LABEL, t.x + t.w * 0.5, det.y + 122.0, tr("You"), pal.ink3, 1.0);
+            f.draw_in(cv, Face::Semibold, T_LABEL, (t.x, t.w), det.y + 122.0, tr("You"), pal.ink3, 1.0);
         }
         for (k, p) in d.iter().enumerate() {
             let ty = det.y + 150.0 + k as f32 * 44.0;
@@ -391,7 +391,7 @@ pub fn permissions(cv: &mut Canvas, f: &mut Fonts, s: &PermsState, admin: bool, 
             if admin {
                 let ink = cv.tinted(cr.x, cr.y, cr.w, cr.h, 12.0, c, 0.16, pal);
                 cv.stroke_rrect(cr.x, cr.y, cr.w, cr.h, 12.0, 1.0, c, 0.5);
-                f.draw_centered(cv, Face::Semibold, T_SMALL, cr.x + cr.w * 0.5, cr.y + 16.0, label, ink, 1.0);
+                f.draw_in(cv, Face::Semibold, T_SMALL, (cr.x, cr.w), cr.y + 16.0, label, ink, 1.0);
             } else if blocked || forced {
                 f.draw_right(cv, Face::Semibold, T_SMALL, cr.x + cr.w, cr.y + 16.0, if blocked { tr("Blocked by admin") } else { tr("Allowed by admin") }, if blocked { pal.bad } else { pal.good }, 1.0);
             }
@@ -593,8 +593,9 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
     for (i, name) in SOFT_TABS.iter().enumerate() {
         let (name, r) = (tr(name), soft_tab(i));
         let ink = cv.choice(r.x, r.y, r.w, r.h, 14.0, i == s.tab, acc, 0.38, pal.ink2, pal);
-        f.draw_centered(cv, if i == s.tab { Face::Semibold } else { Face::Regular }, T_BODY, r.x + r.w * 0.5, r.y + 18.5, name, ink, 1.0);
-        // Updates waiting: a count on the Installed tab.
+        // Updates waiting: a count on the Installed tab, beside its name.
+        let room = if i == 1 && updates > 0 { r.w - 12.0 } else { r.w };
+        f.draw_in(cv, if i == s.tab { Face::Semibold } else { Face::Regular }, T_BODY, (r.x, room), r.y + 18.5, name, ink, 1.0);
         if i == 1 && updates > 0 {
             let n = if updates > 9 { String::from("9+") } else { format!("{}", updates) };
             let bw = (f.measure(Face::Semibold, T_SMALL, &n, 0.0) + 10.0).max(18.0);
@@ -618,7 +619,7 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
         }
         let o = soft_sort(w);
         cv.card(o.x, o.y, o.w, o.h, 14.0, pal);
-        f.draw_centered(cv, Face::Regular, T_SMALL, o.x + o.w * 0.5, o.y + 18.5, tr(SORT_LABELS[(s.sort as usize).min(1)]), pal.ink2, 1.0);
+        f.draw_in(cv, Face::Regular, T_SMALL, (o.x, o.w), o.y + 18.5, tr(SORT_LABELS[(s.sort as usize).min(1)]), pal.ink2, 1.0);
     }
     if s.tab == SOFT_HISTORY {
         // Every install, update, rollback and removal, newest first, with why one failed.
@@ -747,11 +748,17 @@ fn sheet_text(f: &mut Fonts, d: &PkgRow, w: f32) -> (Vec<SheetLine>, Vec<(String
         line(text, 42.0, y, Face::Regular, T_BODY, 1, true);
     }
     y += 12.0;
-    let mut small = |text: String, y: f32, size: f32, tone: usize| { said.push((text.clone(), place(y - 14.0, 20.0))); line(text, 24.0, y, Face::Regular, size, tone, false); };
-    small(String::from(tr("You are asked again when it first needs each one, and you can change this in Settings, Permissions.")), y + 8.0, T_SMALL, 2);
-    y += 28.0;
-    if !d.requires.is_empty() { small(tf("Also installs what it needs: {}", &[&(d.requires.join(", "))]), y + 8.0, T_BODY, 1); y += 24.0; }
-    if d.away > 0 { small(tf("{} are fetched from the server first; it is installed when it is here.", &[&bytes(d.away)]), y + 8.0, T_BODY, 1); y += 24.0; }
+    // (Each in as many lines as it needs; it says how much further down the next one begins.)
+    let mut small = |text: String, y: f32, size: f32, tone: usize| -> f32 {
+        let v = f.wrap(Face::Regular, size, &text, w - 48.0);
+        let more = v.len().saturating_sub(1) as f32 * 18.0;
+        said.push((text, place(y - 14.0, 20.0 + more)));
+        for (i, t) in v.into_iter().enumerate() { line(t, 24.0, y + i as f32 * 18.0, Face::Regular, size, tone, false); }
+        more
+    };
+    y += 28.0 + small(String::from(tr("You are asked again when it first needs each one, and you can change this in Settings, Permissions.")), y + 8.0, T_SMALL, 2);
+    if !d.requires.is_empty() { y += 24.0 + small(tf("Also installs what it needs: {}", &[&(d.requires.join(", "))]), y + 8.0, T_BODY, 1); }
+    if d.away > 0 { y += 24.0 + small(tf("{} are fetched from the server first; it is installed when it is here.", &[&bytes(d.away)]), y + 8.0, T_BODY, 1); }
     small(if d.away > 0 { tf("AuroraOS lists it; its own signature is checked when it is here. From {}", &[&d.source]) } else if d.signer.is_empty() || d.signer == "AuroraOS" { tf("Signed with the AuroraOS build key. From {}", &[&d.source]) } else { tf("Signed by {}, certified by AuroraOS. From {}", &[&d.signer, &d.source]) }, y + 8.0, T_SMALL, 2);
     (lines, said)
 }
@@ -796,7 +803,7 @@ fn sheet(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, d: &PkgRow, admin: bool,
                 let r = soft_scope(i, h);
                 let on = (i == 1) == s.system;
                 let ink = cv.choice(r.x, r.y, r.w, r.h, 14.0, on, acc, 0.38, pal.ink2, pal);
-                f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 18.5, label, ink, 1.0);
+                f.draw_in(cv, Face::Semibold, T_BODY, (r.x, r.w), r.y + 18.5, label, ink, 1.0);
             }
         } else { f.draw(cv, Face::Regular, T_BODY, 24.0, y + 14.0, tr("Installs for you only, in ~/Applications."), pal.ink2, 1.0, 0.0); }
     } else if let Some((v, sys)) = &d.installed {
@@ -814,37 +821,45 @@ fn sheet(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, d: &PkgRow, admin: bool,
 
 pub struct PromptLayout { pub card: Rect, pub deny: Rect, pub once: Rect, pub always: Rect }
 
-pub fn prompt_layout(w: f32, h: f32) -> PromptLayout {
-    let (cw, ch) = (500.0, 262.0);
+/// How much larger a question of `cw` x `ch` is for letters `s` times as large, on a screen of `w` x `h`.
+fn grown(s: f32, (cw, ch): (f32, f32), w: f32, h: f32) -> f32 { (1.0 + (s - 1.0) * 0.6).min((w - 16.0) / cw).min((h - 60.0) / ch).max(1.0) }
+
+/// `s`: how large letters are (`Fonts::scale`); the question and its buttons grow with them.
+pub fn prompt_layout(w: f32, h: f32, s: f32) -> PromptLayout {
+    let k = grown(s, (500.0, 262.0), w, h);
+    let (cw, ch) = ((500.0 * k) as i32 as f32, (262.0 * k) as i32 as f32);
     let card = Rect::new(((w - cw) * 0.5) as i32 as f32, ((h - ch) * 0.42) as i32 as f32, cw, ch);
     let y = card.y + ch - 58.0;
-    PromptLayout { card, deny: Rect::new(card.x + 20.0, y, 132.0, 38.0), once: Rect::new(card.x + 164.0, y, 150.0, 38.0), always: Rect::new(card.x + 326.0, y, 154.0, 38.0) }
+    PromptLayout { card, deny: Rect::new(card.x + 20.0, y, 144.0 * k - 12.0, 38.0), once: Rect::new(card.x + 20.0 + 144.0 * k, y, 162.0 * k - 12.0, 38.0),
+        always: Rect::new(card.x + 20.0 + 306.0 * k, y, cw - 40.0 - 306.0 * k, 38.0) }
 }
-
-/// Lines the question may take. What the kernel gives of a path (`text::plain`) fits, so its end is always on show.
-const PROMPT_LINES: usize = 5;
 
 pub const PROMPT_BUTTONS: [&str; 3] = ["Don't allow", "Allow this time", "Always allow"];
 
 pub fn permission_prompt(cv: &mut Canvas, f: &mut Fonts, sign: &Sign, req: &PromptReq, focus: usize, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     cv.fill_rect(0, 0, w as i32, h as i32, BLACK, 0.42);
-    let l = prompt_layout(w, h);
+    let l = prompt_layout(w, h, f.scale);
     let c = l.card;
     cv.shadow(c.x, c.y, c.w, c.h, 18.0, 40.0, BLACK, 0.5);
     cv.fill_rrect(c.x, c.y, c.w, c.h, 18.0, pal.surface, 1.0);
     cv.stroke_rrect(c.x, c.y, c.w, c.h, 18.0, 1.0, pal.ink3, 0.45);
     sign.draw(cv, f, c.x + 52.0, c.y + 56.0, 56.0);
     let head = tf("Allow {} to {}?", &[&crate::theme::said(&req.app), &said(&req.what)]);
-    let mut y = c.y + 44.0;
-    // The request names what exactly is asked (a file, a call, the program asking); it may take five lines,
-    // and the explanation below gives way to it, so nothing runs into the buttons.
-    let bottom = l.deny.y - 10.0;
-    for ln in f.wrap(Face::Semibold, 18.0, &head, c.w - 128.0).into_iter().take(PROMPT_LINES) { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, y, &ln, pal.ink, 1.0, 0.0); y += 24.0; }
-    y = y.max(c.y + 92.0);
+    // The request names what exactly is asked (a file, a call, the program asking), and all of that is on show, whatever
+    // letters a program chose for it: they get smaller before a line would be left out. The explanation below gives way
+    // to it, so nothing runs into the buttons.
+    let (bottom, k) = (l.deny.y - 10.0, c.h / 262.0);
+    let title = |f: &mut Fonts| f.wrap(Face::Semibold, 18.0, &head, c.w - 128.0);
+    let step = |f: &Fonts| 24.0 * k * f.scale.min(1.0);
+    let mut y = f.largest(|f| c.y + 44.0 + (title(f).len() - 1) as f32 * step(f) <= bottom, |f| {
+        let mut y = c.y + 44.0;
+        for ln in title(f) { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, y, &ln, pal.ink, 1.0, 0.0); y += step(f); }
+        y
+    }).max(c.y + 92.0 * k);
     let name = tr(Perms(req.perm).title());
     let body = tf("{} is an installed app asking for this permission ({}). Always allow remembers your choice for your account; you can change it later in Settings, Permissions.", &[&crate::theme::said(&req.app), &name]);
-    for ln in f.wrap(Face::Regular, T_BODY, &body, c.w - 128.0) { if y > bottom { break; } f.draw(cv, Face::Regular, T_BODY, c.x + 96.0, y, &ln, pal.ink2, 1.0, 0.0); y += 19.0; }
+    for ln in f.wrap(Face::Regular, T_BODY, &body, c.w - 128.0) { if y > bottom { break; } f.draw(cv, Face::Regular, T_BODY, c.x + 96.0, y, &ln, pal.ink2, 1.0, 0.0); y += 19.0 * k; }
     button(cv, f, l.deny, tr(PROMPT_BUTTONS[0]), false, focus == 0, acc, pal);
     button(cv, f, l.once, tr(PROMPT_BUTTONS[1]), false, focus == 1, acc, pal);
     button(cv, f, l.always, tr(PROMPT_BUTTONS[2]), true, focus == 2, acc, pal);
@@ -859,32 +874,40 @@ pub struct ElevState { pub req: ElevateReq, pub pin: zeroize::Zeroizing<String>,
 
 pub struct ElevLayout { pub card: Rect, pub field: Rect, pub cancel: Rect, pub allow: Rect }
 
-pub fn elevation_layout(w: f32, h: f32) -> ElevLayout {
-    let (cw, ch) = (520.0, 318.0);
+/// `s`: as for [`prompt_layout`].
+pub fn elevation_layout(w: f32, h: f32, s: f32) -> ElevLayout {
+    let k = grown(s, (520.0, 318.0), w, h);
+    let (cw, ch) = ((520.0 * k) as i32 as f32, (318.0 * k) as i32 as f32);
     let card = Rect::new(((w - cw) * 0.5) as i32 as f32, ((h - ch) * 0.42) as i32 as f32, cw, ch);
     let y = card.y + ch - 58.0;
-    ElevLayout { card, field: Rect::new(card.x + 96.0, card.y + 188.0, cw - 116.0, 38.0),
-        cancel: Rect::new(card.x + cw - 300.0, y, 132.0, 38.0), allow: Rect::new(card.x + cw - 156.0, y, 136.0, 38.0) }
+    ElevLayout { card, field: Rect::new(card.x + 96.0, y - 72.0, cw - 116.0, 38.0),
+        cancel: Rect::new(card.x + cw - 20.0 - 280.0 * k, y, 144.0 * k - 12.0, 38.0), allow: Rect::new(card.x + cw - 20.0 - 136.0 * k, y, 136.0 * k, 38.0) }
 }
 
 pub fn elevation_prompt(cv: &mut Canvas, f: &mut Fonts, sign: &Sign, e: &ElevState, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     cv.fill_rect(0, 0, w as i32, h as i32, BLACK, 0.5);
-    let l = elevation_layout(w, h);
-    let c = l.card;
+    let l = elevation_layout(w, h, f.scale);
+    let (c, k) = (l.card, l.card.h / 318.0);
     cv.shadow(c.x, c.y, c.w, c.h, 18.0, 40.0, BLACK, 0.5);
     cv.fill_rrect(c.x, c.y, c.w, c.h, 18.0, pal.surface, 1.0);
     cv.stroke_rrect(c.x, c.y, c.w, c.h, 18.0, 1.0, ROSE, 0.7);
     sign.draw(cv, f, c.x + 52.0, c.y + 56.0, 56.0);
     let head = tf("Allow {} to use admin rights?", &[&e.req.program]);
-    let mut y = c.y + 44.0;
-    for ln in f.wrap(Face::Semibold, 18.0, &head, c.w - 128.0) { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, y, &ln, pal.ink, 1.0, 0.0); y += 24.0; }
-    y = y.max(c.y + 84.0);
+    let title = |f: &mut Fonts| f.wrap(Face::Semibold, 18.0, &head, c.w - 128.0);
     // The program's own words come last, within quotation marks they cannot close: they neither push the system's
     // off the card nor pass for them.
     let why = if e.req.reason.is_empty() { String::from(tr("It gave no reason.")) } else { tf("It says: \"{}\"", &[&(e.req.reason.replace(['"', '\u{201c}', '\u{201d}'], "'"))]) };
-    let body = format!("{}\n{}", tf("Process {} run by {}. It keeps the rights until it gives them up or ends. Enter the admin's PIN or password to allow it.", &[&e.req.pid, &e.req.user]), why);
-    for ln in f.wrap(Face::Regular, T_BODY, &body, c.w - 128.0) { if y > l.field.y - 8.0 { break; } f.draw(cv, Face::Regular, T_BODY, c.x + 96.0, y, &ln, pal.ink2, 1.0, 0.0); y += 19.0; }
+    let ours = tf("Process {} run by {}. It keeps the rights until it gives them up or ends. Enter the admin's PIN or password to allow it.", &[&e.req.pid, &e.req.user]);
+    let body = |f: &mut Fonts, t: &str| f.wrap(Face::Regular, T_BODY, t, c.w - 128.0);
+    let begins = |lines: usize| (c.y + 44.0 + lines as f32 * 24.0 * k).max(c.y + 84.0 * k);
+    // (With room for one line of theirs at least.)
+    f.largest(|f| begins(title(f).len()) + body(f, &ours).len() as f32 * 19.0 * k <= l.field.y - 8.0, |f| {
+        let head = title(f);
+        for (i, ln) in head.iter().enumerate() { f.draw(cv, Face::Semibold, 18.0, c.x + 96.0, c.y + 44.0 + i as f32 * 24.0 * k, ln, pal.ink, 1.0, 0.0); }
+        let mut y = begins(head.len());
+        for ln in body(f, &format!("{}\n{}", ours, why)) { if y > l.field.y - 8.0 { break; } f.draw(cv, Face::Regular, T_BODY, c.x + 96.0, y, &ln, pal.ink2, 1.0, 0.0); y += 19.0 * k; }
+    });
     let r = l.field;
     cv.card(r.x, r.y, r.w, r.h, 10.0, pal);
     cv.stroke_rrect(r.x, r.y, r.w, r.h, 10.0, 1.5, acc, 0.9);
@@ -937,7 +960,7 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
         let r = mode_rect(i);
         let on = dark == (i == 1);
         let ink = cv.choice(r.x, r.y, r.w, r.h, 17.0, on, acc, 0.38, pal.ink2, pal);
-        f.draw_centered(cv, if on { Face::Semibold } else { Face::Regular }, T_BODY, r.x + r.w * 0.5, r.y + 22.0, name, ink, 1.0);
+        f.draw_in(cv, if on { Face::Semibold } else { Face::Regular }, T_BODY, (r.x, r.w), r.y + 22.0, name, ink, 1.0);
     }
     let r = scale_rect(cv.w as f32);
     if r.w > 120.0 {
@@ -948,7 +971,7 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
             cv.fill_rrect(x - 5.0, r.y + 16.0, 10.0, 2.0, 1.0, pal.ink2, 1.0);
             if more { cv.fill_rrect(x - 1.0, r.y + 12.0, 2.0, 10.0, 1.0, pal.ink2, 1.0); }
         }
-        f.draw_centered(cv, Face::Semibold, T_BODY, r.x + r.w * 0.5, r.y + 22.0, &scale_name(look, cv.scale()), pal.ink, 1.0);
+        f.draw_in(cv, Face::Semibold, T_BODY, (r.x, r.w), r.y + 22.0, &scale_name(look, cv.scale()), pal.ink, 1.0);
     }
     section(cv, f, t + 84.0, tr("WALLPAPER"), pal);
     for (i, name) in WALLPAPERS.iter().copied().chain([tr("Your picture")]).enumerate() {
@@ -956,7 +979,7 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
         let own = i == crate::theme::OWN_WALL;
         if own && look.own_thumb.is_none() {
             cv.card(r.x, r.y, r.w, r.h, 14.0, pal);
-            f.draw_centered(cv, Face::Regular, T_BODY, r.x + r.w * 0.5, r.y + r.h * 0.5 + 5.0, if look.own.is_empty() { tr("Choose\u{2026}") } else { tr("Show again") }, pal.ink2, 1.0);
+            f.draw_in(cv, Face::Regular, T_BODY, (r.x, r.w), r.y + r.h * 0.5 + 5.0, if look.own.is_empty() { tr("Choose\u{2026}") } else { tr("Show again") }, pal.ink2, 1.0);
         }
         if let Some(th) = if own { look.own_thumb.as_ref() } else { look.thumbs.get(i) } {
             cv.shadow(r.x, r.y + 2.0, r.w, r.h, 14.0, 8.0, 0x101426, 0.18);
@@ -1036,7 +1059,8 @@ pub fn accessibility(cv: &mut Canvas, f: &mut Fonts, rows: &[AccessRow], sel: us
         }
     }
     if crate::theme::locale().tag.starts_with("en") {
-        f.draw(cv, Face::Regular, T_SMALL, 16.0, cv.h as f32 - 18.0, tr("Up and Down choose a row; Left, Right, Space or Enter change it; Tab moves between pages."), pal.ink3, 1.0, 0.0);
+        let how = f.fit(Face::Regular, T_SMALL, tr("Up and Down choose a row; Left, Right, Space or Enter change it; Tab moves between pages."), cv.w as f32 - 32.0, "\u{2026}");
+        f.draw(cv, Face::Regular, T_SMALL, 16.0, cv.h as f32 - 18.0, &how, pal.ink3, 1.0, 0.0);
     }
 }
 

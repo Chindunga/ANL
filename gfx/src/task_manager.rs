@@ -221,7 +221,7 @@ fn text(f: &mut Fonts, cv: &mut Canvas, x: f32, y: f32, s: &str, color: Color) {
 
 fn chip(cv: &mut Canvas, f: &mut Fonts, r: Rect, label: &str, bg: Color, fg: Color) {
     cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, bg, 1.0);
-    f.draw_centered(cv, Face::Semibold, T_SMALL, r.x + r.w * 0.5, r.y + r.h * 0.5 + 4.0, label, fg, 1.0);
+    f.draw_in(cv, Face::Semibold, T_SMALL, (r.x, r.w), r.y + r.h * 0.5 + 4.0, label, fg, 1.0);
 }
 
 fn activity(cv: &mut Canvas, f: &mut Fonts, layout: &Layout, s: &State, pal: &Pal) {
@@ -332,8 +332,9 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
         cv.card(x, y, cw, ch, 12.0, pal);
         cv.stroke_rrect(x, y, cw, ch, 12.0, 1.0, pal.hairline, 1.0);
         cv.fill_circle(x + 14.0, y + 16.0, 3.2, ink, 1.0);
-        f.draw(cv, Face::Semibold, T_BODY, x + 24.0, y + 20.0, label, pal.ink, 1.0, 0.0);
-        f.draw_right(cv, Face::Semibold, T_BODY, x + cw - 12.0, y + 20.0, &value, if available { ink } else { pal.ink2 }, 1.0);
+        let wide = f.draw_right(cv, Face::Semibold, T_BODY, x + cw - 12.0, y + 20.0, &value, if available { ink } else { pal.ink2 }, 1.0);
+        let label = f.fit(Face::Semibold, T_BODY, label, cw - 42.0 - wide, "\u{2026}");
+        f.draw(cv, Face::Semibold, T_BODY, x + 24.0, y + 20.0, &label, pal.ink, 1.0, 0.0);
         if i == 6 {
             if let Some(hw) = &snap.hardware {
                 let [inventory, audio, link] = hardware(hw);
@@ -410,15 +411,16 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
         chip(cv, f, l.tabs(tab), tab.label(), if s.view == tab { tint } else { pal.surface2 }, pal.ink);
     }
     if l.w >= 780.0 {
-        f.draw_right(cv, Face::Regular, T_SMALL, l.w - PAD, l.start - 24.0,
-            match s.view {
-                View::Processes => tr("Scheduler data · refreshed once a second"),
-                View::Windows => tr("Live previews · select to switch or restore"),
-                View::Performance => tr("Live history · sampled about once a second"),
-                View::Services if s.detail.is_some() => tr("Space or Esc goes back to the list"),
-                View::Services => tr("Enter restarts · S starts or stops · Space shows details"),
-            },
-            pal.ink2, 1.0);
+        let how = match s.view {
+            View::Processes => tr("Scheduler data · refreshed once a second"),
+            View::Windows => tr("Live previews · select to switch or restore"),
+            View::Performance => tr("Live history · sampled about once a second"),
+            View::Services if s.detail.is_some() => tr("Space or Esc goes back to the list"),
+            View::Services => tr("Enter restarts · S starts or stops · Space shows details"),
+        };
+        let last = l.tabs(View::Services);
+        let how = f.fit(Face::Regular, T_SMALL, how, l.w - PAD - last.x - last.w - 14.0, "\u{2026}");
+        f.draw_right(cv, Face::Regular, T_SMALL, l.w - PAD, l.start - 24.0, &how, pal.ink2, 1.0);
     }
     if s.view == View::Performance { performance(cv, f, &l, s, pal); return; }
     let count = s.count(windows.len());
@@ -486,7 +488,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
             cv.fill_rrect(pane.x, pane.y, pane.w, pane.h, 7.0, if win.input_hidden { pal.surface2 } else { NIGHT }, 1.0);
             if let Some(src) = win.pixels { cv.picture(src, (pane.x, pane.y, pane.w, pane.h)); }
             else if win.input_hidden {
-                f.draw_centered(cv, Face::Regular, T_SMALL, pane.x+pane.w*0.5, pane.y+pane.h*0.5+4.0, tr("Terminal input hidden"), pal.ink2, 1.0);
+                f.draw_in(cv, Face::Regular, T_SMALL, (pane.x, pane.w), pane.y+pane.h*0.5+4.0, tr("Terminal input hidden"), pal.ink2, 1.0);
             }
             let cy = r.y + r.h - 17.0;
             win.sign.draw(cv, f, r.x + 21.0, cy, 20.0);
