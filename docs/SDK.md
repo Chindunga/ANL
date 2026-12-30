@@ -318,6 +318,7 @@ Drawing (1.25) has two shaders, one for the corners of triangles and one for the
 | `.upload(image, area, pixels)`, `.download(image, area)` | Pixels into a part of an image, and out of it as `Said::Data`. Those of a depth image are floats, and cannot be put in. |
 | `.texture_of(width, height, format, pixels, space)` | A texture with all smaller sizes of itself, each half as large, made from these pixels: of colours the light is mixed (`ColorSpace::Srgb`), of any other map the numbers (`Encoded`). Shaders only read it. It takes a third more memory. |
 | `.texture(width, height, format, sizes)`, `.upload_level(image, n, area, pixels)` | The same with sizes the app fills itself; clear at first, size 0 is its own. |
+| `.copy(image, area, to, size, at)` | Colours from a part of an image to a place in another one of the same format, or in one of the sizes of a texture. Nothing of it comes to the app. |
 | `.render(vertex, fragment, drawing)` | A pipeline that draws. `Drawing` says what a corner has in which buffer, and how triangles are drawn: which side is shown, depth, marks, blending, smooth edges, the format of the image. |
 | `.pass(Pass { … })` | Draws, one `Draw` after the other, on an image; all of them or, if one is refused, none. `Said::Done` comes when they are done. |
 
@@ -341,6 +342,10 @@ On the processor it takes a fifth to a half longer than one with a sample for ea
 Several pictures at once: what a shader for pixels gives at `layout(location = 1)`, `2` and `3` goes to the images in `Pass::others`, which are as large
 as the first; the pipeline names the format of each in `Drawing::others`. A shape is drawn once then, and leaves its colour, which way it
 faces and anything else a later pass wants to know about each pixel. In all it is less work than a pass for each picture.
+
+How much to draw a shader can say itself: `Draw::counts` names a storage buffer with the numbers of corners and copies, `.run_counted(group, push, (buffer, at))` one with the numbers
+of workgroups. So a first shader looks which of many things are in sight, and only those are drawn, without the app waiting for the answer. The numbers are
+checked like the app's own.
 
 Light brighter than white: an image of `Format::Rgba16F` keeps numbers of 16 bits, so highlights, glow and the sum of many lights are not cut off at 1, and dark
 shades do not show steps. It takes 8 bytes a pixel, holds light (its `space` makes no difference), and is no picture yet: a last pass draws from it on an image of

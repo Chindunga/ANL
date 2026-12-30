@@ -40,7 +40,7 @@ pub fn words(v: &[u32]) -> Vec<u8> { bytes(v.iter().copied(), u32::to_le_bytes) 
 
 pub fn spirv(name: &str) -> &'static [u8] {
     macro_rules! all { ($($n:literal)*) => { match name { $($n => include_bytes!(concat!("../../shaders/", $n, ".spv")), concat!($n, ".o") => include_bytes!(concat!("../../shaders/", $n, ".o.spv")),)* _ => panic!("no {name}") } } }
-    all!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "world.vert" "world.frag" "plain.vert" "plain.frag" "marks.frag" "show.frag" "slopes.frag" "edges.frag" "levels.frag" "split.frag" "bright.frag" "halves.comp" "pair.frag" "fitting.frag")
+    all!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "world.vert" "world.frag" "plain.vert" "plain.frag" "marks.frag" "show.frag" "slopes.frag" "edges.frag" "levels.frag" "split.frag" "bright.frag" "halves.comp" "pair.frag" "fitting.frag" "counts.comp")
 }
 pub fn shader(name: &str, stage: Stage) -> Arc<Shader> {
     let m = Module::parse(spirv(name)).unwrap();

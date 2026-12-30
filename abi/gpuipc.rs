@@ -60,6 +60,11 @@ pub const RENDER: u32 = 12;
 pub const GROUP_OF: u32 = 13;
 /// Draws a pass, described in `a` bytes in the shared memory. Answered when it is done.
 pub const PASS: u32 = 14;
+/// Colours from a part of image `a` to a place in image `b`, another one that holds the same (version 3). Behind the request, u32 each: the size of `a` they are
+/// taken from (0 is its own), column, row, width and height of the part; the size of `b` they go to, and column and row there.
+pub const COPY: u32 = 15;
+/// Like [`RUN`], for as many workgroups as three words say, from byte `c` of storage buffer `b` on (version 3).
+pub const RUN_COUNTED: u32 = 16;
 
 pub const UNIFORM: u32 = 1;
 pub const STORAGE: u32 = 2;

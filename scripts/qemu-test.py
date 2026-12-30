@@ -6450,7 +6450,7 @@ def files_work(q, require):
     keys("ctrl-v"); require(r"files: move Reise copy: done", k, 15); keys("backspace"); require(r"files: /home/alice \(", k, 15)
     # Delete puts it into the trash can without a question; from there it comes back.
     k = q.mark(); keys("r", "delete"); require(r"files: trash Reise: done", k, 15)
-    q.click(510, 390); require(r"files: /home/alice/Library/Trash \(1 item", k, 15); q.shot("files-trash")
+    q.click(510, 410); require(r"files: /home/alice/Library/Trash \(1 item", k, 15); q.shot("files-trash")
     k = q.mark(); keys("r", "meta_l-f10", "p", "ret"); require(r"files: put back Reise: done", k, 15); keys("backspace")
     q.click(510, 278); require(r"files: /home/alice \(", k, 15)
     # Several: with Shift from the keyboard, and with Ctrl held while the pointer presses (on what is first there).
@@ -6462,7 +6462,7 @@ def files_work(q, require):
     k = q.mark(); keys("delete"); require(r"files: trash Reise: done", k, 15); require(r"files: trash Rom: done", k, 15)
     if re.search(r"files: asks", log()[k:]): failures.append("files: the trash can asks")
     # For good only after a question, and Enter alone does not do it.
-    q.click(510, 390); require(r"files: /home/alice/Library/Trash \(2 item", k, 15)
+    q.click(510, 410); require(r"files: /home/alice/Library/Trash \(2 item", k, 15)
     k = q.mark(); keys("r", "delete"); require(r"files: asks \(Delete\)", k, 15); q.shot("files-delete"); keys("ret")
     keys("meta_l-f10", "up", "ret"); require(r"files: asks \(Empty\)", k, 15); q.shot("files-empty"); keys("tab", "ret")
     require(r"files: delete Reise: done", k, 15); require(r"files: delete Rom: done", k, 15)
@@ -7473,7 +7473,7 @@ if os.environ.get("ONLY") == "nic-vendors":
     nic_vendor_smoke("virtio-net-pci", r"virtio-net-10(?:00|41)")
     print("NIC VENDORS SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
     sys.exit(1 if failures else 0)
-GPUTEST = ["a shader leaves what the interpreter makes of it", "it draws what the interpreter draws", "two pictures come of one pass", "light brighter than white is kept", "a texture is seen in the size that fits", "large buffers go there and come back", "what is not there or does not fit is refused", "broken shaders are refused",
+GPUTEST = ["a shader leaves what the interpreter makes of it", "it draws what the interpreter draws", "two pictures come of one pass", "light brighter than white is kept", "a texture is seen in the size that fits", "what a shader counted is drawn, and copied into a texture", "large buffers go there and come back", "what is not there or does not fit is refused", "broken shaders are refused",
            "nobody gets more than the limits", "two workers do not see each other", "work without an end is given up"]
 
 def gpu_worker_checks(q, n, where, limit):

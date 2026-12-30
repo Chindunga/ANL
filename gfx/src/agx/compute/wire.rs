@@ -109,18 +109,20 @@ pub fn pass(p: &Pass) -> Vec<u8> {
         o.0.extend_from_slice(&d.push);
         o.0.resize(o.0.len().next_multiple_of(4), 0);
     }
-    // (Marks, then images beside the first: each only if there is something of it, or of what comes after.)
-    if p.stencil != Load::Keep || p.draws.iter().any(|d| d.mark != 0) || !p.others.is_empty() {
+    // (Marks, then images beside the first, then where counts are: each only if there is something of it, or of what comes after.)
+    let counted = p.draws.iter().any(|d| d.counts.is_some());
+    if p.stencil != Load::Keep || p.draws.iter().any(|d| d.mark != 0) || !p.others.is_empty() || counted {
         match p.stencil { Load::Keep => o.u(0), Load::Clear(m) => { o.u(1); o.u(m.into()); } }
         for d in &p.draws { o.u(d.mark.into()); }
     }
-    if !p.others.is_empty() {
+    if !p.others.is_empty() || counted {
         o.u(p.others.len() as u32);
         for t in &p.others {
             o.u(t.image); o.u(place(SPACES, t.space));
             match t.color { Load::Keep => o.u(0), Load::Clear(c) => { o.u(1); for v in c { o.f(v); } } }
         }
     }
+    if counted { for d in &p.draws { let (b, at) = d.counts.unwrap_or((0, 0)); o.u(b); o.u(at); } }
     o.0
 }
 /// (0 is the number of nothing.)
@@ -141,7 +143,7 @@ pub fn read_pass(b: &[u8]) -> Option<Pass> {
         let n = i.u()? as usize;
         let (push, rest) = i.0.split_at_checked(n.checked_next_multiple_of(4)?)?;
         i.0 = rest;
-        Some(Draw { pipeline, group, push: push[..n].into(), vertices, indices, range, copies, base_vertex, viewport, scissor, mark: 0 })
+        Some(Draw { pipeline, group, push: push[..n].into(), vertices, indices, range, copies, base_vertex, viewport, scissor, mark: 0, counts: None })
     })?;
     let mut stencil = Load::Keep;
     if !i.0.is_empty() {
@@ -149,6 +151,7 @@ pub fn read_pass(b: &[u8]) -> Option<Pass> {
         for d in &mut draws { d.mark = i.byte()?; }
     }
     let others = if i.0.is_empty() { Vec::new() } else { i.list(3, |i| Some(Other { image: i.u()?, space: at(SPACES, i.u()?)?, color: color(i)? }))? };
+    if !i.0.is_empty() { for d in &mut draws { let (b, at) = (some(i.u()?), i.u()?); d.counts = b.map(|b| (b, at)); } }
     i.end(Pass { target, depth_image, area, color: first, space, others, depth, stencil, draws })
 }
 

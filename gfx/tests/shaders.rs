@@ -29,7 +29,7 @@ fn a_module_with_wrong_words_does_no_harm() {
     let mut next = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
     let (mut refused, mut ran) = (0, 0);
     let rounds = if cfg!(debug_assertions) { 1500 } else { 6000 };
-    for name in ["floats.comp", "ints.comp", "flow.comp", "memory.comp", "group.comp", "picture.comp", "world.vert", "world.frag", "slopes.frag", "edges.frag", "split.frag", "bright.frag", "halves.comp"].into_iter().flat_map(|n| [n.to_string(), format!("{n}.o")]) {
+    for name in ["floats.comp", "ints.comp", "flow.comp", "memory.comp", "group.comp", "picture.comp", "world.vert", "world.frag", "slopes.frag", "edges.frag", "split.frag", "bright.frag", "halves.comp", "counts.comp"].into_iter().flat_map(|n| [n.to_string(), format!("{n}.o")]) {
         let good: Vec<u32> = jobs::spirv(&name).chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         let vertex = if name.starts_with("edges") { &plain } else { &vertex };
         assert_eq!(any::run(jobs::spirv(&name), vertex, &fragment), any::Done::Ran, "{name}");

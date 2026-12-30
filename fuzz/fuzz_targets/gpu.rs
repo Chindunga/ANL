@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 mod any;
 
 macro_rules! ours { ($($n:literal)*) => { [$(include_bytes!(concat!("../../gfx/shaders/", $n, ".spv")), include_bytes!(concat!("../../gfx/shaders/", $n, ".o.spv")),)*] } }
-static OURS: [&[u8]; 16] = ours!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "until.comp" "halves.comp");
+static OURS: [&[u8]; 18] = ours!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "until.comp" "halves.comp" "counts.comp");
 static VERTEX: [&[u8]; 4] = ours!("plain.vert" "world.vert");
 static FRAGMENT: [&[u8]; 22] = ours!("plain.frag" "world.frag" "marks.frag" "show.frag" "slopes.frag" "edges.frag" "levels.frag" "fitting.frag" "split.frag" "pair.frag" "bright.frag");
 const LIMITS: Limits = Limits { bytes: 1 << 20, images: 1 << 20, objects: 24, steps: 200_000 };
@@ -57,7 +57,7 @@ fn asked(mut f: From) {
     let mut given = BTreeSet::new();
     for nr in 0..48 {
         if f.0.is_empty() { break; }
-        let mut q = ipc::Ask { op: u32::from(f.byte()) % 16, nr, a: f.some(), b: f.some(), c: f.some(), d: 1 };
+        let mut q = ipc::Ask { op: u32::from(f.byte()) % 18, nr, a: f.some(), b: f.some(), c: f.some(), d: 1 };
         let mut more = Vec::new();
         match q.op {
             ipc::BUFFER => q.b = 1 + q.b % 5,
@@ -101,7 +101,7 @@ fn asked(mut f: From) {
                 let of = |b: u8| given.iter().rev().nth(b as usize % 16).copied().unwrap_or(b.into());
                 let draw = |f: &mut From| compute::Draw {
                     pipeline: of(f.byte()), group: Some(f.byte()).filter(|b| *b < 160).map(of), push: vec![f.byte(); [4, 16, 8, 0][f.byte() as usize % 4]], vertices: vec![(of(f.byte()), u32::from(f.byte()) & !3)],
-                    indices: Some(f.byte()).filter(|b| *b < 60).map(|b| (of(b), 0, IndexFormat::U16)), range: 0..f.byte().into(), copies: 0..1 + u32::from(f.byte() > 250), base_vertex: 0, viewport: viewport(f), scissor: None, mark: f.byte(),
+                    indices: Some(f.byte()).filter(|b| *b < 60).map(|b| (of(b), 0, IndexFormat::U16)), range: 0..f.byte().into(), copies: 0..1 + u32::from(f.byte() > 250), base_vertex: 0, viewport: viewport(f), scissor: None, mark: f.byte(), counts: Some(f.byte()).filter(|b| *b < 60).map(|b| (of(b), u32::from(b & 12))),
                 };
                 let (target, depth_image) = (of(f.byte()), Some(f.byte()).filter(|b| *b > 100).map(of));
                 let area = Area::new(0, 0, 1 + f.byte() as usize % 32, 1 + f.byte() as usize % 32).unwrap();
@@ -112,11 +112,17 @@ fn asked(mut f: From) {
                 m.0[..b.len()].copy_from_slice(&b);
                 q.a = b.len() as u32;
             }
+            ipc::RUN_COUNTED => { (q.b, q.c) = (given.iter().rev().nth(q.b as usize % 16).copied().unwrap_or(q.b), q.c % 32); more = vec![0; [0, 4, 8, 16][f.byte() as usize % 4]]; }
+            ipc::COPY => {
+                q.b = given.iter().rev().nth(q.b as usize % 16).copied().unwrap_or(q.b);
+                let mut small = || match f.byte() { b @ 0..250 => u32::from(b) % 20, _ => f.word() };
+                more = [small() % 3, small(), small(), 1 + small(), 1 + small(), small() % 3, small(), small()].iter().flat_map(|w| w.to_le_bytes()).collect();
+            }
             ipc::RUN => { (q.b, q.c) = (q.b % 70000, q.c % 9); q.d = 1 + u32::from(f.byte() == 255); more = (0..f.byte() as usize).map(|i| i as u8).collect(); }
             _ => {}
         }
         // Many requests are about something there is.
-        if matches!(q.op, ipc::DROP | ipc::WRITE | ipc::READ | ipc::GROUP | ipc::RUN | ipc::UPLOAD | ipc::DOWNLOAD | ipc::GROUP_OF) { if let Some(id) = given.iter().rev().nth(q.a as usize % 16) { q.a = *id; } }
+        if matches!(q.op, ipc::DROP | ipc::WRITE | ipc::READ | ipc::GROUP | ipc::RUN | ipc::RUN_COUNTED | ipc::COPY | ipc::UPLOAD | ipc::DOWNLOAD | ipc::GROUP_OF) { if let Some(id) = given.iter().rev().nth(q.a as usize % 16) { q.a = *id; } }
         let a = serve(&mut w, &q, &more, &mut m);
         assert_eq!(a.nr, nr);
         assert!(a.state <= ipc::ENDLESS || a.state == ipc::PARTS, "a worker on the processor was lost");
@@ -157,7 +163,7 @@ fn answered(mut f: From) {
     let (mut reads, mut lost, mut images) = (Vec::new(), false, Vec::new());
     for [op, a, b] in what {
         let (at, i) = (u32::from(b) * 4, a as usize);
-        match op % 15 {
+        match op % 17 {
             0 => buffers.push(q.buffer(at, if a % 2 == 0 { Kind::Storage } else { Kind::Uniform })),
             1 => if let Some(to) = buffers.get(i % buffers.len().max(1)) { q.write(*to, at, vec![op; if a > 250 { PART + 4 } else { i }]); },
             2 => if let Some(of) = buffers.get(i % buffers.len().max(1)) { let n = if a > 250 { 2 * PART } else { b as usize }; reads.push((q.read(*of, at, n), n)); },
@@ -177,6 +183,8 @@ fn answered(mut f: From) {
                 let others = images.iter().take(b as usize % 6 / 2).map(|(i, _)| Other { image: *i, color: Load::Keep, space: ColorSpace::Srgb }).collect();
                 q.pass(Pass { others, depth_image: images.first().map(|i| i.0).filter(|_| b > 128), stencil: if b > 200 { Load::Clear(b) } else { Load::Keep }, draws, ..Pass::new(*x, Area::new(0, 0, 9, 9).unwrap()) });
             },
+            14 => if let (Some((x, _)), Some((y, _))) = (images.get(i % images.len().max(1)), images.get(b as usize % images.len().max(1))) { q.copy(*x, Area::new(i, 0, if b == 255 { 70_000 } else { 4 }, 3).unwrap(), *y, op.into(), (a.into(), b.into())); },
+            15 => if let (Some(g), Some(x)) = (groups.get(i % groups.len().max(1)), buffers.get(b as usize % buffers.len().max(1))) { q.run_counted(*g, &vec![1; i], (*x, at)); },
             _ => for _ in 0..a % 4 { if let Some(s) = q.step() { heard(s, &mut reads, &mut lost); } },
         }
     }

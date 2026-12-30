@@ -89,7 +89,7 @@ struct Kept { of: Arc<()>, buffer: call::Buffer, memory: call::Memory, window: u
 /// Memory the device and this side both see.
 #[derive(Clone)]
 pub struct Buffer(Arc<Kept>);
-impl Buffer { pub fn bytes(&self) -> u64 { self.0.bytes } }
+impl Buffer { pub fn bytes(&self) -> u64 { self.0.bytes } pub fn what(&self) -> Use { self.0.what } }
 
 struct Built { of: Arc<()>, modules: Vec<call::Module>, sets: Vec<call::SetLayout>, layout: call::PipelineLayout, pipeline: call::Pipeline, wants: Layout, draws: Option<draw::Draws> }
 /// A pipeline: one that computes, or one that draws.

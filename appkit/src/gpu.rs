@@ -80,10 +80,14 @@ pub struct Draw {
     pub scissor: Option<Area>,
     /// The draw's own mark, for a pipeline with a [`Stencil`].
     pub mark: u8,
+    /// How much to draw, if a shader says that: a [`Kind::Storage`] buffer and the byte from which on it says so, instead of `range`, `copies` and
+    /// `base_vertex`. In words: how many corners, how many copies, the first corner, the first copy. With `indices`: how many of them, how many copies,
+    /// the first, what is added to each, the first copy. It counts what is there before the pass begins; what is beyond a buffer is [`Error::Wrong`].
+    pub counts: Option<(Buffer, u32)>,
 }
 impl Draw {
     pub fn new(pipeline: Pipeline, viewport: Viewport, range: Range<u32>) -> Self {
-        Draw { pipeline, group: None, push: Vec::new(), vertices: Vec::new(), indices: None, range, copies: 0..1, base_vertex: 0, viewport, scissor: None, mark: 0 }
+        Draw { pipeline, group: None, push: Vec::new(), vertices: Vec::new(), indices: None, range, copies: 0..1, base_vertex: 0, viewport, scissor: None, mark: 0, counts: None }
     }
 }
 /// Draws on an image, inside `area`, and on those beside it, one after the other: all of them, or nothing if one is refused.
@@ -148,12 +152,14 @@ enum Job {
     Read { r: Reading, from: Buffer, at: u32, data: Vec<u8>, got: usize },
     Image { new: Image, size: (u32, u32), holds: u32, levels: u32 },
     Upload { to: Image, level: u32, part: Part, data: Vec<u8>, sent: usize },
+    Copy { from: Image, part: Part, to: Image, level: u32, at: (u32, u32) },
     Download { r: Reading, from: Image, part: Part, data: Vec<u8>, got: usize },
     Pipeline { new: u32, module: Vec<u8>, entry: String },
     Render { new: u32, modules: Vec<u8>, vertex: u32, names: String, how: Drawing },
     Group { new: u32, of: Pipeline, with: Vec<(u32, u32, Bound)> },
     Pass { w: Work, pass: Pass },
     Run { w: Work, g: Group, push: Vec<u8>, count: [u32; 3] },
+    RunCounted { w: Work, g: Group, push: Vec<u8>, counts: (Buffer, u32) },
     Drop(u32),
     /// Refused before it is asked for.
     Never(What),
@@ -163,8 +169,8 @@ impl Job {
         Some(match self {
             Job::About { .. } | Job::Drop(_) => return None, Job::Never(w) => *w,
             Job::Buffer { new, .. } => What::Buffer(Buffer(*new)), Job::Pipeline { new, .. } | Job::Render { new, .. } => What::Pipeline(Pipeline(*new)), Job::Group { new, .. } => What::Group(Group(*new)),
-            Job::Write { to, .. } => What::Write(*to), Job::Read { r, .. } | Job::Download { r, .. } => What::Read(*r), Job::Run { w, .. } | Job::Pass { w, .. } => What::Run(*w),
-            Job::Image { new, .. } => What::Image(*new), Job::Upload { to, .. } => What::Upload(*to),
+            Job::Write { to, .. } => What::Write(*to), Job::Read { r, .. } | Job::Download { r, .. } => What::Read(*r), Job::Run { w, .. } | Job::RunCounted { w, .. } | Job::Pass { w, .. } => What::Run(*w),
+            Job::Image { new, .. } => What::Image(*new), Job::Upload { to, .. } | Job::Copy { to, .. } => What::Upload(*to),
         })
     }
 }
@@ -228,6 +234,8 @@ impl<W: Wire> Queue<W> {
     }
     /// Runs the pipeline of a group for so many workgroups, with these push constants.
     pub fn run(&mut self, g: Group, push: &[u8], count: [u32; 3]) -> Work { let w = Work(self.name()); self.add(Job::Run { w, g, push: push.into(), count }); w }
+    /// The same for as many workgroups as a shader before said: in three words, from this byte of a [`Kind::Storage`] buffer on (1.25).
+    pub fn run_counted(&mut self, g: Group, push: &[u8], counts: (Buffer, u32)) -> Work { let w = Work(self.name()); self.add(Job::RunCounted { w, g, push: push.into(), counts }); w }
 
     /// An image of colours, all clear (1.25). One of [`Format::Rgba16F`] is for what comes before a picture: it keeps light that is brighter than white
     /// and the finest shades of what is dark, and adds up what is drawn there. What a person is to see a last pass draws from it on one of 8 bits.
@@ -262,6 +270,12 @@ impl<W: Wire> Queue<W> {
     /// The same for one of its sizes: 0 is its own (1.25).
     pub fn upload_level(&mut self, to: Image, level: u32, area: Area, data: Vec<u8>) {
         match Part::of(area, to).filter(|p| p.bytes() == data.len()) { Some(part) => self.add(Job::Upload { to, level, part, data, sent: 0 }), None => self.no(What::Upload(to)) }
+    }
+    /// Copies colours from a part of an image to a place in another one of the same format, or in one of the sizes of a texture (1.25). So what was
+    /// drawn becomes a texture that is seen well from far away, each smaller size drawn from the one before; nothing of it comes here.
+    /// What cannot be copied is refused as [`What::Upload`].
+    pub fn copy(&mut self, from: Image, area: Area, to: Image, level: u32, at: (u32, u32)) {
+        match Part::of(area, from) { Some(part) => self.add(Job::Copy { from, part, to, level, at }), None => self.no(What::Upload(to)) }
     }
     /// Asks for the pixels of a part of an image; those of a depth image are floats (1.25). They come as [`Said::Data`].
     pub fn download(&mut self, from: Image, area: Area) -> Reading {
@@ -376,6 +390,10 @@ impl<W: Wire> Queue<W> {
                 Some(i) => { let ([at, size], n) = part.next(*sent); w.put(&data[*sent..sent + n]); ask(ipc::UPLOAD, [i, at, size, *level]) }
                 None => no(j, Error::Wrong),
             },
+            Job::Copy { from, part, to, level, at } => match (there(from.0), there(to.0)) {
+                (Some(a), Some(b)) => Next::Ask(ipc::COPY, [a, b, 0, 0], [0, part.x, part.y, part.width, part.height, *level, at.0, at.1].iter().flat_map(|w| w.to_le_bytes()).collect()),
+                _ => no(j, Error::Wrong),
+            },
             Job::Download { from, part, got, .. } => match there(from.0) {
                 Some(i) => { let ([at, size], _) = part.next(*got); ask(ipc::DOWNLOAD, [i, at, size, 0]) }
                 None => no(j, Error::Wrong),
@@ -400,6 +418,11 @@ impl<W: Wire> Queue<W> {
                 _ if push.len() > ipc::MORE_MAX => no(j, Error::Limit),
                 Some(g) => Next::Ask(ipc::RUN, [g, count[0], count[1], count[2]], push.clone()),
                 None => no(j, Error::Wrong),
+            },
+            Job::RunCounted { g, push, counts: (b, at), .. } => match (there(g.0), there(b.0)) {
+                _ if push.len() > ipc::MORE_MAX => no(j, Error::Limit),
+                (Some(g), Some(b)) => Next::Ask(ipc::RUN_COUNTED, [g, b, *at, 0], push.clone()),
+                _ => no(j, Error::Wrong),
             },
             Job::Drop(id) => match self.there.remove(id) { Some(n) => Next::Ask(ipc::DROP, [n, 0, 0, 0], Vec::new()), None => Next::Nothing(None) },
         }
@@ -435,8 +458,8 @@ impl<W: Wire> Queue<W> {
                 *got += n;
                 if *got < data.len() { self.jobs.push_front(j); } else { self.said.push_back(Said::Data(*r, core::mem::take(data))); }
             }
-            Job::Run { w, .. } | Job::Pass { w, .. } => self.said.push_back(Said::Done(*w)),
-            Job::Drop(_) | Job::Never(_) => {}
+            Job::Run { w, .. } | Job::RunCounted { w, .. } | Job::Pass { w, .. } => self.said.push_back(Said::Done(*w)),
+            Job::Copy { .. } | Job::Drop(_) | Job::Never(_) => {}
         }
         self.go();
     }
@@ -448,7 +471,7 @@ fn known(p: &Pass, there: impl Fn(u32) -> Option<u32>) -> Option<compute::Pass> 
     let maybe = |n: Option<u32>| match n { None => Some(None), Some(n) => there(n).map(Some) };
     let draws = p.draws.iter().map(|d| Some(compute::Draw {
         pipeline: there(d.pipeline.0)?, group: maybe(d.group.map(|g| g.0))?, push: d.push.clone(), vertices: d.vertices.iter().map(|v| Some((there(v.0.0)?, v.1))).collect::<Option<_>>()?,
-        indices: match d.indices { None => None, Some((b, at, f)) => Some((there(b.0)?, at, f)) }, range: d.range.clone(), copies: d.copies.clone(), base_vertex: d.base_vertex, viewport: d.viewport, scissor: d.scissor, mark: d.mark,
+        indices: match d.indices { None => None, Some((b, at, f)) => Some((there(b.0)?, at, f)) }, range: d.range.clone(), copies: d.copies.clone(), base_vertex: d.base_vertex, viewport: d.viewport, scissor: d.scissor, mark: d.mark, counts: match d.counts { None => None, Some((b, at)) => Some((there(b.0)?, at)) },
     })).collect::<Option<_>>()?;
     let others = p.others.iter().map(|o| Some(Other { image: there(o.image.0)?, color: o.color, space: o.space })).collect::<Option<_>>()?;
     Some(compute::Pass { target: there(p.target.0)?, depth_image: maybe(p.depth_image.map(|i| i.0))?, area: p.area, color: p.color, space: p.space, others, depth: p.depth, stencil: p.stencil, draws })

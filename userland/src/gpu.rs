@@ -160,6 +160,14 @@ impl Gpu {
     /// Pixels into a part of an image (`at` column and row, `size` width and height), and back: what the shared memory has room for.
     pub fn upload(&mut self, i: Image, at: (u32, u32), size: (u32, u32), data: &[u8]) -> Result<(), Error> { self.put(data)?; self.ask(ipc::UPLOAD, [i.0, at.0 | at.1 << 16, size.0 | size.1 << 16, 0], &[]).map(|_| ()) }
     pub fn download(&mut self, i: Image, at: (u32, u32), size: (u32, u32), out: &mut [u8]) -> Result<(), Error> { self.ask(ipc::DOWNLOAD, [i.0, at.0 | at.1 << 16, size.0 | size.1 << 16, 0], &[])?; self.line.take(out); Ok(()) }
+    /// Runs a group for as many workgroups as the three words at `at` in a storage buffer say.
+    pub fn run_counted(&mut self, g: Group, push: &[u8], counts: Buffer, at: u32) -> Result<(), Error> { self.ask(ipc::RUN_COUNTED, [g.0, counts.0, at, 0], push).map(|_| ()) }
+    /// Colours from a part of one image, in one of its sizes, to a place in one of another, which holds the same.
+    pub fn copy(&mut self, from: (Image, u32), at: (u32, u32), size: (u32, u32), to: (Image, u32), there: (u32, u32)) -> Result<(), Error> {
+        let mut more = [0; 32];
+        for (b, w) in more.chunks_exact_mut(4).zip([from.1, at.0, at.1, size.0, size.1, to.1, there.0, there.1]) { b.copy_from_slice(&w.to_le_bytes()); }
+        self.ask(ipc::COPY, [from.0.0, to.0.0, 0, 0], &more).map(|_| ())
+    }
     /// A pipeline that draws, from two modules whose entry points are both "main"; `how`, and what the next two take, as
     /// `gfx::agx::compute::wire` writes it.
     pub fn render(&mut self, vertex: &[u8], fragment: &[u8], how: &[u8]) -> Result<Pipeline, Error> {

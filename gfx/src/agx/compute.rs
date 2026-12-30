@@ -199,6 +199,23 @@ impl<H: Host> Worker<H> {
         }
     }
 
+    /// The same for as many workgroups as three words say, from byte `at` of a storage buffer on.
+    pub fn run_counted(&mut self, group: u32, push: &[u8], (buffer, at): (u32, u32)) -> Result<(), Error> {
+        let mut count = [0; 3];
+        self.counts(buffer, at, &mut count)?;
+        self.run(group, push, count)
+    }
+    /// Words of a storage buffer, as the work before left them.
+    fn counts(&mut self, b: u32, at: u32, out: &mut [u32]) -> Result<(), Error> {
+        let what = match self.a_buffer(b)? { Buffer::There(b) => b.what(), Buffer::Here(b) => b.what };
+        if what != Use::Storage || !at.is_multiple_of(4) { return Err(Error::Range); }
+        let mut bytes = [0; 20];
+        let bytes = bytes.get_mut(..out.len() * 4).ok_or(Error::Range)?;
+        self.read(b, at.into(), bytes)?;
+        for (w, b) in out.iter_mut().zip(bytes.as_chunks::<4>().0) { *w = u32::from_le_bytes(*b); }
+        Ok(())
+    }
+
     /// Lets go of something. What still needs it keeps it until that is gone, too.
     pub fn drop(&mut self, id: u32) -> Result<(), Error> {
         self.things.remove(&id).ok_or(Error::Unknown)?;

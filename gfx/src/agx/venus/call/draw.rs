@@ -26,6 +26,7 @@ mod number {
     pub const BIND_VERTICES: u32 = 105;
     pub const DRAW: u32 = 106;
     pub const DRAW_INDEXED: u32 = 107;
+    pub const COPY_IMAGE: u32 = 113;
     pub const COPY_BUFFER_TO_IMAGE: u32 = 115;
     pub const COPY_IMAGE_TO_BUFFER: u32 = 116;
     pub const CLEAR_COLOR: u32 = 119;
@@ -365,6 +366,12 @@ fn copied(s: &mut Stream, at: u64, area: Rect, part: u32, level: u32) {
 pub fn copy_in(s: &mut Stream, c: Commands, from: Buffer, at: u64, to: Image, area: Rect, part: u32, level: u32) { call(s, COPY_BUFFER_TO_IMAGE, 0); s.u64(c.0); s.u64(from.0); s.u64(to.0); s.i32(Arranged::To as i32); copied(s, at, area, part, level) }
 /// The image is arranged as [`Arranged::From`].
 pub fn copy_out(s: &mut Stream, c: Commands, from: Image, area: Rect, to: Buffer, at: u64, part: u32, level: u32) { call(s, COPY_IMAGE_TO_BUFFER, 0); s.u64(c.0); s.u64(from.0); s.i32(Arranged::From as i32); s.u64(to.0); copied(s, at, area, part, level) }
+/// Colours from a part of one image, arranged as [`Arranged::From`], to a place in another, arranged as [`Arranged::To`]; each in one of its levels.
+pub fn copy(s: &mut Stream, c: Commands, from: (Image, u32), area: Rect, to: (Image, u32), at: (u32, u32)) {
+    call(s, COPY_IMAGE, 0);
+    s.u64(c.0); s.u64(from.0.0); s.i32(Arranged::From as i32); s.u64(to.0.0); s.i32(Arranged::To as i32);
+    s.list(&[()], |s, _| for v in [COLORS, from.1, 0, 1, area.0, area.1, 0, COLORS, to.1, 0, 1, at.0, at.1, 0, area.2, area.3, 1] { s.u32(v); });
+}
 /// All of an image that is arranged as [`Arranged::To`].
 pub fn clear_color(s: &mut Stream, c: Commands, i: Image, v: [f32; 4]) { call(s, CLEAR_COLOR, 0); s.u64(c.0); s.u64(i.0); s.i32(Arranged::To as i32); s.some(); numbers(s, v); s.list(&[()], |s, _| whole(s, COLORS)) }
 /// Marks, if they are among the `parts`, become 0.

@@ -299,6 +299,18 @@ impl<H: Host> Device<H> {
         Ok(())
     }
 
+    /// Colours from a part of one image, in one of its levels, to a place in one of another image, which holds the same.
+    pub fn copy(&mut self, from: &Image, level: u32, area: Area, to: &Image, to_level: u32, at: (u32, u32)) -> Result<(), Error> {
+        let (l, t, w, h) = rect(area.bounds());
+        let there = Area::new(at.0 as usize, at.1 as usize, w as usize, h as usize).map_err(|_| Error::Range)?;
+        let n = w as usize * h as usize * from.0.holds.copied_bytes();
+        self.copies(from, level, area, n)?;
+        if to.0.holds != from.0.holds || !matches!(from.0.holds, Holds::Color(_)) { return Err(Error::Target); }
+        self.copies(to, to_level, there, n)?;
+        if Arc::ptr_eq(&from.0, &to.0) { return Err(Error::Aliased); }
+        self.work(&vec![(from.0.clone(), Arranged::From), (to.0.clone(), Arranged::To)], |s, c| call::copy(s, c, (from.0.image, level), (l, t, w, h), (to.0.image, to_level), at))
+    }
+
     pub(super) fn sampler(&mut self, x: Sampler) -> Result<call::Sampler, Error> {
         if let Some(s) = self.ready.samplers.iter().find(|s| s.0 == x) { return Ok(s.1); }
         let (d, id) = (self.device, call::Sampler(self.name()));

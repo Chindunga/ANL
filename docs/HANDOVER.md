@@ -22,7 +22,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
-| (the commit with this line) | Images of floats (claude) | AGX.md, "Pipelines, groups and passes": `Format::Rgba16F`, `gfx/src/agx/halves.rs`, `Canvas::halves` in `gfx/src/agx/pipeline/draw.rs`, `HOLDS` in `gfx/src/agx/venus/device/draw.rs`, `HALVES` in `abi/gpuipc.rs`; jobs `bright*` and `halves`, rules `floating`, `gputest` |
+| (the commit with this line) | Copies between images, counts out of a buffer (claude) | AGX.md, "Pipelines, groups and passes": `Worker::copy`, `Draw::counts`, `run_counted` in `gfx/src/agx/compute/draw.rs`; `COPY` and `RUN_COUNTED` in `abi/gpuipc.rs`; `Queue::copy` in the SDK; rules `copies` and `counted`, `handed` in `gputest` |
+| `b75c5a2` | Images of floats (claude) | AGX.md, "Pipelines, groups and passes": `Format::Rgba16F`, `gfx/src/agx/halves.rs`, `Canvas::halves` in `gfx/src/agx/pipeline/draw.rs`, `HOLDS` in `gfx/src/agx/venus/device/draw.rs`, `HALVES` in `abi/gpuipc.rs`; jobs `bright*` and `halves`, rules `floating`, `gputest` |
 | `83ad92c` | Backups in Settings (claude) | KERNEL.md, "Settings > Backups"; `gfx/src/backups.rs` (layout, words), `gfx/src/desktop/backups.rs` (what is done), `backup_state` and `backup_on` in `aush/src/backup.rs`; `wire::Secret`, `wire::wipe` |
 | `81d0f06` | Several images of one pass (claude) | AGX.md, "Pipelines, groups and passes": `pipeline::Other`, `Canvas::give` in `gfx/src/agx/pipeline/draw.rs`, `Formats` in `gfx/src/agx/venus/device/draw.rs`; jobs `split*`, rules `targets`, `several` in `gputest` |
 | `c11c66c` | Settings with a sidebar (claude) | DESIGN.md, "Prism"; `gfx/src/sysui.rs` (`settings`, `settings_tab`, `settings_page`), `gfx/src/icons/page.rs`, `Canvas::beside`; what is on a page counts from the page, in tests by `settings_page` and in the QEMU scripts by `settings_at`; suites `accessibility`, `app-permissions`, `prism`, `services`, `display`, `backup`, `clock`, `print` and `wifi` click there |
@@ -179,7 +180,7 @@ Graphics, in the order in which one thing needs the other:
 
 1. Done: viewport, vertex formats, resource binding and pipeline checks; what happens without memory (test `short`); that parts drawn
    again give the whole picture (tests `shaders`, `what_is_drawn_again_is_enough`, `damage`); old frames, alpha and colours (`surface.rs`, `colors.rs`).
-   Open: indirect draws, sizes of a texture that are drawn on.
+   Open: see "What is open here" in [AGX.md](AGX.md).
 2. The device boundary for virtual machines is chosen: an encoder of our own for
    Venus (`gfx/src/agx/venus.rs`), no port of Mesa. Programs compute and draw through
    it: `gpud`, one for each program, with the display driver as its way to

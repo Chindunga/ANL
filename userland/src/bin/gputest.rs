@@ -20,6 +20,7 @@ static ALLOC: UserHeap = UserHeap::empty();
 const HEAP_BYTES: usize = 12 << 20;
 
 static FLOW: &[u8] = include_bytes!("../../../gfx/shaders/flow.comp.o.spv");
+static COUNTS: &[u8] = include_bytes!("../../../gfx/shaders/counts.comp.o.spv");
 static UNTIL: &[u8] = include_bytes!("../../../gfx/shaders/until.comp.o.spv");
 static PLAIN: [&[u8]; 2] = [include_bytes!("../../../gfx/shaders/plain.vert.o.spv"), include_bytes!("../../../gfx/shaders/plain.frag.o.spv")];
 static PAIR: &[u8] = include_bytes!("../../../gfx/shaders/pair.frag.o.spv");
@@ -90,7 +91,7 @@ const HIGH: u32 = 200;
 /// corners, the three pipelines, the group of the last.
 fn picture([first, second, depths, corners, blocks, odd, show, group]: [u32; 8]) -> [compute::Pass; 2] {
     let area = Area::new(0, 0, WIDE as usize, HIGH as usize).unwrap_or_else(|_| exit(1));
-    let draw = |pipeline, group, push: Vec<u8>, range| compute::Draw { pipeline, group, push, vertices: alloc::vec![(corners, 0)], indices: None, range, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(WIDE, HIGH), scissor: None, mark: 1 };
+    let draw = |pipeline, group, push: Vec<u8>, range| compute::Draw { pipeline, group, push, vertices: alloc::vec![(corners, 0)], indices: None, range, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(WIDE, HIGH), scissor: None, mark: 1, counts: None };
     let by = [1.0 / WIDE as f32, -1.0 / HIGH as f32, 0.0, -(HIGH as f32)].iter().flat_map(|f| f.to_le_bytes()).collect();
     let pass = |target, depth_image, depth, stencil, draws| compute::Pass { target, depth_image, area, color: Load::Clear([0.0, 0.2, 0.4, 1.0]), space: ColorSpace::Encoded, others: Vec::new(), depth, stencil, draws };
     let two = alloc::vec![draw(blocks, None, alloc::vec![0; 4], 6..246), draw(odd, None, alloc::vec![0; 4], 0..6)];
@@ -274,7 +275,7 @@ fn sizes(g: &mut Gpu) -> Result<bool, Error> {
         let (scale, size) = ((1 << n) as f32, level_size(TEXTURE, n as u32));
         let push = [scale / TEXTURE.0 as f32, scale / TEXTURE.1 as f32, 0.0, 0.0].iter().flat_map(|f: &f32| f.to_le_bytes()).collect();
         let area = Area::new(0, 0, WIDE as usize, HIGH as usize).map_err(|_| Error::Wrong)?;
-        let draw = compute::Draw { pipeline: p.0, group: Some(group.0), push, vertices: alloc::vec![(b.0, 0)], indices: None, range: 0..6, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(WIDE, HIGH), scissor: None, mark: 0 };
+        let draw = compute::Draw { pipeline: p.0, group: Some(group.0), push, vertices: alloc::vec![(b.0, 0)], indices: None, range: 0..6, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(WIDE, HIGH), scissor: None, mark: 0, counts: None };
         g.pass(&wire::pass(&compute::Pass { target: picture.0, depth_image: None, area, color: Load::Clear([0.0; 4]), space: ColorSpace::Encoded, others: Vec::new(), depth: Load::Keep, stencil: Load::Keep, draws: alloc::vec![draw] }))?;
         g.download(picture, (0, 0), (WIDE, HIGH), &mut out)?;
         // (The last ones have a single row, and every place is on it.)
@@ -290,6 +291,44 @@ fn sizes(g: &mut Gpu) -> Result<bool, Error> {
     g.drop_buffer(b)?;
     g.drop_group(group)?;
     g.drop_pipeline(p)?;
+    Ok(good)
+}
+
+/// A shader says how much is drawn, and the picture goes into a texture and out of it again; nothing of both comes here before the end.
+fn handed(g: &mut Gpu) -> Result<bool, Error> {
+    use aurora_userland::gpuipc::RGBA;
+    let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+    let corners = corners();
+    let (b, asked, counts) = (g.buffer(corners.len() as u32, Kind::Vertex)?, g.buffer(32, Kind::Storage)?, g.buffer(32, Kind::Storage)?);
+    g.write(b, 0, &corners)?;
+    g.write(asked, 0, &words(&[0, 1, 0, 0]))?;
+    g.write(counts, 0, &words(&[0, 1, 0, 0, 0, 0, 1, 1]))?;
+    let (count, p) = (g.compute(COUNTS, "main")?, g.render(PLAIN[0], PLAIN[1], &wire::drawing(&drawing(Format::Rgba8)))?);
+    let group = g.group(count, &[(0, 0, asked), (0, 1, counts)])?;
+    g.run(group, &[], [1, 1, 1])?;
+    let area = Area::new(0, 0, WIDE as usize, HIGH as usize).map_err(|_| Error::Wrong)?;
+    let draw = compute::Draw { pipeline: p.0, group: None, push: 1u32.to_le_bytes().into(), vertices: alloc::vec![(b.0, 0)], indices: None, range: 0..0, copies: 0..0, base_vertex: 0, viewport: Viewport::whole(WIDE, HIGH), scissor: None, mark: 0, counts: Some((counts.0, 0)) };
+    let mut pass = compute::Pass { target: 0, depth_image: None, area, color: Load::Clear([0.0, 0.0, 0.0, 1.0]), space: ColorSpace::Encoded, others: Vec::new(), depth: Load::Keep, stencil: Load::Keep, draws: alloc::vec![draw] };
+    let (first, second, t) = (g.image(WIDE, HIGH, RGBA)?, g.image(WIDE, HIGH, RGBA)?, g.texture(WIDE * 2, HIGH * 2, RGBA, 3)?);
+    pass.target = first.0;
+    g.pass(&wire::pass(&pass))?;
+    // The same, said here.
+    (pass.target, pass.draws[0].range, pass.draws[0].copies, pass.draws[0].counts) = (second.0, 0..6, 0..1, None);
+    g.pass(&wire::pass(&pass))?;
+    let mut all = [alloc::vec![1; (WIDE * HIGH * 4) as usize], alloc::vec![2; (WIDE * HIGH * 4) as usize]];
+    g.download(second, (0, 0), (WIDE, HIGH), &mut all[1])?;
+    let some = all[1].chunks_exact(4).any(|c| c != [0, 0, 0, 255]);
+    g.copy((first, 0), (0, 0), (WIDE, HIGH), (t, 1), (0, 0))?;
+    g.copy((t, 1), (0, 0), (WIDE, HIGH), (second, 0), (0, 0))?;
+    g.download(second, (0, 0), (WIDE, HIGH), &mut all[0])?;
+    let mut good = some && all[0] == all[1] && g.copy((t, 2), (0, 0), (WIDE, HIGH), (second, 0), (0, 0)) == Err(Error::Wrong);
+    g.write(counts, 0, &words(&[600]))?;
+    pass.draws[0].counts = Some((counts.0, 0));
+    good &= g.pass(&wire::pass(&pass)) == Err(Error::Wrong) && g.run_counted(group, &[], counts, 20).is_ok() && g.run_counted(group, &[], counts, 24) == Err(Error::Wrong);
+    for i in [first, second, t] { g.drop_image(i)?; }
+    for b in [b, asked, counts] { g.drop_buffer(b)?; }
+    for p in [count, p] { g.drop_pipeline(p)?; }
+    g.drop_group(group)?;
     Ok(good)
 }
 
@@ -450,6 +489,7 @@ fn main() -> i32 {
     each("two pictures come of one pass", several(&mut g));
     each("light brighter than white is kept", bright(&mut g));
     each("a texture is seen in the size that fits", sizes(&mut g));
+    each("what a shader counted is drawn, and copied into a texture", handed(&mut g));
     each("large buffers go there and come back", carries(&mut g));
     each("what is not there or does not fit is refused", refuses(&mut g));
     each("broken shaders are refused", Ok(checks(&mut g)));

@@ -29,7 +29,7 @@ fn drawing(depth: Option<Depth>, format: Format, space: ColorSpace) -> Drawing {
 }
 fn pipeline<H: Host>(w: &mut Worker<H>, fragment: &str, how: Drawing) -> Result<u32, Error> { w.render((spirv("plain.vert.o"), "main"), (spirv(fragment), "main"), how) }
 fn draw(pipeline: u32, group: Option<u32>, push: Vec<u8>, corners: u32) -> Draw {
-    Draw { pipeline, group, push, vertices: vec![(corners, 0)], indices: None, range: 0..6, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(SIZE.0, SIZE.1), scissor: None, mark: 0 }
+    Draw { pipeline, group, push, vertices: vec![(corners, 0)], indices: None, range: 0..6, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(SIZE.0, SIZE.1), scissor: None, mark: 0, counts: None }
 }
 fn pass(target: u32, depth_image: Option<u32>, color: Load<[f32; 4]>, draws: Vec<Draw>) -> Pass {
     Pass { target, depth_image, area: all(SIZE), color, space: ColorSpace::Encoded, others: vec![], depth: if depth_image.is_some() { Load::Clear(1.0) } else { Load::Keep }, stencil: Load::Keep, draws }
@@ -40,7 +40,7 @@ const BLACK: Load<[f32; 4]> = Load::Clear([0.0, 0.0, 0.0, 1.0]);
 pub fn broken<H: Host>(w: &mut Worker<H>) -> Vec<String> {
     let mut s = Seen { wrong: Vec::new() };
     type Part<H> = fn(&mut Worker<H>, &mut Seen) -> Result<(), Error>;
-    let parts: [(&str, Part<H>); 11] = [("images", images), ("order", order), ("depths", depths), ("stencils", stencils), ("samples", samples), ("targets", targets), ("textures", textures), ("levels", levels), ("floating", floating), ("marks", marks), ("refusals", refusals)];
+    let parts: [(&str, Part<H>); 13] = [("images", images), ("order", order), ("depths", depths), ("stencils", stencils), ("samples", samples), ("targets", targets), ("textures", textures), ("levels", levels), ("floating", floating), ("copies", copies), ("counted", counted), ("marks", marks), ("refusals", refusals)];
     for (name, part) in parts {
         let from = w.last();
         part(w, &mut s).unwrap_or_else(|e| s.wrong.push(format!("{name}: {e:?}")));
@@ -442,6 +442,99 @@ fn floating<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
     for n in 0..3 { let side = 4u32 >> n; w.upload_level(from, n, all((side, side)), &halves::pixel([0.5, 1.0, 1.5, 3.0]).repeat((side * side) as usize))?; }
     w.run(g, &[], [4, 3, 1])?;
     s.is("by a shader", told(&pixels(w, t, SIZE)?), all_of([78.5, -1.625, 2.0625, 2.0]));
+    Ok(())
+}
+
+/// Colours go from one image to another without coming here, also into the smaller sizes of a texture and out of them.
+fn copies<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
+    for f in [Format::Rgba8, Format::Bgra8, Format::Rgba16F] {
+        let holds = Holds::Color(f);
+        let (from, to, t) = (w.image(SIZE.0, SIZE.1, holds)?, w.image(9, 20, holds)?, w.texture(16, 12, f, 4)?);
+        let pixel = w.pixel(from)?;
+        let data: Vec<u8> = (0..192 * pixel).map(|i| (i * 7 % 120) as u8).collect();
+        w.upload(from, all(SIZE), &data)?;
+        // A part of one to another place, and nothing beside it.
+        w.copy((from, 0), part(3, 2, 10, 11), (to, 0), (2, 11))?;
+        let mut want = vec![0; 180 * pixel];
+        for y in 0..9 { want[((y + 11) * 9 + 2) * pixel..][..7 * pixel].copy_from_slice(&data[((y + 2) * 16 + 3) * pixel..][..7 * pixel]); }
+        s.is(&format!("{f:?}, a part"), pixels(w, to, (9, 20))? == want, true);
+        // Into a size of a texture, from there to another texture, and back to an image.
+        w.copy((from, 0), part(4, 5, 12, 11), (t, 1), (0, 0))?;
+        let again = w.texture(8, 6, f, 2)?;
+        w.copy((t, 1), part(1, 0, 8, 6), (again, 0), (1, 0))?;
+        w.copy((again, 0), part(1, 1, 8, 6), (to, 0), (0, 0))?;
+        let mut back = vec![0; 35 * pixel];
+        w.download(to, part(0, 0, 7, 5), &mut back)?;
+        let taken: Vec<u8> = (6..11).flat_map(|y| data[(y * 16 + 5) * pixel..][..7 * pixel].to_vec()).collect();
+        s.is(&format!("{f:?}, by a texture"), back == taken, true);
+        // It is seen by what samples it, and the other sizes are as they were.
+        let mut other = vec![1; 192 * pixel];
+        w.download_level(t, 0, all(SIZE), &mut other)?;
+        s.is("the other sizes", other == vec![0; 192 * pixel], true);
+        // What is not there, does not fit or is another kind.
+        for (what, a, r, b, at, want) in [
+            ("a part beyond the first", (from, 0), part(3, 2, 17, 4), (to, 0), (0, 0), Error::Range), ("a place beyond the second", (from, 0), part(0, 0, 9, 9), (to, 0), (0, 12), Error::Range),
+            ("a place far beyond it", (from, 0), part(0, 0, 9, 9), (to, 0), (u32::MAX, 0), Error::Range), ("a size that is not there", (t, 4), part(0, 0, 1, 1), (to, 0), (0, 0), Error::Range),
+            ("nor there", (from, 0), part(0, 0, 1, 1), (t, 4), (0, 0), Error::Range), ("a smaller size than that", (from, 0), part(0, 0, 9, 2), (t, 1), (0, 0), Error::Range),
+            ("onto itself", (from, 0), part(0, 0, 2, 2), (from, 0), (4, 4), Error::Aliased), ("nothing", (0, 0), part(0, 0, 2, 2), (to, 0), (0, 0), Error::Unknown),
+        ] { s.is(what, w.copy(a, r, b, at), Err(want)); }
+        let (buffer, depth, another) = (w.buffer(64, Use::Storage)?, w.image(SIZE.0, SIZE.1, Holds::Depth)?, w.image(SIZE.0, SIZE.1, if f == Format::Rgba8 { BGRA } else { RGBA })?);
+        s.is("a buffer", w.copy((from, 0), part(0, 0, 1, 1), (buffer, 0), (0, 0)), Err(Error::Unknown));
+        s.is("another format", w.copy((from, 0), part(0, 0, 1, 1), (another, 0), (0, 0)), Err(Error::Target));
+        s.is("depths for colours", w.copy((depth, 0), part(0, 0, 1, 1), (from, 0), (0, 0)), Err(Error::Target));
+        let deep = w.image(SIZE.0, SIZE.1, Holds::Depth)?;
+        s.is("depths", w.copy((depth, 0), part(0, 0, 1, 1), (deep, 0), (0, 0)), Err(Error::Target));
+        s.is("what is still there", pixels(w, from, SIZE)? == data, true);
+    }
+    Ok(())
+}
+
+/// How much a pass draws and how many workgroups run, a shader has said before, in a buffer.
+fn counted<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
+    let blocks = [(0, 0, 4, 12), (4, 0, 9, 12), (9, 0, 16, 12)];
+    let colors = [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]];
+    let corners: Vec<u8> = blocks.iter().zip(colors).flat_map(|(b, c)| block(*b, 0.5, c)).collect();
+    let (corners, order) = (filled(w, &corners, Use::Vertex)?, filled(w, &(0..18u16).flat_map(u16::to_le_bytes).collect::<Vec<u8>>(), Use::Index)?);
+    let (asked, counts) = (filled(w, &words(&[1, 0, 0, 0, 0, 7, 0, 0]), Use::Storage)?, filled(w, &words(&[0, 1, 0, 0, 0, 0, 1, 1]), Use::Storage)?);
+    let c = w.pipeline(spirv("counts.comp"), "main")?;
+    let g = w.group(c, &[(0, 0, With::Buffer(asked)), (0, 1, With::Buffer(counts))])?;
+    let t = w.image(SIZE.0, SIZE.1, RGBA)?;
+    let p = pipeline(w, "plain.frag.o", drawing(None, Format::Rgba8, ColorSpace::Encoded))?;
+    // (What is said in the draw itself does not count then.)
+    let of = |counts, indices| Draw { counts: Some(counts), indices, range: 3..99, copies: 7..9, base_vertex: -5, ..draw(p, None, words(&[1]), corners) };
+    let seen = |w: &mut Worker<H>, draws: Vec<Draw>| -> Result<[[u8; 4]; 3], Error> {
+        w.pass(&pass(t, None, BLACK, draws))?;
+        let got = pixels(w, t, SIZE)?;
+        Ok([(2, 5), (6, 5), (12, 5)].map(|(x, y)| at(&got, x, y)))
+    };
+    let (red, green, blue, none) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [0, 0, 0, 255]);
+    s.is("nothing is asked for yet", seen(w, vec![of((counts, 0), None)])?, [none; 3]);
+    w.run(g, &[], [1, 1, 1])?;
+    s.is("one of the first four", seen(w, vec![of((counts, 0), None)])?, [red, none, none]);
+    // As many groups as it counted (one) look at the first four once more, and those (two) at all.
+    w.run_counted(g, &[], (counts, 20))?;
+    s.is("two", seen(w, vec![of((counts, 0), None)])?, [red, green, none]);
+    w.run_counted(g, &[], (counts, 20))?;
+    s.is("four are more than there are", seen(w, vec![of((counts, 0), None)]), Err(Error::Range));
+    let mut now = [0; 32];
+    w.read(counts, 0, &mut now)?;
+    s.is("what was counted", &now[..], &words(&[24, 1, 0, 0, 0, 4, 1, 1])[..]);
+    // With indices, from another place of the buffer, beside a draw that says it itself.
+    let some = filled(w, &words(&[0, 6, 1, 6, 6, 0, 6, 1, 6, 0, 0, 6, 0, 0, 0, 0]), Use::Storage)?;
+    let indexed = Some((order, 0, aurora_gfx::agx::pipeline::IndexFormat::U16));
+    s.is("the third by its indices", seen(w, vec![of((some, 4), indexed)])?, [none, none, blue]);
+    s.is("the second, and the first as always", seen(w, vec![of((some, 24), indexed), draw(p, None, words(&[1]), corners)])?, [red, green, none]);
+    s.is("no copy of it", seen(w, vec![of((some, 44), None)])?, [none; 3]);
+    w.write(some, 0, &words(&[u32::MAX, 1, 2, 0, 6, u32::MAX, 0, 0, 0, 1 << 20, 1 << 20, 1 << 20]))?;
+    for (what, counts, indices, want) in [
+        ("more than all", (some, 0), None, Error::Range), ("copies without end", (some, 16), None, Error::Range), ("the same by indices", (some, 0), indexed, Error::Range),
+        ("words that begin beyond the buffer", (some, 64), None, Error::Range), ("words that end there", (some, 52), None, Error::Range), ("one that ends there with indices", (some, 48), indexed, Error::Range),
+        ("no whole word", (some, 2), None, Error::Range), ("far beyond", (some, u32::MAX - 3), None, Error::Range), ("a buffer for corners", (corners, 0), None, Error::Range), ("an image", (t, 0), None, Error::Unknown),
+    ] { s.is(what, seen(w, vec![draw(p, None, words(&[1]), corners), of(counts, indices)]), Err(want)); }
+    s.is("nothing of all that is drawn", at(&pixels(w, t, SIZE)?, 2, 5), none);
+    for (what, counts, want) in [("groups without end", (some, 36), Err(Error::Limit)), ("no groups", (some, 24), Ok(())), ("groups beyond the buffer", (some, 56), Err(Error::Range)), ("groups in a buffer for indices", (order, 0), Err(Error::Range))] {
+        s.is(what, w.run_counted(g, &[], counts), want);
+    }
     Ok(())
 }
 

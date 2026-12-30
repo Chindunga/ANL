@@ -19,6 +19,21 @@ pub struct Draw {
     /// Of the indices if there are any, else of the vertices.
     pub range: Range<u32>, pub copies: Range<u32>, pub base_vertex: i32,
     pub viewport: Viewport, pub scissor: Option<Area>, pub mark: u8,
+    /// Where `range`, `copies` and `base_vertex` are instead: from this byte of a storage buffer on, in the words that Vulkan has for this. How many
+    /// indices, how many copies, the first index, what is added to each, the first copy; without indices how many vertices, copies, the first of each.
+    pub counts: Option<(u32, u32)>,
+}
+impl Draw {
+    fn counted(&mut self, w: &[u32]) -> Result<(), Error> {
+        let range = |first: u32, n: u32| Some(first..first.checked_add(n)?);
+        let (r, c, base) = match (self.indices, w) {
+            (Some(_), &[n, copies, first, base, from]) => (range(first, n), range(from, copies), base as i32),
+            (None, &[n, copies, first, from, ..]) => (range(first, n), range(from, copies), 0),
+            _ => (None, None, 0),
+        };
+        (self.range, self.copies, self.base_vertex) = (r.ok_or(Error::Range)?, c.ok_or(Error::Range)?, base);
+        Ok(())
+    }
 }
 /// Draws on an image, inside `area`, and on the `others` beside it. (See [`pipeline::Pass`].)
 #[derive(Clone, Debug, PartialEq)]
@@ -152,6 +167,28 @@ impl<H: Host> Worker<H> {
         }
     }
 
+    /// Colours from a part of one image, in one of its sizes, to a place in one of another image that holds the same.
+    pub fn copy(&mut self, from: (u32, u32), area: Area, to: (u32, u32), at: (u32, u32)) -> Result<(), Error> {
+        let (l, t, r, b) = area.bounds();
+        let there = Area::new(at.0 as usize, at.1 as usize, r - l, b - t).map_err(|_| Error::Range)?;
+        let part = |w: &Self, (id, level), area| { let n = (r - l).checked_mul(b - t).and_then(|n| n.checked_mul(w.pixel(id).ok()?)).ok_or(if w.an_image(id).is_ok() { Error::Range } else { Error::Unknown })?; w.part_of(id, level, area, n) };
+        let (f, i) = (part(self, from, area)?, part(self, to, there)?);
+        if f.holds() != i.holds() { return Err(Error::Target); }
+        if from.0 == to.0 { return Err(Error::Aliased); }
+        match (f, i, &mut self.place) {
+            (Image::There(f), Image::There(i), Place::Device(d)) => Ok(d.copy(&f, from.1, area, &i, to.1, at)?),
+            (Image::Here(f), Image::Here(i), Place::Processor(p)) => {
+                let (Pixels::Color(source), Pixels::Color(target)) = (f.pixels, i.pixels) else { return Err(Error::Target) };
+                let pixel = f.holds.copied_bytes();
+                let (w, tw) = (level_size(f.size, from.1).0, level_size(i.size, to.1).0);
+                let (from, to) = p.images.two_levels((source, from.1), (target, to.1)).ok_or(Error::Unknown)?;
+                for ((a, _), (b, _)) in Processor::rows(w, area, pixel).zip(Processor::rows(tw, there, pixel)) { to[b].copy_from_slice(&from[a]); }
+                Ok(())
+            }
+            _ => Err(Error::Unknown),
+        }
+    }
+
     /// A pipeline that draws, from the entry points of two SPIR-V modules.
     pub fn render(&mut self, vertex: (&[u8], &str), fragment: (&[u8], &str), how: Drawing) -> Result<u32, Error> {
         self.room()?;
@@ -224,7 +261,22 @@ impl<H: Host> Worker<H> {
     }
 
     /// Draws a pass. When this returns it is done, all of it or nothing.
+    ///
+    /// Counts that are in buffers are those from before the pass, whatever its shaders write there. They are read first and then treated as any others:
+    /// a device is only given what is within the buffers of the draw.
     pub fn pass(&mut self, pass: &Pass) -> Result<(), Error> {
+        if pass.draws.iter().all(|d| d.counts.is_none()) { return self.pass_of(pass); }
+        let mut pass = pass.clone();
+        for d in &mut pass.draws {
+            let Some((b, at)) = d.counts.take() else { continue };
+            let words = if d.indices.is_some() { 5 } else { 4 };
+            let mut w = [0; 5];
+            self.counts(b, at, &mut w[..words])?;
+            d.counted(&w[..words])?;
+        }
+        self.pass_of(&pass)
+    }
+    fn pass_of(&mut self, pass: &Pass) -> Result<(), Error> {
         let (target, depth) = (self.an_image(pass.target)?.clone(), pass.depth_image.map(|d| self.an_image(d).cloned()).transpose()?);
         // What a pass with more than one sample has of its own is memory of images as well, while it lasts.
         let samples = pass.draws.first().map_or(Samples::One, |d| match self.things.get(&d.pipeline) { Some(Thing::Pipeline(Pipeline::There(p))) => p.drawing().map_or(Samples::One, |d| d.samples), Some(Thing::Pipeline(Pipeline::Draws(p))) => p.drawing().samples, _ => Samples::One });

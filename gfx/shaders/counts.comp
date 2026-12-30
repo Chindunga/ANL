@@ -1,0 +1,9 @@
+#version 450
+// Counts what is asked for, in the words a draw and a run after this take their numbers from.
+layout(local_size_x = 4) in;
+layout(std430, set = 0, binding = 0) readonly buffer Asked { uint asked[8]; };
+layout(std430, set = 0, binding = 1) buffer Counts { uint number, copies, first, base, from, groups[3]; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < 8u && asked[i] != 0u) { atomicAdd(number, 6u); atomicAdd(groups[0], 1u); }
+}

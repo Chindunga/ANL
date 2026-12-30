@@ -683,6 +683,13 @@ says) and every invocation 2^22 of them.
   draws from it on one of 8 bits. `agx::halves` turns numbers into halves, to the nearest one; Vulkan lets a device cut the rest off instead, so results
   may differ by a thousandth of what they are, and what is beyond 65504 may be the largest number or infinite. An image that a shader writes has to be of the format it
   says (`Binding` when the group is made). The older ways to draw (rectangles, surfaces, layers) and the screen take images of bytes only, and say `Format` else.
+- **From image to image** colours go with `Worker::copy`: a part of one image, or of one of the sizes of a texture, to a place in another one of the same
+  format (`vkCmdCopyImage` on a device). So the smaller sizes of a texture are drawn by the program itself, each from the one before, on an image of
+  that size; a texture in several sizes is not drawn on directly. An image is not copied onto itself (`Aliased`), and depths stay where they are (`Target`).
+- **Counts out of a buffer** (`Draw::counts`, `Worker::run_counted`): a shader says how much the next pass draws, or how many workgroups run, in the words Vulkan
+  has for it (`VkDrawIndirectCommand` and the others). They are read before the pass begins, checked like any other numbers and then said in the draw. A
+  device never takes them from the buffer itself: with `vkCmdDrawIndirect` a wrong number could name an index beyond its buffer, which Vulkan does not
+  define unless `robustBufferAccess2` is there. It costs reading twenty bytes, and what a shader writes there during the pass counts for the next one.
 - **Slopes** say how a value changes from one pixel to the next: a line can be as wide far away as it is near. The pixels of such a shader
   are drawn four at a time, two next to two from an even place on, as Vulkan has it; those of the four that are not drawn run for the others to
   compare with, and neither write to memory nor count. All slopes are the finest there are: from the pixel beside, and from the one above or below.
@@ -730,7 +737,7 @@ and the fuzz target `spirv` change words of these shaders and run what still pas
 
 ### What is open here
 
-- Indirect draws, sizes of a texture that are drawn on. (Samples that one would read in a shader, or keep between passes.)
+- Samples that a shader reads, or that are kept between passes. A pass that takes many draws from one buffer (`multiDrawIndirect`).
 - Speed. The interpreter is for comparing and for small pictures; the desktop's own drawing does not go through it.
 
 ## A Vulkan device behind messages (Venus) · 2026-12-29

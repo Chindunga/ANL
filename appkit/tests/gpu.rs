@@ -373,3 +373,36 @@ fn light_brighter_than_white_comes_back() {
     assert!(seen[2] == bytes);
     assert_eq!((seen.len(), line.0.borrow().w.used_images()), (3, 8 * (16 + 3 + 90_000)));
 }
+
+/// What was drawn becomes the smaller size of a texture, and is seen from as far away as that one is for.
+#[test]
+fn a_drawn_picture_goes_into_a_texture() {
+    let mut q = Queue::new(Line::new(Limits::default()));
+    let drawn = q.image(6, 5, Format::Rgba8);
+    q.pass(Pass { color: Load::Clear([1.0, 0.0, 0.0, 1.0]), ..Pass::new(drawn, area(0, 0, 6, 5)) });
+    let t = q.texture(8, 8, Format::Rgba8, 3);
+    q.copy(drawn, area(1, 1, 4, 4), t, 1, (0, 0));
+    let p = q.render((include_bytes!("../../gfx/shaders/plain.vert.o.spv"), "main"), (include_bytes!("../../gfx/shaders/fitting.frag.o.spv"), "main"), drawing(None));
+    let g = q.group(p, &[(0, 0, Bound::TextureAndSampler(t, ColorSpace::Encoded, Sampler::new(Filter::Nearest, appkit::gpu::Wrap::Repeat)))]);
+    let v = q.buffer(3 * 32, Kind::Vertex);
+    let corners: Vec<f32> = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0f32]].iter().flat_map(|c| [c[0], c[1], 0.5, 1.0, 0.0, 0.0, 0.0, 0.0]).collect();
+    q.write(v, 0, corners.iter().flat_map(|f| f.to_le_bytes()).collect());
+    let i = q.image(2, 2, Format::Rgba8);
+    for scale in [1.0f32, 2.0, 4.0] {
+        let push = [scale / 8.0, scale / 8.0, 0.0, 0.0].iter().flat_map(|f: &f32| f.to_le_bytes()).collect();
+        let d = Draw { group: Some(g), push, vertices: vec![(v, 0)], ..Draw::new(p, appkit::gpu::Viewport::whole(2, 2), 0..3) };
+        q.pass(Pass { color: Load::Clear([0.0, 1.0, 0.0, 1.0]), draws: vec![d], ..Pass::new(i, area(0, 0, 2, 2)) });
+        q.download(i, area(0, 0, 1, 1));
+    }
+    // Not as large as that, another format, and an image that was let go of.
+    let halves = q.image(8, 8, Format::Rgba16F);
+    q.copy(drawn, area(0, 0, 5, 4), t, 1, (0, 0));
+    q.copy(drawn, area(0, 0, 4, 4), halves, 0, (0, 0));
+    q.drop_image(halves);
+    q.copy(halves, area(0, 0, 4, 4), t, 1, (0, 0));
+    let said = all(&mut q);
+    let seen: Vec<_> = said.iter().filter_map(|s| if let Said::Data(_, d) = s { Some(&d[..]) } else { None }).collect();
+    assert_eq!(seen, [[0; 4], [255, 0, 0, 255], [0; 4]]);
+    let refused: Vec<_> = said.iter().filter_map(|s| if let Said::Refused(w, e) = s { Some((*w, *e)) } else { None }).collect();
+    assert_eq!(refused, [(What::Upload(t), Error::Wrong), (What::Upload(halves), Error::Wrong), (What::Upload(t), Error::Wrong)]);
+}

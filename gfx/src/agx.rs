@@ -1544,6 +1544,15 @@ pub mod resources {
             let i = self.image_mut(h).ok()?;
             match n.checked_sub(1) { None => Some(&mut i.bytes), Some(n) => i.smaller.get_mut(n as usize).map(|b| &mut b[..]) }
         }
+        /// One level of an image to read from, and one of another image to write to.
+        pub(super) fn two_levels(&mut self, from: (ImageHandle, u32), to: (ImageHandle, u32)) -> Option<(&[u8], &mut [u8])> {
+            let (a, b) = (from.0.slot, to.0.slot);
+            self.image(from.0).and(self.image(to.0)).ok()?;
+            let (left, right) = self.slots.split_at_mut_checked(a.max(b)).filter(|_| a != b)?;
+            let (source, target) = if a < b { (left.get(a)?, right.first_mut()?) } else { (&*right.first()?, left.get_mut(b)?) };
+            let (source, target) = (source.image.as_ref()?, target.image.as_mut()?);
+            Some((match from.1.checked_sub(1) { None => &source.bytes, Some(n) => source.smaller.get(n as usize)? }, match to.1.checked_sub(1) { None => &mut target.bytes, Some(n) => target.smaller.get_mut(n as usize)? }))
+        }
         /// The bytes of an image, whatever its state.
         pub(super) fn raw(&self, h: ImageHandle) -> Option<&[u8]> { Some(&self.image(h).ok()?.bytes) }
         pub(super) fn raw_mut(&mut self, h: ImageHandle) -> Option<&mut [u8]> { Some(&mut self.image_mut(h).ok()?.bytes) }

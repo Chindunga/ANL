@@ -55,6 +55,7 @@ fn done<H: Host>(w: &mut Worker<H>, q: &Ask, more: &[u8], m: &mut impl Shared) -
             w.group(q.a, &with).map(id)
         }
         ipc::RUN => w.run(q.a, more, [q.b, q.c, q.d]).map(|()| (0, 0)),
+        ipc::RUN_COUNTED => w.run_counted(q.a, more, (q.b, q.c)).map(|()| (0, 0)),
         ipc::IMAGE => {
             let holds = match q.c {
                 ipc::RGBA => Holds::Color(Format::Rgba8), ipc::BGRA => Holds::Color(Format::Bgra8), ipc::HALVES => Holds::Color(Format::Rgba16F),
@@ -78,6 +79,11 @@ fn done<H: Host>(w: &mut Worker<H>, q: &Ask, more: &[u8], m: &mut impl Shared) -
             w.group(q.a, &with).map(id)
         }
         ipc::PASS => { let p = wire::read_pass(&taken(m, q.a)?).ok_or(Error::Range)?; w.pass(&p).map(|()| (0, 0)) }
+        ipc::COPY => {
+            let [level, x, y, width, height, to_level, to_x, to_y] = ipc::words::<8>(more).ok_or(Error::Range)?;
+            let area = Area::new(x as usize, y as usize, width as usize, height as usize).map_err(|_| Error::Range)?;
+            w.copy((q.a, level), area, (q.b, to_level), (to_x, to_y)).map(|()| (0, 0))
+        }
         _ => Err(Error::Unknown),
     }
 }
