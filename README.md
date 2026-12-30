@@ -355,6 +355,7 @@ For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE
 - A PNG, JPEG or BMP file opens in [Pictures](docs/PICTURES.md): Left and Right go through the folder, + and - make it larger
   and smaller, R and L turn it. Use as Wallpaper in its menu in Files puts it
   [behind the windows](docs/PICTURES.md#a-picture-as-the-wallpaper).
+- View > Everything as Cards in Files, or the third button in its title bar, shows small pictures of the pictures in a folder.
 - Space in Files shows a quick look at what is chosen: a picture, how a text begins, or what it is. The arrow keys go on to the
   next one, Space or Esc takes it away, Enter opens the file.
 - Files makes folders (Ctrl+N), gives other names (F2), copies and moves (Ctrl+C, Ctrl+X and Ctrl+V, or dragging onto a

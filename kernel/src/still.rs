@@ -1,4 +1,4 @@
-//! A person's picture on its way to the desktop, for the wallpaper or a quick look: the kernel brings the file to a `mediad` of
+//! A person's picture on its way to the desktop, for the wallpaper, a quick look or a small one in Files: the kernel brings the file to a `mediad` of
 //! its own, which has the console, memory and messages only, and takes back the pixels, never anything read from the file
 //! itself. The desktop goes on meanwhile.
 use crate::player::{self, ipc};
@@ -12,7 +12,7 @@ const READ_WAIT_MS: u64 = 60_000;
 
 /// What the picture is for.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum For { /** It covers so many pixels. */ Wallpaper, /** All of it, in at most so many. */ Look }
+pub enum For { /** It covers so many pixels. */ Wallpaper, /** All of it, in at most so many. */ Look, /** The same, small: beside others in a folder. */ Preview }
 
 /// Where the pixels are in `mediad`, how many there are (across, down), and how large the picture in the file is.
 pub type Got = (u64, (usize, usize), (u32, u32));
@@ -35,8 +35,9 @@ impl Still {
         msg.extend_from_slice(&size.to_le_bytes());
         msg.extend_from_slice(&w.to_le_bytes());
         msg.extend_from_slice(&h.to_le_bytes());
-        msg.push(if what == For::Look { ipc::STILL_WHOLE } else { ipc::STILL_COVER });
-        let dec = player::Decoder::start(size, image, &msg, None)?;
+        msg.push(if what == For::Wallpaper { ipc::STILL_COVER } else { ipc::STILL_WHOLE });
+        // (Nobody waits for a small one.)
+        let dec = player::Decoder::start(size, image, &msg, (what == For::Preview).then_some(crate::sysabi::PRIO_LOW))?;
         Ok(Still { dec, size_px: (w, h), what, since: player::now_ms() })
     }
     /// Brings the parts of the file that `mediad` wants now. Err: they cannot be read.
@@ -46,7 +47,7 @@ impl Still {
         wrong.map_or(Ok(()), Err)
     }
     pub fn pid(&self) -> u32 { self.dec.pid }
-    fn fits(&self, w: u32, h: u32) -> bool { match self.what { For::Wallpaper => (w, h) == self.size_px, For::Look => w <= self.size_px.0 && h <= self.size_px.1 } }
+    fn fits(&self, w: u32, h: u32) -> bool { match self.what { For::Wallpaper => (w, h) == self.size_px, For::Look | For::Preview => w <= self.size_px.0 && h <= self.size_px.1 } }
 
     /// None while it is being read; then where the pixels are in `mediad`, or why there are none. They are gone with this.
     pub fn ready(&self) -> Option<Result<Got, String>> {

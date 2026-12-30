@@ -39,13 +39,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
 
     /// Whether the signed-in person can have this file as their wallpaper, and how long it is. What has a level above public
-    /// cannot be: it would show in every picture of the screen, and to whoever passes by.
+    /// cannot be: it would show in every picture of the screen, and to whoever passes by. (The same goes for small pictures in Files.)
     pub fn wallpaper_file(&mut self, path: &str) -> Result<u64, String> {
         if !aurora_gfx::is_picture(path) { return Err(String::from("only PNG, JPEG and BMP pictures can be shown")); }
         let c = self.cred();
         let st = self.fs.stat(&c, path).map_err(|e| String::from(e.as_str()))?;
         let l = self.label_of(path);
-        if l > 0 { return Err(format!("it is marked {}, and a wallpaper is seen by whoever is near", mac::name(l))); }
+        if l > 0 { return Err(format!("it is marked {}, and what always shows is seen by whoever is near", mac::name(l))); }
         if st.size > WALLPAPER_MOST { return Err(format!("it is larger than {} MiB", WALLPAPER_MOST >> 20)); }
         Ok(st.size)
     }

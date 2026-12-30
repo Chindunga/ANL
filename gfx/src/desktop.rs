@@ -46,6 +46,7 @@ mod menus;
 mod motion;
 mod fade;
 pub(crate) mod glance;
+pub mod previews;
 mod notices;
 pub mod ownkeys;
 mod printers;
@@ -2440,6 +2441,7 @@ impl Desktop {
         if self.band_tick() { r = Redraw::Full; }
         if self.motion_tick() { r = Redraw::Full; }
         if self.glance_follow(p) { r = Redraw::Full; }
+        self.previews_tick(p);
         if self.fade_tick() { r = Redraw::Full; }
         if self.shelf_tick(p) { r = Redraw::Full; }
         if let Some(l) = self.locked.as_mut() {
@@ -3151,7 +3153,7 @@ impl Desktop {
             return Some(Redraw::Full);
         }
         if let Some(k) = filelist::view_buttons(r.w).filter(|_| app == App::Files).and_then(|b| b.iter().position(|b| b.contains(lx, ly))) {
-            self.files_view(filelist::View { rows: k == 1, ..self.files.view }, p);
+            self.files_view(filelist::View { how: filelist::How::ALL[k], ..self.files.view }, p);
             return Some(Redraw::Full);
         }
         let room = if app == App::Files { filelist::view_room(r.w) } else { 0.0 };

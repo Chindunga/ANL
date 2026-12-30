@@ -52,6 +52,9 @@ The space bar in Files shows the picture that is chosen without opening it; the 
 works for the same kinds of file, up to 32 MiB, and needs no permission, as no program gets the file: the system has it decoded for the desktop alone,
 in the way described below for the wallpaper.
 
+With View > Everything as Cards in Files every picture in the folder shows itself, small, in the same way. A picture that is marked as not public
+has a plain icon there.
+
 ## A picture as the wallpaper
 
 Right-click a picture in Files and choose Use as Wallpaper, or press the place "Your picture" in Settings > Appearance, which leads to

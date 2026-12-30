@@ -1363,14 +1363,21 @@ fn a_quick_look_shows_how_a_text_begins_to_those_who_may_read_it() {
     assert_eq!(s.glance("", 0, 0), Ok(Glance::Nothing));
     for name in ["nothing.png", "nothing.txt"] { assert!(s.glance(&format!("/home/alice/{name}"), 700, 400).is_err()); }
     assert!(s.glance("/home/alice", 700, 400).is_err());
+    // The same for a small one beside others in a folder, but that is only for pictures.
+    assert_eq!(["/home/alice/p.PNG", "/home/alice/a.txt", "/home/alice/nothing.png", "/home/alice", ""].map(|p| s.preview(p, 100, 78).is_ok()), [true, false, false, false, true]);
     s.exec("become admin 0000");
     s.exec("nest /public/vault");
     for f in ["x.txt", "x.png"] { s.exec(&format!("put /public/vault/{f} launch codes")); }
     s.exec("label /public/vault confidential");
+    // What is not for everybody shows when a person who may see it asks for it, not by itself.
+    assert_eq!(s.glance("/public/vault/x.png", 700, 400), Ok(Glance::Picture));
+    assert!(s.preview("/public/vault/x.png", 100, 78).is_err_and(|e| e.contains("marked confidential")));
     s.exec("become alice 1111");
+    assert!(s.preview("/public/vault/x.png", 100, 78).is_err());
     for f in ["x.txt", "x.png"] { assert_eq!(s.glance(&format!("/public/vault/{f}"), 700, 400), Err("above your clearance".into())); }
     s.exec("become bob 2222");
     for f in ["a.txt", "p.PNG"] { assert!(s.glance(&format!("/home/alice/{f}"), 700, 400).is_err(), "of another person"); }
+    assert!(s.preview("/home/alice/p.PNG", 100, 78).is_err(), "of another person");
 }
 
 #[test]

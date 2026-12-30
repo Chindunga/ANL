@@ -53,11 +53,16 @@ draws the sheet that asks for a name or whether to delete, and three `Provider` 
 
 - **Nothing is written over.** A copy beside its original, or where the name is taken, gets the next free name ("letter
   copy.txt", "letter copy 2.txt"). A move or a new name that is taken is refused and says so.
-- **Folders are cards over the list of files, or rows in one list with them.** Two buttons in the title bar change it, and
+- **Folders are cards over the list of files, or rows in one list with them, or everything is a card.** Three buttons in the title bar change it, and
   the View menu. A press on the heading of a column sorts by name, date, kind or size, the largest and the newest first; a
   second press turns it round. Folders stay together before the files. Names go by what a person reads: "file 2" before "file 10",
   capital and small letters alike. In a list the headings stay in sight. When a window has no room, the date goes first, then the
   kind. Each person's choice is kept (`files` in `~/.aura-prefs`). `gfx/src/filelist.rs` has the orders and the columns.
+- **Small pictures.** With everything as cards a picture shows itself, all of it in at most 100 x 78 points (`gfx/src/desktop/previews.rs`), any
+  other file its icon, and under its name a file has what the folder is sorted by. Only the cards that show are read, one after the other, each by
+  [a `mediad` of its own](KERNEL.md#the-media-decoder-process) with low priority, and one that is scrolled away or left behind is given up. What was read stays
+  in memory while there is room (4 million pixels, 1000 files) and until the file changes, and goes when another person signs in. A file that is
+  marked above public has its icon: nobody asked for it, and whoever is near would see it. The log says how many there are, not which.
 - **A quick look** at what is chosen, with the space bar or from the File menu (`gfx/src/desktop/glance.rs`): a picture in its own shape,
   how a text begins (the first 16 KiB, a heading and a list in Markdown drawn as such, programs with letters of one width), or for
   everything else its icon, and always what it is, how large, from when and who can read it. The arrow keys go on in the folder and the

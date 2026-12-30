@@ -439,6 +439,9 @@ pub trait Provider {
     /// What is in a file, for a quick look: of a picture all of it, in at most `w` x `h` pixels. Only the last one asked for
     /// comes; without a path none does.
     fn glance(&mut self, _path: &str, _w: u32, _h: u32) -> Result<Glance, String> { Ok(Glance::Nothing) }
+    /// Has a picture in the folder that shows read in at most `w` x `h` pixels, for its card: it comes with `Cmd::Preview`. As
+    /// with `glance` only the last one asked for does. A file whose picture is not for everybody who is near has none.
+    fn preview(&mut self, _path: &str, _w: u32, _h: u32) -> Result<(), String> { Err(String::from("pictures cannot be read here")) }
     /// Remembers how the person wants the desktop to look (the keys and values of `Effect::Look`).
     fn keep(&mut self, _key: &str, _value: &str) -> Result<(), String> { Err(String::from("not available here")) }
     /// Remembers which windows the person has open (`desktop::again`); empty: it is forgotten.

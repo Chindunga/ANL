@@ -895,7 +895,8 @@ asked for, copies them page by page into `desktopd` (`Cmd::Backdrop`) and ends t
 
 A quick look at a picture in Files is the same with `STILL_WHOLE` (all of the picture in its own shape, not enlarged, instead of its middle over the
 whole size) and `Cmd::Glance`. Here the pixels may have any size up to the one asked for, and `of_w` and `of_h` say how large the picture is in its
-file. There is at most one `mediad` for the wallpaper and one for the look; a new request ends the one before.
+file. There is at most one `mediad` for the wallpaper, one for the look and one for the small pictures of Files (`Cmd::Preview`, the same as a look, with
+low priority); a new request ends the one before.
 
 ## ACPI events
 

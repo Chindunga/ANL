@@ -26,23 +26,36 @@ impl By {
     }
 }
 
-/// `down`: the last name, the newest or the largest first. `rows`: folders are in the list with the files.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct View { pub by: By, pub down: bool, pub rows: bool }
+/// How a folder shows: its folders as cards over a list of its files, all in the list, or all as cards, pictures with a small one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum How { #[default] Folders, List, Cards }
 
-impl Default for View { fn default() -> View { View { by: By::Name, down: false, rows: false } } }
+impl How {
+    pub const ALL: [How; 3] = [How::Folders, How::List, How::Cards];
+    /// In the kept choice and in the log.
+    fn id(self) -> &'static str { match self { How::Folders => "", How::List => "rows", How::Cards => "cards" } }
+    /// In the View menu, and what its button is called.
+    pub fn choice(self) -> &'static str { match self { How::Folders => "Folders as Cards", How::List => "Everything as a List", How::Cards => "Everything as Cards" } }
+}
+
+/// `down`: the last name, the newest or the largest first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View { pub by: By, pub down: bool, pub how: How }
+
+impl Default for View { fn default() -> View { View { by: By::Name, down: false, how: How::Folders } } }
 
 impl View {
     /// Sorted by another column, or by the same one the other way round. What changed last and what is large is looked for
     /// more often than its opposite.
     pub fn sorted(self, by: By) -> View { View { by, down: if self.by == by { !self.down } else { matches!(by, By::Changed | By::Size) }, ..self } }
-    pub fn text(self) -> String { alloc::format!("{}{}{}", self.by.id(), if self.down { " down" } else { "" }, if self.rows { " rows" } else { "" }) }
+    pub fn text(self) -> String { alloc::format!("{}{}{}", self.by.id(), if self.down { " down" } else { "" }, match self.how { How::Folders => "", How::List => " rows", How::Cards => " cards" }) }
     pub fn parse(t: &str) -> Option<View> {
         let mut w = t.split(' ').peekable();
         let first = w.next()?;
         let by = By::ALL.into_iter().find(|b| b.id() == first)?;
-        let (down, rows) = (w.next_if_eq(&"down").is_some(), w.next_if_eq(&"rows").is_some());
-        w.next().is_none().then_some(View { by, down, rows })
+        let down = w.next_if_eq(&"down").is_some();
+        let how = w.next().map_or(Some(How::Folders), |t| [How::List, How::Cards].into_iter().find(|h| h.id() == t))?;
+        w.next().is_none().then_some(View { by, down, how })
     }
 }
 
@@ -153,7 +166,7 @@ pub fn columns(f: &mut Fonts, s: &FilesState, w: f32) -> Columns {
     let heads = [By::Changed, By::Kind, By::Size].map(&mut head);
     let l = crate::theme::locale();
     let changed = heads[0].max(wide(Face::Regular, T_SMALL, &[&l.date(2030, 10, 30), &l.time(22, 58), &l.day(30, 10)]));
-    let kinds: Vec<&str> = s.kinds.iter().filter(|k| s.view.rows || **k != "Folder").map(|k| tr(k)).collect();
+    let kinds: Vec<&str> = s.kinds.iter().filter(|k| s.view.how == How::List || **k != "Folder").map(|k| tr(k)).collect();
     let kind = heads[1].max(wide(Face::Regular, T_SMALL, &kinds));
     let size = heads[2].max(wide(Face::Regular, T_SMALL, &["1023.9 MB", &crate::theme::items(99)]));
     let head = wide(Face::Semibold, T_LABEL, &[tr("ACCESS")]) * 1.12;
@@ -182,13 +195,13 @@ impl Columns {
     }
 }
 
-/// The two buttons in the title bar: folders as cards, everything as a list. A narrow window has them in the View menu only.
-pub fn view_buttons(w: f32) -> Option<[Rect; 2]> {
-    let r = |k: f32| Rect::new(w - 180.0 + 31.0 * k, crate::theme::TITLE_H * 0.5 - 13.0, 31.0, 26.0);
-    (w >= 640.0).then(|| [r(0.0), r(1.0)])
+/// The buttons in the title bar, one for each [`How`]. A narrow window has them in the View menu only.
+pub fn view_buttons(w: f32) -> Option<[Rect; 3]> {
+    let r = |k: f32| Rect::new(w - 211.0 + 31.0 * k, crate::theme::TITLE_H * 0.5 - 13.0, 31.0, 26.0);
+    (w >= 680.0).then(|| [r(0.0), r(1.0), r(2.0)])
 }
 /// How much further left the Print button of Files is for them.
-pub fn view_room(w: f32) -> f32 { if view_buttons(w).is_some() { 72.0 } else { 0.0 } }
+pub fn view_room(w: f32) -> f32 { if view_buttons(w).is_some() { 103.0 } else { 0.0 } }
 
 #[cfg(test)]
 mod tests {
@@ -213,11 +226,11 @@ mod tests {
 
     #[test]
     fn a_view_as_text() {
-        for by in By::ALL { for down in [false, true] { for rows in [false, true] {
-            let v = View { by, down, rows };
+        for by in By::ALL { for down in [false, true] { for how in How::ALL {
+            let v = View { by, down, how };
             assert_eq!(View::parse(&v.text()), Some(v));
         } } }
-        for bad in ["", "date", "name  down", "name rows down", "name down rows x", "Name", " name"] { assert_eq!(View::parse(bad), None, "{bad:?}"); }
+        for bad in ["", "date", "name  down", "name rows down", "name down rows x", "name rows cards", "name cards down", "name ", "Name", " name"] { assert_eq!(View::parse(bad), None, "{bad:?}"); }
         let v = View::default().sorted(By::Size);
         assert_eq!((v.text().as_str(), v.sorted(By::Size).text().as_str(), v.sorted(By::Name).text().as_str()), ("size down", "size", "name"));
     }

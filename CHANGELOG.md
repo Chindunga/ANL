@@ -25,6 +25,7 @@
 - A quick look: the space bar in Files shows what is chosen without opening it, a picture in its own shape, how a text begins, or what kind of file it is, how large and from when. The arrow keys go on to the next one. It is in the File menu, too.
 - Notes keeps the spaces at the beginning of a line, so that programs and lists within lists look as they were written. With large text the lines have the room they need.
 - Why a picture cannot be shown is said in the chosen language.
+- Files can show everything in a folder as cards, and pictures show themselves, small (View > Everything as Cards, or the third button in the title bar). Only what is on the screen is read, each picture in a locked-in process of its own; one that is marked as not public keeps its icon.
 - Large text (Settings > Accessibility > Text size) no longer writes one line over another: in the Terminal, in Notes and in a quick look the lines move apart, words on buttons stay in their middle and on them, and long lines in Software are broken instead of cut.
 - Fixed: a program could choose the name of a file so wide that the end of the question for permission, which says who asks, did not show. All of it shows now, whatever is in it.
 - Files: in a folder deep down, the title bar left out the name of the folder that is open. It leaves out the first ones on the way now.

@@ -218,6 +218,13 @@ impl Provider for Console {
         if g == aurora_gfx::provider::Glance::Picture { let abs = self.s.abs(path); self.open_still(&abs, w, h, still::For::Look)?; }
         Ok(g)
     }
+    fn preview(&mut self, path: &str, w: u32, h: u32) -> Result<(), String> {
+        self.drop_still(still::For::Preview);
+        self.s.preview(path, w, h)?;
+        if path.is_empty() { return Ok(()); }
+        let abs = self.s.abs(path);
+        self.open_still(&abs, w, h, still::For::Preview)
+    }
     fn set_volume(&mut self, percent: u8, muted: bool) { aush::Host::set_volume(&mut self.s.host, percent, muted); }
     fn next_keyboard(&mut self) { crate::keyboard::next_layout(); }
     fn keep(&mut self, key: &str, value: &str) -> Result<(), String> { self.s.keep_look(key, value) }
@@ -568,8 +575,9 @@ impl Console {
         let (size, data) = self.take_up(abs)?;
         match still::Still::open(size, &image, w, h, what) {
             Ok(st) => {
+                // (Of small ones there are as many as a folder has.)
                 let whose = if what == still::For::Look { "quick look" } else { "wallpaper" };
-                serial::write_line(&format!("[ ok ] {}: a picture of {} KiB is read in mediad (pid {}, uid {}, console/memory/messages only) for {}x{}", whose, size / 1024, st.pid(), player::MEDIA_UID, w, h));
+                if what != still::For::Preview { serial::write_line(&format!("[ ok ] {}: a picture of {} KiB is read in mediad (pid {}, uid {}, console/memory/messages only) for {}x{}", whose, size / 1024, st.pid(), player::MEDIA_UID, w, h)); }
                 self.stills.push((st, data));
                 Ok(())
             }

@@ -3,7 +3,8 @@
 use crate::canvas::{mix, rgb, Canvas, Color};
 use crate::chrome::controls;
 use crate::desktop::Rect;
-use crate::filelist::{self, By, View};
+use crate::desktop::previews::Previews;
+use crate::filelist::{self, By, How, View};
 use crate::icons;
 use crate::provider::{style, Item, Vol, TRASH};
 use crate::text::{direction, Face, Fonts};
@@ -436,13 +437,15 @@ pub struct FilesState {
     /// Something in it changed since it was read: when to read it again. And when it was read.
     pub stale: Option<u64>,
     pub read_at: u64,
+    /// The small pictures it has, for everything as cards.
+    pub small: Previews,
 }
 
 impl FilesState {
     /// At a folder of which nothing is known yet.
     pub fn at(path: String) -> FilesState {
         FilesState { path, trail: Vec::new(), items: Vec::new(), view: View::default(), kinds: Vec::new(), now: 0, zone: String::new(), heads: Vec::new(), sel: None, more: Vec::new(), from: None,
-            error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, stale: None, read_at: 0 }
+            error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, stale: None, read_at: 0, small: Previews::default() }
     }
 }
 
@@ -578,7 +581,7 @@ impl FilesGeo {
     /// How far to scroll so that slot `i` shows whole; the first ones bring their heading along.
     pub fn reveal(&self, i: usize) -> f32 {
         let Some(s) = self.slots.get(i) else { return self.scroll };
-        let head = if s.card { if i < self.cols { 46.0 } else { 0.0 } } else if i == self.cards && self.files_y.is_some() { 52.0 } else { 0.0 };
+        let head = if s.card { if i < self.cols && self.folders_y.is_some() { 46.0 } else { 0.0 } } else if i == self.cards && self.files_y.is_some() { 52.0 } else { 0.0 };
         let (top, bottom) = (s.y - self.top - 8.0 - head, s.y + s.h - self.top - self.view + 8.0);
         if top < 0.0 { (self.scroll + top).max(0.0) } else if bottom > 0.0 { self.scroll + bottom } else { self.scroll }
     }
@@ -591,6 +594,8 @@ impl FilesGeo {
 const FOOT: f32 = 34.0;
 
 pub const CARD_H: f32 = 128.0;
+/// Where files are cards, too.
+pub const TALL_CARD_H: f32 = 144.0;
 pub const CARD_GAP: f32 = 12.0;
 pub const ROW_H: f32 = 32.0;
 
@@ -599,24 +604,27 @@ const LIST_HEAD: f32 = 30.0;
 
 /// Lays out every item; `scroll` is brought back to what there is to scroll.
 pub fn files_layout(s: &FilesState, w: f32, h: f32, scroll: f32) -> FilesGeo {
-    let (items, rows) = (&s.items, s.view.rows && !s.items.is_empty());
+    let (items, rows, all) = (&s.items, s.view.how == How::List && !s.items.is_empty(), s.view.how == How::Cards);
+    let card_h = if all { TALL_CARD_H } else { CARD_H };
     let x0 = RAIL_W + 20.0;
     let cw = w - RAIL_W - 40.0;
-    let folders: Vec<usize> = (0..items.len()).filter(|&i| items[i].folder && !rows).collect();
-    let files: Vec<usize> = (0..items.len()).filter(|&i| !items[i].folder || rows).collect();
+    let folders: Vec<usize> = (0..items.len()).filter(|&i| all || items[i].folder && !rows).collect();
+    let files: Vec<usize> = (0..items.len()).filter(|&i| !all && (!items[i].folder || rows)).collect();
     let top = TITLE_H + if rows { LIST_HEAD } else { 0.0 };
     let cols = (((cw + CARD_GAP) / (118.0 + CARD_GAP)) as usize).max(1);
     let card_w = (cw - (cols - 1) as f32 * CARD_GAP) / cols as f32;
     let mut g = FilesGeo { slots: Vec::new(), cards: folders.len(), cols, folders_y: None, files_y: None, top, height: 0.0, view: (h - FOOT - top).max(1.0), scroll: 0.0 };
     let mut y = if rows { top + 4.0 } else { TITLE_H + 16.0 };
     if !folders.is_empty() {
-        g.folders_y = Some(y);
-        y += 30.0;
+        if !all {
+            g.folders_y = Some(y);
+            y += 30.0;
+        }
         for (k, &i) in folders.iter().enumerate() {
             let (c, r) = (k % cols, k / cols);
-            g.slots.push(Slot { item: i, x: x0 + c as f32 * (card_w + CARD_GAP), y: y + r as f32 * (CARD_H + CARD_GAP), w: card_w, h: CARD_H, card: true });
+            g.slots.push(Slot { item: i, x: x0 + c as f32 * (card_w + CARD_GAP), y: y + r as f32 * (card_h + CARD_GAP), w: card_w, h: card_h, card: true });
         }
-        y += folders.len().div_ceil(cols) as f32 * (CARD_H + CARD_GAP) + 4.0;
+        y += folders.len().div_ceil(cols) as f32 * (card_h + CARD_GAP) + 4.0;
     }
     if !files.is_empty() {
         if !rows {
@@ -798,20 +806,26 @@ fn chevron(cv: &mut Canvas, x: f32, y: f32, c: Color, right: bool) {
     cv.line(x + 1.5 * d, y, x - 2.5 * d, y + 4.0, 1.5, c, 1.0);
 }
 
-/// Folders as cards, or everything as a list: the one in use is in the accent colour.
-fn draw_view_buttons(cv: &mut Canvas, both: [Rect; 2], rows: bool, acc: Color, pal: &Pal) {
-    let (a, b) = (both[0], both[1]);
-    if cv.strong { cv.raised(a.x, a.y, a.w + b.w, a.h, 9.0, 0.07); } else { cv.fill_rrect(a.x, a.y, a.w + b.w, a.h, 9.0, pal.ink, 0.07); }
-    let on = both[rows as usize];
+/// How the folder shows: the button of the one in use is in the accent colour.
+fn draw_view_buttons(cv: &mut Canvas, all: [Rect; 3], how: How, acc: Color, pal: &Pal) {
+    let [a, b, e] = all;
+    let wide = e.x + e.w - a.x;
+    if cv.strong { cv.raised(a.x, a.y, wide, a.h, 9.0, 0.07); } else { cv.fill_rrect(a.x, a.y, wide, a.h, 9.0, pal.ink, 0.07); }
+    let on = all[How::ALL.iter().position(|h| *h == how).unwrap_or(0)];
     let ink = cv.accented(on.x + 2.0, on.y + 2.0, on.w - 4.0, on.h - 4.0, 7.0, acc, 0.30);
-    let c = |k: bool| if k == rows { ink } else { pal.ink2 };
+    let c = |h: How| if h == how { ink } else { pal.ink2 };
     let (mx, my) = (a.x + a.w * 0.5, a.y + a.h * 0.5);
-    for (dx, dy) in [(-5.5, -5.5), (0.8, -5.5), (-5.5, 0.8), (0.8, 0.8)] { cv.fill_rrect(mx + dx, my + dy, 4.7, 4.7, 1.4, c(false), 1.0); }
+    for (dx, dy) in [(-5.5, -5.5), (0.8, -5.5), (-5.5, 0.8), (0.8, 0.8)] { cv.fill_rrect(mx + dx, my + dy, 4.7, 4.7, 1.4, c(How::Folders), 1.0); }
     let mx = b.x + b.w * 0.5;
     for k in [-1.0, 0.0, 1.0] {
-        cv.fill_rrect(mx - 6.0, my + k * 4.4 - 0.8, 2.2, 1.6, 0.8, c(true), 1.0);
-        cv.fill_rrect(mx - 2.2, my + k * 4.4 - 0.8, 8.2, 1.6, 0.8, c(true), 1.0);
+        cv.fill_rrect(mx - 6.0, my + k * 4.4 - 0.8, 2.2, 1.6, 0.8, c(How::List), 1.0);
+        cv.fill_rrect(mx - 2.2, my + k * 4.4 - 0.8, 8.2, 1.6, 0.8, c(How::List), 1.0);
     }
+    // A picture: the sun over hills.
+    let (mx, c) = (e.x + e.w * 0.5, c(How::Cards));
+    cv.stroke_rrect(mx - 7.0, my - 5.5, 14.0, 11.0, 2.4, 1.4, c, 1.0);
+    cv.fill_circle(mx - 2.8, my - 1.9, 1.3, c, 1.0);
+    cv.lines(&[[mx - 5.0, my + 3.2, mx - 1.6, my + 0.6], [mx - 1.6, my + 0.6, mx - 0.2, my + 1.8], [mx - 0.2, my + 1.8, mx + 2.4, my - 1.0], [mx + 2.4, my - 1.0, mx + 5.0, my + 1.6]], 1.3, c, 1.0);
 }
 
 /// The headings of the columns, and at the one the folder is sorted by which way.
@@ -905,7 +919,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         }
     }
     if s.printable().is_some() { crate::printsheet::draw_title_button(cv, f, w - filelist::view_room(w), pal); }
-    if let Some(both) = filelist::view_buttons(w) { draw_view_buttons(cv, both, s.view.rows, acc, pal); }
+    if let Some(both) = filelist::view_buttons(w) { draw_view_buttons(cv, both, s.view.how, acc, pal); }
     controls(cv, w - 8.0, hy, pal.dark);
     cv.fill_rect(cx0 as i32, TITLE_H as i32, (w - RAIL_W) as i32, 1, pal.hairline, 1.0);
 
@@ -951,10 +965,21 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             } else {
                 cv.stroke_rrect(sl.x, sl.y, sl.w, sl.h, 14.0, 1.0, pal.hairline, 1.0);
             }
-            let papers = s.sub.get(sl.item).copied().flatten().unwrap_or(0);
-            icons::folder_rich(cv, sl.x + 14.0, sl.y + 14.0, 66.0, 52.0, &it.name, acc, papers);
+            let inside = s.sub.get(sl.item).copied().flatten();
+            if it.folder { icons::folder_rich(cv, sl.x + 14.0, sl.y + 14.0 + (sl.h - CARD_H) * 0.5, 66.0, 52.0, &it.name, acc, inside.unwrap_or(0)); }
+            else {
+                // On a ground of its own: a small picture, or the sign of its kind.
+                let r = Rect::new(sl.x + 6.0, sl.y + 6.0, sl.w - 12.0, sl.h - 58.0);
+                cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, pal.surface2, if sel { 0.6 } else { 1.0 });
+                let (cx, cy) = (r.x + r.w * 0.5, r.y + r.h * 0.5);
+                match (s.small.of(&s.path, it, cv.scale()), icons::AppIcon::launcher(&it.name).filter(|_| s.path.ends_with("/Applications"))) {
+                    (Some(pic), _) => cv.centred(pic, (r.x, r.y, r.w, r.h)),
+                    (_, Some(icon)) => icons::app(cv, icon, cx, cy, 54.0),
+                    _ => icons::file(cv, icons::FileIcon::for_name(&it.name, s.path == "/bin").0, cx, cy, 56.0),
+                }
+            }
             // Badge: Public pill, or a lock for folders you cannot open.
-            let readable = s.sub.get(sl.item).copied().flatten().is_some();
+            let readable = !it.folder || inside.is_some();
             if it.public && !in_public {
                 let bw = f.measure(Face::Semibold, 10.0, tr("Public"), 0.0) + 14.0;
                 let ink = cv.tinted(sl.x + sl.w - bw - 10.0, sl.y + 12.0, bw, 18.0, 9.0, AMBER, 0.18, pal);
@@ -963,14 +988,15 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
                 cv.fill_circle(sl.x + sl.w - 20.0, sl.y + 21.0, 10.0, pal.surface2, 1.0);
                 icons::lock(cv, sl.x + sl.w - 25.0, sl.y + 15.5, 10.0, pal.ink3, 1.0);
             }
-            let mut label = it.name.clone();
-            while f.measure(Face::Semibold, T_BODY, &label, 0.0) > sl.w - 24.0 && label.chars().count() > 3 { label.pop(); }
-            if label != it.name { label.pop(); label.push('…'); }
-            f.draw(cv, Face::Semibold, T_BODY, sl.x + 14.0, sl.y + 92.0 - f.apart(), &label, pal.ink, 1.0, 0.0);
-            let sub = match s.sub.get(sl.item).copied().flatten() {
-                Some(0) => told("Empty"), Some(n) => crate::theme::items(n as u64), None => String::from(tr("Private")),
+            let label = f.fit(Face::Semibold, T_BODY, &it.name, sl.w - 24.0, DOTS);
+            f.draw(cv, Face::Semibold, T_BODY, sl.x + 14.0, sl.y + sl.h - 36.0 - f.apart(), &label, pal.ink, 1.0, 0.0);
+            // (Of a file what the folder is sorted by.)
+            let sub = match (inside, s.view.by) {
+                _ if !it.folder => match s.view.by { By::Changed => s.when(it.changed), By::Kind => String::from(tr(filelist::kind(&it.name, false, s.path == "/bin"))), _ => size_text(it.size) },
+                (Some(0), _) => told("Empty"), (Some(n), _) => crate::theme::items(n as u64), _ => String::from(tr("Private")),
             };
-            f.draw(cv, Face::Regular, T_SMALL, sl.x + 14.0, sl.y + 110.0 + f.apart() * 0.4, &sub, pal.ink3, 1.0, 0.0);
+            let sub = f.fit(Face::Regular, T_SMALL, &sub, sl.w - 24.0, DOTS);
+            f.draw(cv, Face::Regular, T_SMALL, sl.x + 14.0, sl.y + sl.h - 18.0 + f.apart() * 0.4, &sub, pal.ink3, 1.0, 0.0);
         } else {
             let cy = sl.y + sl.h * 0.5;
             if sel { cv.fill_rrect(sl.x, sl.y + 1.0, sl.w, sl.h - 2.0, 9.0, acc, if pal.dark { 0.22 } else { 0.14 }); }

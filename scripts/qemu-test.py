@@ -2203,7 +2203,7 @@ def system_controls(q, tag, key, require):
     for _ in range(6):
         if re.search(r"reader: Sort by Name, ", log()[n:]): break
         key("tab", r"reader: [^\n]+")
-    require(r"reader: Folders as Cards, list item, selected, 1 of 2", n); require(r"reader: Search, button", n); require(r"reader: Home, list item, selected, \d of \d", n)
+    require(r"reader: Folders as Cards, list item, selected, 1 of 3", n); require(r"reader: Search, button", n); require(r"reader: Home, list item, selected, \d of \d", n)
     # The headings of its columns: along them with the arrows, and sorted with Enter.
     require(r"reader: Sort by Name, list item, ascending, selected, 1 of \d", n)
     key("right", r"reader: Sort by [^\n]*, list item, 2 of \d"); key("left", r"reader: Sort by Name, list item, ascending, selected"); key("ret", r"files: view name down(?=\s)")
@@ -6705,8 +6705,16 @@ def own_look(q, require):
     k = q.mark(); keys("f"); require(r"files: the quick look is closed", k, 15); require(r"files: select F\.PNG", k, 15)
     k = q.mark(); keys("spc"); require(r"quick look: not shown: not a picture that can be shown", k, 60); time.sleep(0.5); q.shot("glance-none")
     k = q.mark(); keys("up"); require(glance, k, 30); keys("esc"); require(r"files: the quick look is closed", k, 15)
+    # The folder as cards: a small picture of each that is one, one after the other, and of the first with all its colours.
+    t0 = time.time(); k = q.mark(); q.click(191, 16); require(r"menu: View", k, 15); keys("e", "e", "ret"); require(r"files: view name cards(?=\s)", k, 15)
+    require(r"files: small pictures: 4 of 5 there", k, 200); print(f"  small pictures: five files, one of 4000x3000, after {time.time() - t0:.1f} s"); time.sleep(1.0); q.shot("small-pictures")
+    with open("target/shots/small-pictures.ppm", "rb") as f: f.readline(); f.readline(); f.readline(); px = f.read()
+    n = sum(1 for i in range(2, len(px), 3) if abs(px[i] - 96) <= 1 and px[i - 2] + px[i - 1] > 8)
+    if not 6000 < n < 9000: failures.append(f"small pictures: {n} pixels have the large picture's blue, not some 7000")
+    # Gone and back again they are there at once: nothing is read twice.
+    k = q.mark(); q.click(191, 16); require(r"menu: View", k, 15); keys("f", "ret"); require(r"files: view name(?=\s)", k, 15)
     keys("b"); time.sleep(0.5)
-    if re.search(r"quick look[^\n]*(PNG|SHOW)", log()): failures.append("quick look: the log names a file")
+    if re.search(r"(quick look|small picture)[^\n]*(PNG|SHOW)", log()): failures.append("quick look: the log names a file")
     k = q.mark(); keys("compose"); require(r"menu: of what is chosen", k, 15); q.shot("menu-picture"); keys("u", "ret"); require(r"menu: chose Use as Wallpaper", k, 15)
     t0 = time.time(); require(read, k, 30); require(r"wallpaper: read by mediad", k, 200); require(r"look: own wallpaper, accent Teal", k, 30)
     print(f"  own look: a 4000x3000 PNG is the wallpaper after {time.time() - t0:.1f} s"); time.sleep(1.0); q.shot("wall-own"); seen("wall-own", True)

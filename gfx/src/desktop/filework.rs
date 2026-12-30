@@ -234,7 +234,7 @@ impl Desktop {
     }
     pub(super) fn files_shown(&mut self, view: filelist::View) {
         if view == self.files.view { return; }
-        let turned = view.rows != self.files.view.rows;
+        let turned = view.how != self.files.view.how;
         self.files.show(view);
         // What the keyboard is on is in sight; without it the folder begins at its beginning.
         if let Some(r) = self.wins.iter().find(|w| w.app == App::Files).map(|w| w.r) {

@@ -446,6 +446,7 @@ const WORDS: &[[&str; 5]] = &[
     ["Folder", "Ordner", "Dossier", "مجلد", "תיקייה"],
     ["Folders as Cards", "Ordner als Karten", "Dossiers en cartes", "المجلدات كبطاقات", "תיקיות ככרטיסים"],
     ["Everything as a List", "Alles als Liste", "Tout en liste", "الكل كقائمة", "הכול כרשימה"],
+    ["Everything as Cards", "Alles als Karten", "Tout en cartes", "الكل كبطاقات", "הכול ככרטיסים"],
     ["Sort by Name", "Nach Name sortieren", "Trier par nom", "ترتيب حسب الاسم", "מיון לפי שם"],
     ["Sort by Date Changed", "Nach Änderungsdatum sortieren", "Trier par date de modification", "ترتيب حسب تاريخ التعديل", "מיון לפי תאריך השינוי"],
     ["Sort by Kind", "Nach Art sortieren", "Trier par type", "ترتيب حسب النوع", "מיון לפי סוג"],

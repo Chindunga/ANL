@@ -792,7 +792,7 @@ fn sorted_and_shown_as_a_person_wants() {
     press(&mut t, "Sort by Size");
     assert_eq!(order(&t), "Documents Trip file10.txt big.bin letter.txt File2.txt budget.csv");
     press(&mut t, "Everything as a List");
-    assert!(t.d.files.view.rows && t.chosen() == "letter.txt");
+    assert!(t.d.files.view.how == filelist::How::List && t.chosen() == "letter.txt");
     press(&mut t, "Sort by Date Changed");
     assert_eq!(order(&t), "Documents Trip file10.txt File2.txt budget.csv big.bin letter.txt");
     assert_eq!(t.p.kept.iter().map(|k| format!("{} {}", k.0, k.1)).collect::<Vec<_>>(), ["files size down", "files size", "files size rows", "files changed down rows"]);
@@ -806,10 +806,16 @@ fn sorted_and_shown_as_a_person_wants() {
     press(&mut t, "View");
     press(&mut t, "Sort by Date Changed");
     assert_eq!((t.d.files.view.text().as_str(), t.p.kept.len()), ("changed rows", 5));
+    press(&mut t, "View");
+    press(&mut t, "Everything as Cards");
+    assert_eq!((t.d.files.view.text().as_str(), order(&t).as_str(), t.chosen()), ("changed cards", "Documents Trip big.bin letter.txt budget.csv File2.txt file10.txt", "letter.txt"));
+    press(&mut t, "View");
+    assert_eq!(ticked(&t)[..2], ["Everything as Cards", "Sort by Date Changed"]);
+    press(&mut t, "Everything as a List");
     // From the list the keyboard goes back to the headings, along them, and presses one.
     t.key(Key::BackTab);
     for k in [Key::Right, Key::Enter] { t.key(k); }
-    assert_eq!(t.d.files.view, View { by: By::Kind, down: false, rows: true }, "{:?}", t.d.trace);
+    assert_eq!(t.d.files.view, View { by: By::Kind, down: false, how: filelist::How::List }, "{:?}", t.d.trace);
     assert_eq!(order(&t), "Documents Trip big.bin budget.csv File2.txt file10.txt letter.txt");
     // In a list the headings stay where they are when it scrolls, and one can be pressed there.
     for i in 0..40 { t.p.all.insert(format!("/home/alice/more {i}.txt"), false); }
@@ -838,7 +844,7 @@ fn sorted_and_shown_as_a_person_wants() {
     t.click(x, y);
     assert_eq!(t.d.files.path, "/home/alice/Trip");
     // For somebody else it is as it was made.
-    assert!(filelist::View::default() == View { by: By::Name, down: false, rows: false });
+    assert!(filelist::View::default() == View { by: By::Name, down: false, how: filelist::How::Folders });
 }
 
 /// The folder that is open is always in the title bar; when there is no room, the first ones on the way give way to it.

@@ -3,6 +3,7 @@
 use super::{desks::To, place::Spot};
 use crate::sysabi::{SURF_KEY_MENU, SURF_PTR_MENU};
 use super::*;
+use crate::filelist::How;
 use crate::menubar::{self, Cmd, Item, Menu, HERE, OWN};
 use crate::sysabi::SURF_EV_MENU;
 use crate::progmenu::ProgMenu;
@@ -126,8 +127,7 @@ impl Desktop {
                 if is(App::TaskManager) { v.extend(TaskView::ALL.map(|t| Item::new(t.label(), Cmd::Tasks(t)).tick(self.tasks.view == t))); }
                 if is(App::Files) {
                     let view = self.files.view;
-                    v.push(Item::new("Folders as Cards", Cmd::Files(View { rows: false, ..view })).tick(!view.rows));
-                    v.push(Item::new("Everything as a List", Cmd::Files(View { rows: true, ..view })).tick(view.rows));
+                    v.extend(How::ALL.map(|how| Item::new(how.choice(), Cmd::Files(View { how, ..view })).tick(view.how == how)));
                     for by in By::ALL {
                         let it = Item::new(by.choice(), Cmd::Files(if by == view.by { view } else { view.sorted(by) })).tick(by == view.by);
                         v.push(if by == By::Name { it.part() } else { it });

@@ -117,8 +117,8 @@ impl Desktop {
                 }
                 if s.printable().is_some() { v.push(Control::button(PRINT, tr("Print"), printsheet::title_button(w - filelist::view_room(w)), true)); }
                 if let Some(b) = filelist::view_buttons(w) {
-                    let views = ["Folders as Cards", "Everything as a List"].into_iter().zip(b).enumerate().fold(Node::new(Role::List, tr("View"), area), |l, (k, (name, r))|
-                        l.child(Node::new(Role::ListItem, tr(name), r).pos(k, 2).states(if (k == 1) == s.view.rows { SELECTED } else { 0 })));
+                    let views = filelist::How::ALL.into_iter().zip(b).enumerate().fold(Node::new(Role::List, tr("View"), area), |l, (k, (how, r))|
+                        l.child(Node::new(Role::ListItem, tr(how.choice()), r).pos(k, b.len()).states(if how == s.view.how { SELECTED } else { 0 })));
                     v.push(Control::new(VIEW, Kind::Items(at), views));
                 }
                 let (x, y, sw, sh) = apps::RAIL_SEARCH;

@@ -269,6 +269,7 @@ fn main() {
     if only == "damage" { std::process::exit(damage(&mut d, &mut s)); }
     if only == "list" { return list(&mut d, &mut s); }
     if only == "glance" { return glance(&mut d, &mut s); }
+    if only == "cards" { return cards(&mut d, &mut s); }
     if only == "scroll" { std::process::exit(scroll(&mut d, &mut s)); }
     if only == "shelf" { return shelf(&mut d); }
     if only == "extend" { std::process::exit(extend(&mut d, &mut s)); }
@@ -763,6 +764,32 @@ fn list(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.handle(Event::Key(Key::MaximizeWindow), s);
     for _ in 0..60 { d.tick(20_000, s); d.render(); }
     show(d, "list-wide");
+}
+
+/// Everything in a folder as cards, with small pictures.
+fn cards(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
+    use aurora_gfx::{desktop::previews, App};
+    for l in ["become alice 1111", "nest Trip", "nest Photos", "put Trip/plan.txt we leave on friday"] { s.exec(l); }
+    let names = ["Harbour in the evening.png", "beach.jpg", "Clouds.jpg", "tall tower.png", "icon.png", "budget.csv", "a letter.md", "song.mp3", "film.mp4", "broken.jpg", "hello.rs", "report.pdf"];
+    for (i, name) in names.into_iter().enumerate() { s.fs.write_file(&s.cred(), &format!("{}/{name}", s.me.home), &vec![b'x'; 900 * (i * i + 1)], false).unwrap(); }
+    d.navigate("/home/alice", s);
+    d.ensure_open(App::Files, s);
+    d.shell_effects(vec![aurora_gfx::provider::Effect::Look("files".into(), "name cards".into())], s);
+    let (w, h) = (d.back().scale().px(previews::SIZE.0), d.back().scale().px(previews::SIZE.1));
+    d.tick(10_000, s);
+    // (The pictures come as they do from the kernel, in the order of their names.)
+    let sizes = [(w, w * 2 / 3), (0, 0), (w, h), (w, w / 2), (16, 16), (h / 2, h)];
+    for (k, (w, h)) in sizes.into_iter().enumerate() {
+        let sky = [0xF2_A6_5E, 0, 0x6C_B4_EE, 0x3A_5A_9C, 0xE0_4F_6A, 0xD8_E4_F0][k];
+        let px: Vec<u32> = (0..w * h).map(|i| { let (x, y) = (i % w, i / w); if y * 3 > h * 2 { 0x20_40_60 + (y * 60 / h) as u32 * 0x01_01_01 } else if x.abs_diff(w * 2 / 3).pow(2) + y.abs_diff(h / 3).pow(2) < (h / 9).pow(2) { 0xFF_F4_D0 } else { sky } }).collect();
+        d.previewed(if w == 0 { Err("it is damaged".into()) } else { Ok((&px, w, h)) }, s);
+    }
+    d.files.sel = d.files.items.iter().position(|i| i.name == "Clouds.jpg");
+    let show = |d: &mut Desktop, name: &str| { d.render(); save(d.back(), name); };
+    show(d, "cards");
+    d.handle(Event::Key(Key::MaximizeWindow), s);
+    for _ in 0..60 { d.tick(20_000, s); d.render(); }
+    show(d, "cards-wide");
 }
 
 /// A quick look at one of everything.

@@ -35,7 +35,7 @@ impl One {
         one.p.asked.clear();
         one
     }
-    fn draw(&mut self) {
+    pub fn draw(&mut self) {
         self.d.render();
         if let Some(w) = &mut self.d.fonts.written { let w = core::mem::take(w); if !w.is_empty() { self.words.push(w); } }
     }
@@ -107,11 +107,17 @@ pub fn control(o: &mut One, app: App, b: aurora_gfx::desktop::Rect) {
 }
 
 /// The windows of the system, page by page.
-pub const WINDOWS: [(&str, Scene); 8] = [
+pub const WINDOWS: [(&str, Scene); 9] = [
     ("a list", |o| {
         let w = o.d.wins.iter().find(|w| w.app == App::Files).unwrap().r.w;
         control(o, App::Files, aurora_gfx::filelist::view_buttons(w).unwrap()[1]);
-        assert!(o.d.files.view.rows);
+        assert!(o.d.files.view.how == aurora_gfx::filelist::How::List);
+        o.key(Key::Down);
+    }),
+    ("everything as cards", |o| {
+        let w = o.d.wins.iter().find(|w| w.app == App::Files).unwrap().r.w;
+        for by in ["name", "changed", "kind"] { o.d.shell_effects(vec![aurora_gfx::provider::Effect::Look("files".into(), format!("{by} cards"))], &mut o.p); o.draw(); }
+        control(o, App::Files, aurora_gfx::filelist::view_buttons(w).unwrap()[2]);
         o.key(Key::Down);
     }),
     ("settings", |o| {

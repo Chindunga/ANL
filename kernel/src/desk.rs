@@ -433,14 +433,15 @@ impl Desk {
                 }
             }
             if let Some((st, r)) = con.poll_still() {
-                let what = if st.what == still::For::Look { "quick look" } else { "wallpaper" };
+                let what = match st.what { still::For::Look => "quick look", still::For::Wallpaper => "wallpaper", still::For::Preview => "small picture" };
                 match &r {
+                    Ok(_) if st.what == still::For::Preview => {}
                     Ok(_) => serial::write_line(&format!("[ ok ] {}: read by mediad (pid {})", what, st.pid())),
                     Err(e) => serial::write_line(&format!("[warn] {}: not shown: {}", what, e)),
                 }
                 let of = r.as_ref().map_or((0, 0), |g| g.2);
                 let pic = r.map(|(addr, (w, h), _)| udesk::Picture { pid: st.pid(), addr, w, h });
-                let r = if st.what == still::For::Look { self.screen.glanced(pic, of, con) } else { self.screen.backdrop(pic, con) };
+                let r = match st.what { still::For::Look => self.screen.glanced(pic, of, con), still::For::Wallpaper => self.screen.backdrop(pic, con), still::For::Preview => self.screen.previewed(pic, con) };
                 self.bump(r);
             }
             con.feed_player();

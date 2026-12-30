@@ -298,6 +298,7 @@ impl Desktop {
         self.own_keys = Default::default();
         self.shelf_forget();
         self.files_shown(Default::default());
+        self.files.small.forget();
         self.settings.look.own.clear();
         self.settings.look.own_thumb = None;
         if self.wall_kind == OWN_WALL { self.set_look(0, self.settings.look.accent); }

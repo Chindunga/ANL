@@ -384,6 +384,7 @@ calls! {
     77 mut app_face(app: &str => String) -> Option<AppFace>;
     78 mut sign_out() -> Result<(), String>;
     79 mut glance(path: &str => String, w: u32 => u32, h: u32 => u32) -> Result<Glance, String>;
+    80 mut preview(path: &str => String, w: u32 => u32, h: u32 => u32) -> Result<(), String>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

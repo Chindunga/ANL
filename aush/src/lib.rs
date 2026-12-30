@@ -2518,6 +2518,8 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     }
 
     fn glance(&mut self, path: &str, _w: u32, _h: u32) -> Result<aurora_gfx::provider::Glance, String> { self.look_at(path) }
+    /// (Nobody asked for this one in particular: what is marked for some people only does not show by itself.)
+    fn preview(&mut self, path: &str, _w: u32, _h: u32) -> Result<(), String> { if path.is_empty() { return Ok(()); } let p = self.abs(path); self.wallpaper_file(&p).map(|_| ()) }
 
     fn printers(&mut self) -> Vec<PrinterRow> {
         let q = self.host.print_queue();

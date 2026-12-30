@@ -96,6 +96,8 @@ pub enum Cmd {
     Backdrop { size: Option<(u32, u32)>, why: String },
     /// The same for a quick look (`Provider::glance`); `of`: how large the picture is in its file.
     Glance { size: Option<(u32, u32)>, of: (u32, u32), why: String },
+    /// The small picture that was asked for with `Provider::preview`, or why there is none.
+    Preview { size: Option<(u32, u32)>, why: String },
 }
 
 /// What one command changed, for the kernel's event loop.
@@ -267,6 +269,7 @@ impl Wire for Cmd {
             Cmd::MediaInfo(m) => { w.u8(28); m.put(w); }
             Cmd::Backdrop { size, why } => { w.u8(36); size.put(w); why.put(w); }
             Cmd::Glance { size, of, why } => { w.u8(46); size.put(w); of.put(w); why.put(w); }
+            Cmd::Preview { size, why } => { w.u8(47); size.put(w); why.put(w); }
             Cmd::GpuLayers(on) => { w.u8(30); on.put(w); }
             Cmd::NetState(s) => { w.u8(31); w.u8(*s); }
             Cmd::SurfaceNotifyAct { id, number, quiet, text } => { w.u8(41); id.put(w); number.put(w); quiet.put(w); text.put(w); }
@@ -313,6 +316,7 @@ impl Wire for Cmd {
             }
             28 => Cmd::MediaInfo(r.get()?),
             36 => Cmd::Backdrop { size: r.get()?, why: r.get()? }, 46 => Cmd::Glance { size: r.get()?, of: r.get()?, why: r.get()? },
+            47 => Cmd::Preview { size: r.get()?, why: r.get()? },
             30 => Cmd::GpuLayers(r.get()?),
             38 => Cmd::SurfacePrint { id: r.get()?, path: r.get()? },
             31 => Cmd::NetState(r.u8()?), 40 => Cmd::Machine(crate::provider::Machine { volume: r.get()?, battery: r.get()?, keys: intl::layout::Chosen::parse(&r.get::<String>()?)?, caps: r.get()?, saver: r.get()? }), 39 => Cmd::FilesChanged,
@@ -418,6 +422,10 @@ pub fn apply(d: &mut Desktop, cmd: Cmd, p: &mut dyn Provider, pic: &[u32]) -> Ou
             let got = match size { Some((w, h)) => pic.get(..w as usize * h as usize).map(|px| (px, w as usize, h as usize)).ok_or(why), None => Err(why) };
             d.glanced(got, of)
         }
+        Cmd::Preview { size, why } => {
+            let got = match size { Some((w, h)) => pic.get(..w as usize * h as usize).map(|px| (px, w as usize, h as usize)).ok_or(why), None => Err(why) };
+            d.previewed(got, p)
+        }
         Cmd::GpuLayers(on) => { d.layers_ok = on; Redraw::Full }
         Cmd::NetState(s) => { d.set_net(s); Redraw::None }
         Cmd::Machine(m) => { d.set_machine(m); Redraw::None }
@@ -485,6 +493,7 @@ mod tests {
             Cmd::Appearance(3), Cmd::OpenFile { id: 3, path: "/public/chime.wav".into() }, Cmd::SurfacePrint { id: 3, path: "/home/alice/letter.txt".into() },
             Cmd::Backdrop { size: Some((2, 2)), why: String::new() }, Cmd::Backdrop { size: None, why: "the file is gone".into() },
             Cmd::Glance { size: Some((2, 2)), of: (4000, 3000), why: String::new() }, Cmd::Glance { size: None, of: (0, 0), why: "it is damaged".into() },
+            Cmd::Preview { size: Some((2, 2)), why: String::new() }, Cmd::Preview { size: None, why: "it is damaged".into() },
             Cmd::AppCrashed { id: 3, prog: "demo".into(), why: "a page fault".into() }, Cmd::DropTake { id: 3, token: 2, text: false }, Cmd::DropTake { id: 3, token: 3, text: true }, Cmd::TextDrag { id: 3, text: "a\nb".into() },
             Cmd::SurfaceLimits { id: 3, min: (200, 100), max: (1024, 768) }, Cmd::SurfaceTitle { id: 3, title: "letter.txt".into() },
             Cmd::SurfaceMenus { id: 3, text: "=File\n1\tNew\tCtrl+N\n".into() }, Cmd::SurfaceAccess { id: 3, text: "0 button 1 0 0 9 9 0 0\tOK\t\n".into() }, Cmd::Event(Event::Key(Key::Left.with_shift(true))), Cmd::Event(Event::Key(Key::PageDown.with_shift(true))),
