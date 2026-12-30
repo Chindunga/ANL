@@ -15,14 +15,17 @@ pub fn run(bytes: &[u8], vertex: &Arc<Shader>, fragment: &Arc<Shader>) -> Done {
     let (mut buffers, mut images) = (BufferPool::new(1 << 22), ImagePool::new(Capabilities::software(1 << 20), 1 << 20));
     let ways = match shader.stage() { Stage::Vertex => vec![&shader, fragment], Stage::Fragment => vec![vertex, &shader], _ => vec![&shader] }.into_iter().map(|s| &**s).collect::<Vec<_>>();
     let Ok(layout) = Layout::of(&ways) else { return Done::NoPipeline };
+    // (What is only read has three sizes: 5x3, 2x1 and 1x1.)
     let mut image = |last| {
-        let i = images.create(ImageDesc::new(5, 3, Format::Rgba8)).unwrap();
+        let levels = if last == ImageState::ShaderRead { 3 } else { 1 };
+        let i = images.create_with_levels(ImageDesc::new(5, 3, Format::Rgba8), levels).unwrap();
         images.barrier(i, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst }).unwrap();
         images.upload(i, 0, &core::array::from_fn::<u8, 60, _>(|k| (k as u8).wrapping_mul(37))).unwrap();
+        for n in 1..levels { images.upload_level(i, n, &[90 * n as u8; 8][..12 - 4 * n as usize]).unwrap(); }
         images.barrier(i, ImageBarrier { before: ImageState::TransferDst, after: last }).unwrap();
         i
     };
-    let sampler = Sampler { filter: Filter::Linear, wrap: [Wrap::Mirror, Wrap::Border] };
+    let sampler = Sampler { wrap: [Wrap::Mirror, Wrap::Border], ..Sampler::new(Filter::Linear, Wrap::Edge) };
     let mut bound = Vec::new();
     for s in layout.slots() {
         bound.push((s.set, (s.binding, match s.kind {

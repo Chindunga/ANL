@@ -2,12 +2,13 @@
 //! on a Vulkan device.
 use aurora_gfx::agx::{
     buffers::{BufferDesc, BufferPool, Usage}, pipeline::*, render::{Area, ColorSpace, Filter}, resources::{ImageHandle, ImagePool}, shader::Shader, spirv::{Module, Stage},
-    state::{ImageBarrier, ImageState}, Capabilities, Format, ImageDesc, SoftwareQueue,
+    level_size, most_levels, state::{ImageBarrier, ImageState}, Capabilities, Format, ImageDesc, SoftwareQueue,
 };
 use std::{fmt::Write, sync::Arc};
 
 pub enum Res {
     Buffer { at: (u32, u32), uniform: bool, data: Vec<u8> },
+    /// `data`: all pixels of its own size, and after them those of each smaller one there is.
     Texture { at: (u32, u32), size: (u32, u32), data: Vec<u8>, space: ColorSpace, sampler: Option<Sampler> },
     Sampler { at: (u32, u32), sampler: Sampler },
     Image { at: (u32, u32), size: (u32, u32), data: Vec<u8> },
@@ -36,7 +37,7 @@ pub fn words(v: &[u32]) -> Vec<u8> { bytes(v.iter().copied(), u32::to_le_bytes) 
 
 pub fn spirv(name: &str) -> &'static [u8] {
     macro_rules! all { ($($n:literal)*) => { match name { $($n => include_bytes!(concat!("../../shaders/", $n, ".spv")), concat!($n, ".o") => include_bytes!(concat!("../../shaders/", $n, ".o.spv")),)* _ => panic!("no {name}") } } }
-    all!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "world.vert" "world.frag" "plain.vert" "plain.frag" "marks.frag" "show.frag" "slopes.frag" "edges.frag")
+    all!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "world.vert" "world.frag" "plain.vert" "plain.frag" "marks.frag" "show.frag" "slopes.frag" "edges.frag" "levels.frag" "fitting.frag")
 }
 pub fn shader(name: &str, stage: Stage) -> Arc<Shader> {
     let m = Module::parse(spirv(name)).unwrap();
@@ -44,7 +45,14 @@ pub fn shader(name: &str, stage: Stage) -> Arc<Shader> {
 }
 
 fn wrap(w: Wrap) -> u32 { match w { Wrap::Edge => 0, Wrap::Repeat => 1, Wrap::Mirror => 2, Wrap::Border => 3 } }
-fn sampling(s: &Sampler) -> String { format!("{} {} {}", u32::from(s.filter == Filter::Linear), wrap(s.wrap[0]), wrap(s.wrap[1])) }
+fn sampling(s: &Sampler) -> String { format!("{} {} {} {}", u32::from(s.filter == Filter::Linear), wrap(s.wrap[0]), wrap(s.wrap[1]), u32::from(s.between == Filter::Linear)) }
+
+/// The pixels of a texture's sizes, one after the other.
+pub fn sizes(size: (u32, u32), data: &[u8]) -> Vec<&[u8]> {
+    let (mut left, mut all) = (data, Vec::new());
+    while !left.is_empty() { let (w, h) = level_size(size, all.len() as u32); let (this, more) = left.split_at((w * h * 4) as usize); all.push(this); left = more; }
+    all
+}
 
 /// A job with all it needs, to be submitted once or more often.
 pub struct Ready { pub images: ImagePool, pub buffers: BufferPool, pub queue: SoftwareQueue, name: &'static str, bound: Vec<((u32, u32), Bound)>, what: What }
@@ -145,9 +153,10 @@ impl Job {
         let (mut buffers, mut images) = (BufferPool::new(1 << 24), ImagePool::new(Capabilities::software(1 << 24), 1 << 24));
         let mut buffer = |usage, data: &[u8]| { let b = buffers.create(BufferDesc { bytes: data.len(), usage: Usage::TRANSFER_DST.with(Usage::TRANSFER_SRC).with(usage) }).unwrap(); buffers.write(b, 0, data).unwrap(); b };
         let mut image = |size: (u32, u32), data: &[u8], last| {
-            let i = images.create(ImageDesc::new(size.0, size.1, Format::Rgba8)).unwrap();
+            let all = sizes(size, data);
+            let i = images.create_with_levels(ImageDesc::new(size.0, size.1, Format::Rgba8), all.len() as u32).unwrap();
             images.barrier(i, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst }).unwrap();
-            images.upload(i, 0, data).unwrap();
+            for (n, data) in all.into_iter().enumerate() { images.upload_level(i, n as u32, data).unwrap(); }
             images.barrier(i, ImageBarrier { before: ImageState::TransferDst, after: last }).unwrap();
             i
         };
@@ -307,9 +316,9 @@ pub fn all() -> Vec<Job> {
         Job { name: "group", push: vec![], res: vec![read(words(&sums)), Res::Buffer { at: (0, 1), uniform: false, data: words(&[&[0, u32::MAX, 0, 0, 0, 0][..], &[0; 48]].concat()) }], work: Work::Compute("group.comp", [3, 1, 1]), near: Near::Exact },
     ];
     jobs.push(Job { name: "picture", push: vec![], near: Near::Pixels(2, 10), work: Work::Compute("picture.comp", [8, 6, 1]), res: vec![
-        Res::Texture { at: (0, 0), size: (8, 8), data: texture(8, 8, &mut r), space: ColorSpace::Encoded, sampler: Some(Sampler { filter: Filter::Linear, wrap: [Wrap::Mirror, Wrap::Border] }) },
+        Res::Texture { at: (0, 0), size: (8, 8), data: texture(8, 8, &mut r), space: ColorSpace::Encoded, sampler: Some(Sampler { wrap: [Wrap::Mirror, Wrap::Border], ..Sampler::new(Filter::Linear, Wrap::Edge) }) },
         Res::Texture { at: (0, 1), size: (11, 7), data: texture(11, 7, &mut r), space: ColorSpace::Srgb, sampler: None },
-        Res::Sampler { at: (0, 2), sampler: Sampler { filter: Filter::Nearest, wrap: [Wrap::Repeat, Wrap::Edge] } },
+        Res::Sampler { at: (0, 2), sampler: Sampler { wrap: [Wrap::Repeat, Wrap::Edge], ..Sampler::new(Filter::Nearest, Wrap::Edge) } },
         Res::Image { at: (0, 3), size: (31, 23), data: texture(31, 23, &mut r) },
     ] });
     jobs.push(world("solid", &mut r, [1.0, 0.9, 0.8, 1.0], view(0.7, 0.5, 0.5, 5.0), 0.05, ColorSpace::Encoded, |_| {}));
@@ -355,5 +364,21 @@ pub fn all() -> Vec<Job> {
         shaders: ["plain.vert", "edges.frag"], count: 12, depth: Some(Depth { compare: Compare::Less, write: true }),
         vertices: vec![Vertices { stride: 32, per_copy: false, attributes: vec![(0, 0, VertexFormat::Float(4)), (1, 16, VertexFormat::Float(4))], data: floats(&corners) }], ..Picture::default()
     })) });
+    // A floor whose texture has several sizes, each of its own colours: a wrong one shows. Then one whose sizes are odd, as light, with other rules.
+    let corners = floats(&[-1.0, -1.0, 0.5, 1.0, -1.0, 3.0, 0.5, 1.0, 3.0, -1.0, 0.5, 1.0]);
+    let several = |size, r: &mut Rng| -> Vec<u8> { (0..most_levels(size)).flat_map(|n| { let (w, h) = level_size(size, n); let c = r.next(); texture(w, h, r).into_iter().zip(c.to_le_bytes().into_iter().cycle()).map(|(v, c)| v / 2 + c / 2).collect::<Vec<_>>() }).collect() };
+    // (lavapipe only guesses the logarithm that says how far between two sizes a pixel is: by up to a twentieth.)
+    for (name, size, space, more, near, samplers) in [
+        ("levels", [(32, 32), (16, 32)], ColorSpace::Encoded, -1.5f32, 8, [Sampler::new(Filter::Linear, Wrap::Repeat), Sampler::new(Filter::Nearest, Wrap::Repeat)]),
+        ("levels_odd", [(20, 13), (13, 7)], ColorSpace::Srgb, 0.75, 2, [Sampler { between: Filter::Nearest, ..Sampler::new(Filter::Linear, Wrap::Mirror) }, Sampler { between: Filter::Linear, ..Sampler::new(Filter::Nearest, Wrap::Border) }]),
+    ] {
+        jobs.push(Job { name, push: floats(&[more]), near: Near::Pixels(near, 10), res: vec![
+            Res::Texture { at: (0, 0), size: size[0], data: several(size[0], &mut r), space, sampler: Some(samplers[0]) },
+            Res::Texture { at: (0, 1), size: size[1], data: several(size[1], &mut r), space, sampler: None }, Res::Sampler { at: (0, 2), sampler: samplers[1] },
+        ], work: Work::Draw(Box::new(Picture {
+            shaders: ["plain.vert", "levels.frag"], count: 3, space,
+            vertices: vec![Vertices { stride: 16, per_copy: false, attributes: vec![(0, 0, VertexFormat::Float(4)), (1, 0, VertexFormat::Float(4))], data: corners.clone() }], ..Picture::default()
+        })) });
+    }
     jobs
 }

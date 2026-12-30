@@ -62,17 +62,19 @@ static Buffer make_buffer(size_t bytes, VkBufferUsageFlags usage, const vector<c
     if (data) memcpy(b.at, data->data(), min(bytes, data->size()));
     return b;
 }
-struct Image { VkImage image; VkImageView view; uint32_t w, h; };
-static Image make_image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage, uint32_t samples = 1) {
+struct Image { VkImage image; VkImageView view; uint32_t w, h, levels; };
+static Image make_image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFlags usage, uint32_t samples = 1, uint32_t levels = 1) {
     Image m{};
     m.w = w;
     m.h = h;
+    m.levels = levels;
     const VkImageAspectFlags parts = format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT : format == VK_FORMAT_D32_SFLOAT_S8_UINT ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
     VkImageCreateInfo i{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     i.imageType = VK_IMAGE_TYPE_2D;
     i.format = format;
     i.extent = {w, h, 1};
-    i.mipLevels = i.arrayLayers = 1;
+    i.mipLevels = levels;
+    i.arrayLayers = 1;
     i.samples = VkSampleCountFlagBits(samples);
     i.usage = usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     VK(vkCreateImage(device, &i, nullptr, &m.image));
@@ -88,7 +90,7 @@ static Image make_image(uint32_t w, uint32_t h, VkFormat format, VkImageUsageFla
     v.image = m.image;
     v.viewType = VK_IMAGE_VIEW_TYPE_2D;
     v.format = format;
-    v.subresourceRange = {parts, 0, 1, 0, 1};
+    v.subresourceRange = {parts, 0, levels, 0, 1};
     VK(vkCreateImageView(device, &v, nullptr, &m.view));
     return m;
 }
@@ -99,7 +101,7 @@ static void to_layout(VkCommandBuffer c, const Image &m, VkImageAspectFlags aspe
     b.newLayout = to;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = m.image;
-    b.subresourceRange = {aspect, 0, 1, 0, 1};
+    b.subresourceRange = {aspect, 0, m.levels, 0, 1};
     vkCmdPipelineBarrier(c, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
 }
 static VkBufferImageCopy whole(const Image &m, VkImageAspectFlags aspect) {
@@ -188,10 +190,12 @@ int main(int argc, char **argv) try {
 
     const VkSamplerAddressMode wraps[] = {VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER};
     auto make_sampler = [&](istream &in) {
-        uint32_t filter, wrap_x, wrap_y;
-        in >> filter >> wrap_x >> wrap_y;
+        uint32_t filter, wrap_x, wrap_y, between;
+        in >> filter >> wrap_x >> wrap_y >> between;
         VkSamplerCreateInfo s{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         s.magFilter = s.minFilter = filter ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        s.mipmapMode = between ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        s.maxLod = VK_LOD_CLAMP_NONE;
         s.addressModeU = wraps[wrap_x & 3];
         s.addressModeV = wraps[wrap_y & 3];
         s.addressModeW = wraps[0];
@@ -201,12 +205,20 @@ int main(int argc, char **argv) try {
         return out;
     };
     auto filled = [&](uint32_t w, uint32_t h, const string &name, VkImageUsageFlags usage, VkImageLayout to, VkFormat f) {
-        Image m = make_image(w, h, f, usage);
+        // All sizes there are, one after the other.
         auto bytes = file(name);
-        Buffer from = make_buffer(size_t(w) * h * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &bytes);
+        uint32_t levels = 0;
+        for (size_t at = 0; at < bytes.size(); levels++) at += size_t(max(w >> levels, 1u)) * max(h >> levels, 1u) * 4;
+        Image m = make_image(w, h, f, usage, 1, levels);
+        Buffer from = make_buffer(bytes.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &bytes);
         to_layout(c, m, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         auto copy = whole(m, VK_IMAGE_ASPECT_COLOR_BIT);
-        vkCmdCopyBufferToImage(c, from.buffer, m.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        for (uint32_t n = 0; n < levels; n++) {
+            copy.imageSubresource.mipLevel = n;
+            copy.imageExtent = {max(w >> n, 1u), max(h >> n, 1u), 1};
+            vkCmdCopyBufferToImage(c, from.buffer, m.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            copy.bufferOffset += VkDeviceSize(copy.imageExtent.width) * copy.imageExtent.height * 4;
+        }
         to_layout(c, m, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, to);
         return m;
     };

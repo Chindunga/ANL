@@ -47,9 +47,10 @@ pub const RUN: u32 = 8;
 
 /// (From here on: version 2. How the longer descriptions are written is in `gfx/src/agx/compute/wire.rs`.)
 /// An image of `a` x `b` pixels, clear or as far as can be, that holds `c` = [`RGBA`], [`BGRA`], [`DEPTH`] or [`DEPTH_MARKS`]. Answer: `a` is its number.
+/// `d` above 1 (version 3): one of colours that is only a texture, in so many sizes, each half as large as the one before.
 pub const IMAGE: u32 = 9;
 /// The pixels of a part of image `a`, row after row, 4 bytes each: from the shared memory, or into it. The part begins at
-/// column `b & 0xFFFF`, row `b >> 16`, and is `c & 0xFFFF` wide and `c >> 16` high.
+/// column `b & 0xFFFF`, row `b >> 16`, and is `c & 0xFFFF` wide and `c >> 16` high. `d` (version 3): in which of its sizes; 0 is its own.
 pub const UPLOAD: u32 = 10;
 pub const DOWNLOAD: u32 = 11;
 /// A pipeline that draws: in the shared memory the SPIR-V module for vertices, `a` bytes, that for pixels, `b` bytes, and what it

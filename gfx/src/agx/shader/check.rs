@@ -125,7 +125,7 @@ pub(super) fn compile(module: &Module, stage: Stage, name: &str) -> Res<Shader> 
         words: module.words(), stage, interface: &entry.interface, defs, deco: BTreeMap::new(), vars: Vec::new(), funs: Vec::new(), constants: BTreeMap::new(),
         here: Here::default(), blocks: 0, labels: Vec::new(), bound: NONE, switches: Vec::new(), first: Vec::new(), queue: Vec::new(), work: Cell::new(0),
         out: Shader { stage, steps: Vec::new(), maps: Vec::new(), start: Vec::new(), shared: 0, inputs: Vec::new(), outputs: Vec::new(), built_in: Vec::new(), built_out: Vec::new(),
-            bindings: Vec::new(), push: 0, group: [1; 3], barriers: false, discards: false, slopes: false },
+            bindings: Vec::new(), push: 0, group: [1; 3], barriers: false, discards: false, slopes: false, sized: 0 },
     };
     c.module(entry.function_id)?;
     c.functions(entry.function_id)?;
@@ -1097,11 +1097,23 @@ impl<'a> Checker<'a> {
                 let (ty, image, sampler) = self.loaded(i, i.at(2)?)?;
                 i.wants(matches!(self.ty(ty), Some(Ty::Both { .. })) && self.shape(i.w[0]) == Some((F, 4)))?;
                 let at = self.of(i, i.at(3)?, F, 2)?;
-                // One level: neither what picks it nor what moves it makes a difference. Not without derivatives in other stages, though.
-                i.wants(i.op == 88 || self.stage == Stage::Fragment)?;
-                match i.w.get(4) { None | Some(0) => {} Some(1 | 2) => { self.of(i, i.at(5)?, F, 1)?; } Some(4) => { self.of(i, i.at(5)?, F, 2)?; self.of(i, i.at(6)?, F, 2)?; } _ => return Err(i.no()) }
+                let (lod, grad) = if i.op == 87 {
+                    // By how much of it is in a pixel, and what is added to that.
+                    i.wants(self.stage == Stage::Fragment)?;
+                    let more = match i.w.get(4) { None | Some(0) => NONE, Some(1) => self.of(i, i.at(5)?, F, 1)?, _ => return Err(i.no()) };
+                    let to = self.alloc(4)?;
+                    self.emit(Step::Slope { f: Slope::Both, to, a: at, n: 2 })?;
+                    self.out.sized |= 1 << image;
+                    (more, to)
+                } else {
+                    match i.at(4)? {
+                        2 => (self.of(i, i.at(5)?, F, 1)?, NONE),
+                        4 => { let (x, y) = (self.of(i, i.at(5)?, F, 2)?, self.of(i, i.at(6)?, F, 2)?); (NONE, self.gather(&[x, x + 1, y, y + 1])?) }
+                        _ => return Err(i.no()),
+                    }
+                };
                 let to = self.result(i)?;
-                self.emit(Step::Sample { to, image, sampler, at })
+                self.emit(Step::Sample { to, image, sampler, at, lod, grad })
             }
             95 | 98 => {
                 let (ty, image, _) = self.loaded(i, i.at(2)?)?;
@@ -1130,9 +1142,15 @@ impl<'a> Checker<'a> {
             103 | 104 => {
                 let (ty, image, _) = self.loaded(i, i.at(2)?)?;
                 i.wants(self.shape(i.w[0]) == Some((I, 2)) && matches!(self.ty(ty), Some(Ty::Image { storage }) if *storage == (i.op == 104)))?;
-                if i.op == 103 { self.of(i, i.at(3)?, I, 1)?; }
+                let level = if i.op == 103 { self.of(i, i.at(3)?, I, 1)? } else { NONE };
                 let to = self.result(i)?;
-                self.emit(Step::ImageSize { to, image })
+                self.emit(Step::ImageSize { to, image, level })
+            }
+            106 => {
+                let (ty, image, _) = self.loaded(i, i.at(2)?)?;
+                i.wants(self.shape(i.w[0]) == Some((I, 1)) && matches!(self.ty(ty), Some(Ty::Image { storage: false })))?;
+                let to = self.result(i)?;
+                self.emit(Step::ImageLevels { to, image })
             }
             124 => {
                 let ((k, n, at), to) = (self.numbers(i, i.at(2)?)?, self.shape(i.w[0]));

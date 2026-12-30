@@ -1,6 +1,6 @@
 //! The jobs of shaders/jobs.rs as a program would have `gpud` do them.
 use crate::jobs;
-use aurora_gfx::agx::{compute::{Draw, Error, Pass, With, Worker}, pipeline::{Attribute, Drawing, Load, Samples, VertexBuffer, Viewport}, render::Area, venus::device::{Holds, Host, Use}, Format};
+use aurora_gfx::agx::{level_size, compute::{Draw, Error, Pass, With, Worker}, pipeline::{Attribute, Drawing, Load, Samples, VertexBuffer, Viewport}, render::Area, venus::device::{Holds, Host, Use}, Format};
 
 /// Those whose messages to a device are kept for the host tests (tests/venus/talk.bin): one that computes, one that draws.
 #[allow(dead_code)]
@@ -27,7 +27,13 @@ pub fn pixels<H: Host>(w: &mut Worker<H>, image: u32, size: (u32, u32)) -> Resul
 /// What the job left in the storage buffers and images, by their names. Lets go of all it made.
 pub fn run<H: Host>(w: &mut Worker<H>, job: &jobs::Job, optimized: bool) -> Result<Vec<(String, Vec<u8>)>, Error> {
     let (mut with, mut made, mut out) = (Vec::new(), Vec::new(), Vec::new());
-    let mut image = |w: &mut Worker<H>, size: (u32, u32), data: &[u8]| { let i = w.image(size.0, size.1, Holds::Color(Format::Rgba8))?; made.push(i); w.upload(i, all(size), data)?; Ok::<_, Error>(i) };
+    let mut image = |w: &mut Worker<H>, size: (u32, u32), data: &[u8]| {
+        let sizes = jobs::sizes(size, data);
+        let i = if sizes.len() == 1 { w.image(size.0, size.1, Holds::Color(Format::Rgba8))? } else { w.texture(size.0, size.1, Format::Rgba8, sizes.len() as u32)? };
+        made.push(i);
+        for (n, data) in sizes.into_iter().enumerate() { w.upload_level(i, n as u32, all(level_size(size, n as u32)), data)?; }
+        Ok::<_, Error>(i)
+    };
     let mut results = Vec::new();
     for r in &job.res {
         let (at, thing) = match r {

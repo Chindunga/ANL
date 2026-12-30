@@ -131,7 +131,8 @@ pub fn image_shareable(s: &mut Stream, d: PhysicalDevice, k: Kind, way: u32) {
     s.plain(kind::EXTERNAL_IMAGE);
 }
 /// (Images that cannot be shared so are an error of the call.) `samples`: so many must be possible.
-pub fn image_shareable_answer(r: &mut Reply, samples: u32) -> Result<bool, Garbled> {
+/// How many sizes it can have.
+pub fn image_shareable_answer(r: &mut Reply, samples: u32) -> Result<Option<u32>, Garbled> {
     let how = result(r, IMAGE_FORMAT_PROPERTIES)?;
     r.some()?;
     if r.i32()? != kind::IMAGE_FORMAT { return Err(Garbled); }
@@ -139,21 +140,24 @@ pub fn image_shareable_answer(r: &mut Reply, samples: u32) -> Result<bool, Garbl
     if r.i32()? != kind::EXTERNAL_IMAGE { return Err(Garbled); }
     r.exactly(0)?;
     let what = r.u32()?;
-    r.skip(2 + 5)?;
+    // (Which kinds of memory go with it and can be brought back; the format; how large it can be, in how many sizes and layers.)
+    r.skip(2 + 1 + 3)?;
+    let levels = r.u32()?;
+    r.skip(1)?;
     let can = r.u32()?;
     r.skip(2)?;
-    Ok(how == 0 && what & EXPORTABLE != 0 && can & samples != 0)
+    Ok((how == 0 && what & EXPORTABLE != 0 && can & samples != 0).then_some(levels))
 }
 
-/// An image, whose memory may be shared one `way` if there is one.
-pub fn create_image(s: &mut Stream, d: Device, size: (u32, u32), k: Kind, way: Option<u32>, id: Image) {
+/// An image in so many sizes, whose memory may be shared one `way` if there is one.
+pub fn create_image(s: &mut Stream, d: Device, size: (u32, u32), levels: u32, k: Kind, way: Option<u32>, id: Image) {
     create(s, CREATE_IMAGE, d.0, id.0, |s| {
         s.i32(kind::IMAGE);
         match way { None => s.none(), Some(w) => { s.some(); s.plain(kind::SHAREABLE_IMAGE); s.u32(w); } }
         s.u32(k.flags); s.i32(1); s.u32(k.format);
         for v in [size.0, size.1, 1] { s.u32(v); }
-        // One level, one layer; arranged as the device likes it.
-        for v in [1, 1, k.samples, 0] { s.u32(v); }
+        // One layer; arranged as the device likes it.
+        for v in [levels, 1, k.samples, 0] { s.u32(v); }
         s.u32(k.usage); s.u32(0); s.u32(0); s.none(); s.i32(Arranged::Undefined as i32);
     });
 }
@@ -164,7 +168,8 @@ pub fn image_requirements_answer(r: &mut Reply) -> Result<(u64, u64, u32), Garbl
 pub fn bind_image(s: &mut Stream, d: Device, i: Image, m: Memory, at: u64) { call(s, BIND_IMAGE_MEMORY, ANSWER); s.u64(d.0); s.u64(i.0); s.u64(m.0); s.u64(at) }
 pub fn bind_image_answer(r: &mut Reply) -> Result<i32, Garbled> { result(r, BIND_IMAGE_MEMORY) }
 
-fn whole(s: &mut Stream, parts: u32) { for v in [parts, 0, 1, 0, 1] { s.u32(v); } }
+/// All sizes there are (`VK_REMAINING_MIP_LEVELS`), one layer.
+fn whole(s: &mut Stream, parts: u32) { for v in [parts, 0, u32::MAX, 0, 1] { s.u32(v); } }
 
 /// These parts of an image seen as `format`, for `usage`.
 pub fn create_view(s: &mut Stream, d: Device, i: Image, format: u32, usage: u32, parts: u32, id: View) {
@@ -181,13 +186,15 @@ pub fn create_view(s: &mut Stream, d: Device, i: Image, format: u32, usage: u32,
 pub fn create_view_answer(r: &mut Reply) -> Result<i32, Garbled> { made(r, CREATE_VIEW, 1) }
 pub fn destroy_view(s: &mut Stream, d: Device, v: View) { destroy(s, DESTROY_VIEW, d.0, v.0) }
 
-/// `linear`: mixed of the pixels around; `wrap`: `VkSamplerAddressMode` in each direction. Outside there is nothing.
-pub fn create_sampler(s: &mut Stream, d: Device, linear: bool, wrap: [u32; 2], id: Sampler) {
+/// `linear`: mixed of the pixels around, and then of the two sizes that are nearest; `wrap`: `VkSamplerAddressMode` in each direction. Outside there is nothing.
+pub fn create_sampler(s: &mut Stream, d: Device, linear: [bool; 2], wrap: [u32; 2], id: Sampler) {
     create(s, CREATE_SAMPLER, d.0, id.0, |s| {
         s.plain(kind::SAMPLER);
         s.u32(0);
-        for v in [linear as u32, linear as u32, 0, wrap[0], wrap[1], 2] { s.u32(v); }
-        s.f32(0.0); s.u32(0); s.f32(1.0); s.u32(0); s.u32(0); s.f32(0.0); s.f32(0.0);
+        for v in [linear[0] as u32, linear[0] as u32, linear[1] as u32, wrap[0], wrap[1], 2] { s.u32(v); }
+        s.f32(0.0); s.u32(0); s.f32(1.0); s.u32(0); s.u32(0);
+        // Whatever sizes there are. (`VK_LOD_CLAMP_NONE`)
+        s.f32(0.0); s.f32(1000.0);
         s.u32(0); s.u32(0);
     });
 }
@@ -347,17 +354,17 @@ pub fn bind_indices(s: &mut Stream, c: Commands, b: Buffer, at: u64, wide: bool)
 pub fn draw(s: &mut Stream, c: Commands, vertices: u32, copies: u32, first: u32, first_copy: u32) { call(s, DRAW, 0); s.u64(c.0); for v in [vertices, copies, first, first_copy] { s.u32(v); } }
 pub fn draw_indexed(s: &mut Stream, c: Commands, indices: u32, copies: u32, first: u32, base: i32, first_copy: u32) { call(s, DRAW_INDEXED, 0); s.u64(c.0); for v in [indices, copies, first] { s.u32(v); } s.i32(base); s.u32(first_copy) }
 
-/// Rows of pixels, one after another from `at` on in the buffer, and their place in the image.
-fn copied(s: &mut Stream, at: u64, area: Rect, part: u32) {
+/// Rows of pixels, one after another from `at` on in the buffer, and their place in one of the image's levels.
+fn copied(s: &mut Stream, at: u64, area: Rect, part: u32, level: u32) {
     s.list(&[()], |s, _| {
         s.u64(at); s.u32(0); s.u32(0);
-        for v in [part, 0, 0, 1, area.0, area.1, 0, area.2, area.3, 1] { s.u32(v); }
+        for v in [part, level, 0, 1, area.0, area.1, 0, area.2, area.3, 1] { s.u32(v); }
     });
 }
 /// The image is arranged as [`Arranged::To`].
-pub fn copy_in(s: &mut Stream, c: Commands, from: Buffer, at: u64, to: Image, area: Rect, part: u32) { call(s, COPY_BUFFER_TO_IMAGE, 0); s.u64(c.0); s.u64(from.0); s.u64(to.0); s.i32(Arranged::To as i32); copied(s, at, area, part) }
+pub fn copy_in(s: &mut Stream, c: Commands, from: Buffer, at: u64, to: Image, area: Rect, part: u32, level: u32) { call(s, COPY_BUFFER_TO_IMAGE, 0); s.u64(c.0); s.u64(from.0); s.u64(to.0); s.i32(Arranged::To as i32); copied(s, at, area, part, level) }
 /// The image is arranged as [`Arranged::From`].
-pub fn copy_out(s: &mut Stream, c: Commands, from: Image, area: Rect, to: Buffer, at: u64, part: u32) { call(s, COPY_IMAGE_TO_BUFFER, 0); s.u64(c.0); s.u64(from.0); s.i32(Arranged::From as i32); s.u64(to.0); copied(s, at, area, part) }
+pub fn copy_out(s: &mut Stream, c: Commands, from: Image, area: Rect, to: Buffer, at: u64, part: u32, level: u32) { call(s, COPY_IMAGE_TO_BUFFER, 0); s.u64(c.0); s.u64(from.0); s.i32(Arranged::From as i32); s.u64(to.0); copied(s, at, area, part, level) }
 /// All of an image that is arranged as [`Arranged::To`].
 pub fn clear_color(s: &mut Stream, c: Commands, i: Image, v: [f32; 4]) { call(s, CLEAR_COLOR, 0); s.u64(c.0); s.u64(i.0); s.i32(Arranged::To as i32); s.some(); numbers(s, v); s.list(&[()], |s, _| whole(s, COLORS)) }
 /// Marks, if they are among the `parts`, become 0.

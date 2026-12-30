@@ -12,7 +12,7 @@ impl Rng {
     fn id(&mut self) -> u32 { self.next() % 300 + 1 }
     fn space(&mut self) -> ColorSpace { self.of(&[ColorSpace::Encoded, ColorSpace::Srgb]) }
     fn area(&mut self) -> Area { Area::new(self.next() as usize % 900, self.next() as usize % 900, self.next() as usize % 900 + 1, self.next() as usize % 900 + 1).unwrap() }
-    fn sampler(&mut self) -> Sampler { let w = [Wrap::Edge, Wrap::Repeat, Wrap::Mirror, Wrap::Border]; Sampler { filter: self.of(&[Filter::Nearest, Filter::Linear]), wrap: [self.of(&w), self.of(&w)] } }
+    fn sampler(&mut self) -> Sampler { let w = [Wrap::Edge, Wrap::Repeat, Wrap::Mirror, Wrap::Border]; Sampler { filter: self.of(&[Filter::Nearest, Filter::Linear]), wrap: [self.of(&w), self.of(&w)], between: self.of(&[Filter::Nearest, Filter::Linear]) } }
 }
 const COMPARES: [Compare; 8] = [Compare::Never, Compare::Less, Compare::Equal, Compare::LessEqual, Compare::Greater, Compare::NotEqual, Compare::GreaterEqual, Compare::Always];
 fn face(r: &mut Rng) -> StencilFace {

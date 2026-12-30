@@ -19,6 +19,8 @@ for f in gfx/shaders/*.spv; do spirv-val --target-env vulkan1.1 "$f"; done
 jobs=(cargo run --locked --release -q -p aurora-gfx --example agx_vk_shaders --)
 "${jobs[@]}" write "$out" > "$out/jobs.txt"
 : > "$out/validation.log"
+# (lavapipe takes shortcuts when it chooses a texture's size, unless told not to; others do not know these words.)
+export GALLIVM_PERF=no_rho_approx,no_brilinear,no_quad_lod
 while read -r job; do
     VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT \
         timeout 60 "$out/shade" "$out" "$job" 2>&1 | tee -a "$out/validation.log"

@@ -507,3 +507,31 @@ fn a_shader_that_compares_pixels_for_ever_is_stopped() {
     assert_eq!(w.pass(Load::Clear(RED), Load::Keep, vec![d]), Err(RunError::Shader { draw: 0, fault: Fault::Fuel }));
     assert!(w.bytes().iter().all(|p| *p == [0; 4]));
 }
+
+/// Which size of a texture a pixel sees, exactly: how far between two, what is added to that, and what is asked for outright.
+#[test]
+fn a_texture_is_seen_in_the_size_that_fits() {
+    let mut world = World::small();
+    let t = world.images.create_with_levels(ImageDesc::new(8, 8, Format::Rgba8), 4).unwrap();
+    world.images.barrier(t, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst }).unwrap();
+    for n in 0..4u32 { let side = 8usize >> n; world.images.upload_level(t, n, &[n as u8 * 80, 0, 0, 255].repeat(side * side)).unwrap(); }
+    assert!(world.images.upload_level(t, 4, &[0; 4]).is_err() && world.images.upload_level(t, 1, &[0; 60]).is_err());
+    world.images.barrier(t, ImageBarrier { before: ImageState::TransferDst, after: ImageState::ShaderRead }).unwrap();
+    let (vs, fs) = (jobs::shader("plain.vert", Stage::Vertex), jobs::shader("fitting.frag", Stage::Fragment));
+    let layout = Arc::new(Layout::of(&[&vs, &fs]).unwrap());
+    let p = Arc::new(RenderPipeline::new(layout.clone(), vs, fs, plain(|_| {})).unwrap());
+    let mut red = |between, x: f32| {
+        let s = Sampler { between, ..Sampler::new(Filter::Linear, Wrap::Repeat) };
+        let mut d = world.shapes(&p, &sheet(0.5, RED), 0);
+        d.groups = vec![Arc::new(Group::new(&layout, 0, &[(0, Bound::TextureAndSampler(t, ColorSpace::Encoded, s))], &world.buffers).unwrap())];
+        d.push = jobs::floats(&[x / 8.0, 0.0, 0.0, 0.0]);
+        world.pass(Load::Clear(BLUE), Load::Clear(1.0), vec![d]).unwrap();
+        let all = world.bytes();
+        assert!(all.iter().all(|p| *p == all[0]), "{x}");
+        all[0][0]
+    };
+    // The logarithm of 3 is 1.585, that of 5 is 2.322; half way is 1.414 and 2.828.
+    for (x, between, nearest) in [(1.0, 0, 0), (3.0, 127, 160), (5.0, 186, 160), (1.4, 39, 0), (1.42, 40, 80), (2.8, 119, 80), (2.84, 120, 160), (8.0, 240, 240), (100.0, 240, 240), (1e30, 240, 240), (f32::INFINITY, 0, 0), (f32::NAN, 0, 0)] {
+        assert_eq!((red(Filter::Linear, x), red(Filter::Nearest, x)), (between, nearest), "{x}");
+    }
+}

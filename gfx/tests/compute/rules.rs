@@ -1,7 +1,7 @@
 //! What a program may count on when it draws, whether a device does the work or the processor: asked of a [`Worker`] of either
 //! kind, and answered by both in the same way.
 use crate::{jobs::{floats, spirv, words}, run::{all, filled, pixels}};
-use aurora_gfx::agx::{compute::{Draw, Error, Limits, Pass, With, Worker}, pipeline::*, render::{Area, ColorSpace, Filter}, venus::device::{Holds, Host, Use}, Format};
+use aurora_gfx::agx::{level_size, compute::{Draw, Error, Limits, Pass, With, Worker}, pipeline::*, render::{Area, ColorSpace, Filter}, venus::device::{Holds, Host, Use}, Format};
 use std::fmt::Debug;
 
 const RGBA: Holds = Holds::Color(Format::Rgba8);
@@ -39,7 +39,7 @@ const BLACK: Load<[f32; 4]> = Load::Clear([0.0, 0.0, 0.0, 1.0]);
 pub fn broken<H: Host>(w: &mut Worker<H>) -> Vec<String> {
     let mut s = Seen { wrong: Vec::new() };
     type Part<H> = fn(&mut Worker<H>, &mut Seen) -> Result<(), Error>;
-    let parts: [(&str, Part<H>); 8] = [("images", images), ("order", order), ("depths", depths), ("stencils", stencils), ("samples", samples), ("textures", textures), ("marks", marks), ("refusals", refusals)];
+    let parts: [(&str, Part<H>); 9] = [("images", images), ("order", order), ("depths", depths), ("stencils", stencils), ("samples", samples), ("textures", textures), ("levels", levels), ("marks", marks), ("refusals", refusals)];
     for (name, part) in parts {
         let from = w.last();
         part(w, &mut s).unwrap_or_else(|e| s.wrong.push(format!("{name}: {e:?}")));
@@ -300,6 +300,46 @@ fn textures<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
     let same = (0..64).all(|n| { let (g, i) = (at(&got, n % 8, n / 8), n as usize * 4); [g[2], g[1], g[0], g[3]] == want[i..i + 4] });
     s.is("what was computed, shown", (same, want.iter().any(|b| *b != 0)), (true, true));
     s.is("a sampler for a texture", w.group(show, &[(0, 0, With::Sampler(NEAREST))]), Err(Error::Binding { set: 0, binding: 0 }));
+    Ok(())
+}
+
+/// A texture in several sizes: each is there, clear at first, and a shader sees the one that fits.
+fn levels<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
+    let before = w.used_images();
+    // 16 x 8, 8 x 4, 4 x 2, 2 x 1 and 1 x 1: a colour for each.
+    let t = w.texture(16, 8, Format::Rgba8, 5)?;
+    s.is("what sizes take", w.used_images() - before, (128 + 32 + 8 + 2 + 1) * 4);
+    for n in 0..5 {
+        let size = level_size((16, 8), n);
+        let (all, bytes) = (all(size), (size.0 * size.1 * 4) as usize);
+        let mut back = vec![1; bytes];
+        w.download_level(t, n, all, &mut back)?;
+        s.is("a new size", back == vec![0; bytes], true);
+        w.upload_level(t, n, all, &[n as u8 * 40, 255, 7, 255].repeat(bytes / 4))?;
+        s.is("beyond a size", w.upload_level(t, n, part(0, 0, size.0 as usize + 1, 1), &vec![0; size.0 as usize * 4 + 4]), Err(Error::Range));
+    }
+    w.upload_level(t, 1, part(3, 2, 4, 3), &[1, 2, 3, 4])?;
+    let mut back = vec![0; 8];
+    w.download_level(t, 1, part(3, 2, 5, 3), &mut back)?;
+    s.is("a part of a size", &back[..], &[1, 2, 3, 4, 40, 255, 7, 255]);
+    w.upload_level(t, 1, part(3, 2, 4, 3), &[40, 255, 7, 255])?;
+    s.is("a size that is not there", (w.upload_level(t, 5, part(0, 0, 1, 1), &[0; 4]), w.download_level(t, u32::MAX, part(0, 0, 1, 1), &mut [0; 4])), (Err(Error::Range), Err(Error::Range)));
+    for n in [0, 6, u32::MAX] { s.is("so many sizes", w.texture(16, 8, Format::Bgra8, n), Err(Error::Limit)); }
+    // It is only read.
+    let (target, whole) = (w.image(SIZE.0, SIZE.1, RGBA)?, filled(w, &block((0, 0, 16, 12), 0.5, [0.0; 4]), Use::Vertex)?);
+    s.is("drawn on", w.pass(&pass(t, None, BLACK, vec![])), Err(Error::Target));
+    let p = w.pipeline(spirv("picture.comp"), "main")?;
+    let soft = With::TextureAndSampler(t, ColorSpace::Encoded, NEAREST);
+    s.is("written by a shader", w.group(p, &[(0, 0, soft), (0, 1, With::Texture(t, ColorSpace::Encoded)), (0, 2, With::Sampler(NEAREST)), (0, 3, With::Image(t))]), Err(Error::Binding { set: 0, binding: 3 }));
+    // So many of its pixels are one of the picture: the size is the logarithm of that, of the longer way if they differ.
+    let fitting = pipeline(w, "fitting.frag.o", drawing(None, Format::Rgba8, ColorSpace::Encoded))?;
+    for filter in [Filter::Nearest, Filter::Linear] {
+        let g = w.group(fitting, &[(0, 0, With::TextureAndSampler(t, ColorSpace::Encoded, Sampler::new(filter, Wrap::Repeat)))])?;
+        for (x, y, n) in [(1.0, 1.0, 0), (0.25, 0.5, 0), (2.0, 2.0, 1), (4.0, 1.0, 2), (0.0, 4.0, 2), (0.5, 8.0, 3), (-16.0, 2.0, 4), (900.0, 900.0, 4)] {
+            w.pass(&pass(target, None, BLACK, vec![draw(fitting, Some(g), floats(&[x / 16.0, y / 8.0, 0.0, 0.0]), whole)]))?;
+            s.is(&format!("{x} x {y} pixels in one, {filter:?}"), pixels(w, target, SIZE)? == [n * 40, 255, 7, 255].repeat(192), true);
+        }
+    }
     Ok(())
 }
 

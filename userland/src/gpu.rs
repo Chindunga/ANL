@@ -153,6 +153,10 @@ impl Gpu {
 
     /// An image of `ipc::RGBA`, `BGRA`, `DEPTH` or `DEPTH_MARKS`.
     pub fn image(&mut self, width: u32, height: u32, holds: u32) -> Result<Image, Error> { Ok(Image(self.ask(ipc::IMAGE, [width, height, holds, 0], &[])?.a)) }
+    /// One of colours that shaders only read, in so many sizes, `levels` with its own.
+    pub fn texture(&mut self, width: u32, height: u32, holds: u32, levels: u32) -> Result<Image, Error> { Ok(Image(self.ask(ipc::IMAGE, [width, height, holds, levels], &[])?.a)) }
+    /// All pixels of one of those.
+    pub fn upload_level(&mut self, i: Image, level: u32, size: (u32, u32), data: &[u8]) -> Result<(), Error> { self.put(data)?; self.ask(ipc::UPLOAD, [i.0, 0, size.0 | size.1 << 16, level], &[]).map(|_| ()) }
     /// Pixels into a part of an image (`at` column and row, `size` width and height), and back: what the shared memory has room for.
     pub fn upload(&mut self, i: Image, at: (u32, u32), size: (u32, u32), data: &[u8]) -> Result<(), Error> { self.put(data)?; self.ask(ipc::UPLOAD, [i.0, at.0 | at.1 << 16, size.0 | size.1 << 16, 0], &[]).map(|_| ()) }
     pub fn download(&mut self, i: Image, at: (u32, u32), size: (u32, u32), out: &mut [u8]) -> Result<(), Error> { self.ask(ipc::DOWNLOAD, [i.0, at.0 | at.1 << 16, size.0 | size.1 << 16, 0], &[])?; self.line.take(out); Ok(()) }

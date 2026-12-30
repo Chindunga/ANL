@@ -9,7 +9,7 @@
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
-use gfx::agx::compute::{self, serve::ipc::{self, Answer, Ask}, wire};
+use gfx::agx::{level_size, levels, compute::{self, serve::ipc::{self, Answer, Ask}, wire}};
 pub use gfx::agx::pipeline::{Attribute, ColorBlend, Compare, Cull, Depth, Drawing, Front, IndexFormat, Load, Sampler, Samples, Stencil, StencilFace, StencilOp, Topology, VertexBuffer, VertexFormat, Viewport, Wrap};
 pub use gfx::agx::{render::{Area, ColorSpace, Filter}, Format};
 use core::ops::Range;
@@ -141,8 +141,8 @@ enum Job {
     Buffer { new: u32, bytes: u32, kind: Kind },
     Write { to: Buffer, at: u32, data: Vec<u8>, sent: usize },
     Read { r: Reading, from: Buffer, at: u32, data: Vec<u8>, got: usize },
-    Image { new: u32, size: (u32, u32), holds: u32 },
-    Upload { to: Image, part: Part, data: Vec<u8>, sent: usize },
+    Image { new: u32, size: (u32, u32), holds: u32, levels: u32 },
+    Upload { to: Image, level: u32, part: Part, data: Vec<u8>, sent: usize },
     Download { r: Reading, from: Image, part: Part, data: Vec<u8>, got: usize },
     Pipeline { new: u32, module: Vec<u8>, entry: String },
     Render { new: u32, modules: Vec<u8>, vertex: u32, names: String, how: Drawing },
@@ -181,6 +181,7 @@ impl Part {
         ([(self.y + first) << 16 | self.x, rows << 16 | self.width], rows as usize * row)
     }
 }
+fn holding(f: Format) -> u32 { match f { Format::Rgba8 => ipc::RGBA, Format::Bgra8 => ipc::BGRA } }
 /// What there is to send for a job.
 enum Next { Ask(u32, [u32; 4], Vec<u8>), Nothing(Option<Said>) }
 
@@ -224,15 +225,36 @@ impl<W: Wire> Queue<W> {
     pub fn run(&mut self, g: Group, push: &[u8], count: [u32; 3]) -> Work { let w = Work(self.name()); self.add(Job::Run { w, g, push: push.into(), count }); w }
 
     /// An image of colours, all clear (1.25).
-    pub fn image(&mut self, width: u32, height: u32, format: Format) -> Image { self.any_image(width, height, match format { Format::Rgba8 => ipc::RGBA, Format::Bgra8 => ipc::BGRA }) }
+    pub fn image(&mut self, width: u32, height: u32, format: Format) -> Image { self.any_image(width, height, holding(format)) }
     /// An image for how near things are, from 0 to 1: as far as can be (1.25).
     pub fn depth_image(&mut self, width: u32, height: u32) -> Image { self.any_image(width, height, ipc::DEPTH) }
     /// The same with a mark for each pixel, a number from 0 to 255 that says where is drawn (see [`Stencil`]): 0 (1.25). It takes twice the memory.
     pub fn depth_stencil_image(&mut self, width: u32, height: u32) -> Image { self.any_image(width, height, ipc::DEPTH_MARKS) }
-    fn any_image(&mut self, width: u32, height: u32, holds: u32) -> Image { let new = self.name(); self.add(Job::Image { new, size: (width, height), holds }); Image(new) }
+    fn any_image(&mut self, width: u32, height: u32, holds: u32) -> Image { let new = self.name(); self.add(Job::Image { new, size: (width, height), holds, levels: 1 }); Image(new) }
+    /// An image of colours that shaders only read, in so many sizes: its own, and `levels - 1` smaller ones, each half as large as the one before (1.25).
+    /// A shader that samples it where it is seen from far away takes one with about as many pixels as it is drawn on, so nothing flickers. They are clear
+    /// at first; see [`Self::upload_level`]. A GPU that cannot have such says [`Error::Limit`]; with one size it can.
+    pub fn texture(&mut self, width: u32, height: u32, format: Format, levels: u32) -> Image {
+        let new = self.name();
+        self.add(Job::Image { new, size: (width, height), holds: holding(format), levels });
+        Image(new)
+    }
+    /// The same with the pixels `data`, and all smaller sizes made of them (1.25). `space`: [`ColorSpace::Srgb`] for colours; for a map of anything else,
+    /// whose numbers are to be mixed as they are, `Encoded`.
+    pub fn texture_of(&mut self, width: u32, height: u32, format: Format, data: Vec<u8>, space: ColorSpace) -> Image {
+        let smaller = levels::all_smaller((width, height), &data, space);
+        let i = self.texture(width, height, format, 1 + smaller.len() as u32);
+        for (n, data) in core::iter::once(data).chain(smaller).enumerate() {
+            let (w, h) = level_size((width, height), n as u32);
+            match Area::new(0, 0, w as usize, h as usize) { Ok(all) => self.upload_level(i, n as u32, all, data), Err(_) => self.no(What::Upload(i)) }
+        }
+        i
+    }
     /// Puts pixels into a part of an image of colours, row after row, 4 bytes each in the order of its format (1.25).
-    pub fn upload(&mut self, to: Image, area: Area, data: Vec<u8>) {
-        match Part::of(area).filter(|p| p.bytes() == data.len()) { Some(part) => self.add(Job::Upload { to, part, data, sent: 0 }), None => self.no(What::Upload(to)) }
+    pub fn upload(&mut self, to: Image, area: Area, data: Vec<u8>) { self.upload_level(to, 0, area, data) }
+    /// The same for one of its sizes: 0 is its own (1.25).
+    pub fn upload_level(&mut self, to: Image, level: u32, area: Area, data: Vec<u8>) {
+        match Part::of(area).filter(|p| p.bytes() == data.len()) { Some(part) => self.add(Job::Upload { to, level, part, data, sent: 0 }), None => self.no(What::Upload(to)) }
     }
     /// Asks for the pixels of a part of an image; those of a depth image are floats (1.25). They come as [`Said::Data`].
     pub fn download(&mut self, from: Image, area: Area) -> Reading {
@@ -303,7 +325,7 @@ impl<W: Wire> Queue<W> {
         match &*j {
             Job::About { bytes } => ask(ipc::ABOUT, [if bytes.is_some() { ipc::OF_IMAGES } else { 0 }, 0, 0, 0]),
             Job::Buffer { bytes, kind, .. } => ask(ipc::BUFFER, [*bytes, match kind { Kind::Uniform => ipc::UNIFORM, Kind::Storage => ipc::STORAGE, Kind::Vertex => ipc::VERTEX, Kind::Index => ipc::INDEX }, 0, 0]),
-            Job::Image { size, holds, .. } => ask(ipc::IMAGE, [size.0, size.1, *holds, 0]),
+            Job::Image { size, holds, levels, .. } => ask(ipc::IMAGE, [size.0, size.1, *holds, *levels]),
             Job::Write { to, at, data, sent } => {
                 let part = &data[*sent..data.len().min(sent + PART)];
                 let at = u32::try_from(*sent).ok().and_then(|s| at.checked_add(s));
@@ -343,8 +365,8 @@ impl<W: Wire> Queue<W> {
                 w.put(&b);
                 ask(ipc::GROUP_OF, [p, b.len() as u32, 0, 0])
             }
-            Job::Upload { to, part, data, sent } => match there(to.0) {
-                Some(i) => { let ([at, size], n) = part.next(*sent); w.put(&data[*sent..sent + n]); ask(ipc::UPLOAD, [i, at, size, 0]) }
+            Job::Upload { to, level, part, data, sent } => match there(to.0) {
+                Some(i) => { let ([at, size], n) = part.next(*sent); w.put(&data[*sent..sent + n]); ask(ipc::UPLOAD, [i, at, size, *level]) }
                 None => no(j, Error::Wrong),
             },
             Job::Download { from, part, got, .. } => match there(from.0) {

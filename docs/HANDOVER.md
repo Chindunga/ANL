@@ -22,7 +22,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
-| (the commit with this line) | Slopes in shaders (claude) | AGX.md, "Pipelines, groups and passes": `Canvas::fours` in `gfx/src/agx/pipeline/draw.rs`, `Machine::slopes` in `gfx/src/agx/shader/run.rs`; jobs `slopes*` and `edges` |
+| (the commit with this line) | Textures in several sizes (claude) | AGX.md, "Pipelines, groups and passes": `gfx/src/agx/levels.rs`, `Texture::pick` in `gfx/src/agx/pipeline/world.rs`, `Slope::Both` in `gfx/src/agx/shader/run.rs`; jobs `levels*`, `gputest` in the machine |
+| `5b1dcd5` | Slopes in shaders (claude) | AGX.md, "Pipelines, groups and passes": `Canvas::fours` in `gfx/src/agx/pipeline/draw.rs`, `Machine::slopes` in `gfx/src/agx/shader/run.rs`; jobs `slopes*` and `edges` |
 | `e6fe744` | The window in front (claude) | DESIGN.md, "Windows": `Canvas::away`, `Desktop::settle_front`; test `front`; `aurora-preview front` draws it |
 | `096ad83` | Four samples for each pixel (claude) | AGX.md, "Pipelines, groups and passes": `pipeline::Samples`, `Canvas` in `gfx/src/agx/pipeline/draw.rs`, `Ready::own` in `gfx/src/agx/venus/device/draw.rs`; jobs `smoothed*`, rules `samples`; Models uses it |
 | `fc2f5d0` | Places in Files (claude) | GRAPHICS.md, "Working with files in Files": `apps::own_place`, `aush::seed::own_folders`; tests `own_places_are_there_when_they_are_needed`, `places_make_room_for_disks` |
@@ -173,7 +174,7 @@ Graphics, in the order in which one thing needs the other:
 
 1. Done: viewport, vertex formats, resource binding and pipeline checks; what happens without memory (test `short`); that parts drawn
    again give the whole picture (tests `shaders`, `what_is_drawn_again_is_enough`, `damage`); old frames, alpha and colours (`surface.rs`, `colors.rs`).
-   Open: mip levels, several colour targets.
+   Open: several colour targets, indirect draws.
 2. The device boundary for virtual machines is chosen: an encoder of our own for
    Venus (`gfx/src/agx/venus.rs`), no port of Mesa. Programs compute and draw through
    it: `gpud`, one for each program, with the display driver as its way to

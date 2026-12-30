@@ -140,7 +140,7 @@ pub fn read_pass(b: &[u8]) -> Option<Pass> {
 pub const WITH: usize = 20;
 /// The things for the bindings of a pipeline: for each its set, its binding, what it is, its number, and how it is read.
 pub fn group(with: &[(u32, u32, With)]) -> Vec<u8> {
-    let sampler = |s: Sampler| place(FILTERS, s.filter) << 1 | place(WRAPS, s.wrap[0]) << 2 | place(WRAPS, s.wrap[1]) << 4;
+    let sampler = |s: Sampler| place(FILTERS, s.filter) << 1 | place(WRAPS, s.wrap[0]) << 2 | place(WRAPS, s.wrap[1]) << 4 | place(FILTERS, s.between) << 6;
     let mut o = Out(Vec::new());
     for &(set, binding, w) in with {
         let (what, id, how) = match w {
@@ -156,7 +156,7 @@ pub fn read_group(b: &[u8]) -> Option<Vec<(u32, u32, With)>> {
     let mut all = Vec::new();
     while !i.0.is_empty() {
         let (set, binding, what, id, how) = (i.u()?, i.u()?, i.u()?, i.u()?, i.u()?);
-        let (space, sampler) = (at(SPACES, how & 1)?, Sampler { filter: at(FILTERS, how >> 1 & 1)?, wrap: [at(WRAPS, how >> 2 & 3)?, at(WRAPS, how >> 4)?] });
+        let (space, sampler) = (at(SPACES, how & 1)?, Sampler { filter: at(FILTERS, how >> 1 & 1)?, wrap: [at(WRAPS, how >> 2 & 3)?, at(WRAPS, how >> 4 & 3)?], between: at(FILTERS, how >> 6)? });
         all.push((set, binding, match what { 0 => With::Buffer(id), 1 => With::Texture(id, space), 2 => With::Sampler(sampler), 3 => With::TextureAndSampler(id, space, sampler), 4 => With::Image(id), _ => return None }));
     }
     Some(all)

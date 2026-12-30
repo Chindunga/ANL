@@ -316,6 +316,8 @@ Drawing (1.25) has two shaders, one for the corners of triangles and one for the
 |---|---|
 | `.image(width, height, format)`, `.depth_image(width, height)` | An image of colours, clear at first, and one that holds how near things are (`.depth_stencil_image(…)`: with a mark for each pixel). All images of an app may have 96 MiB together (less on a small computer without a graphics card), 4 bytes a pixel (8 with marks), and up to 16384 pixels a side. |
 | `.upload(image, area, pixels)`, `.download(image, area)` | Pixels into a part of an image, and out of it as `Said::Data`. Those of a depth image are floats, and cannot be put in. |
+| `.texture_of(width, height, format, pixels, space)` | A texture with all smaller sizes of itself, each half as large, made from these pixels: of colours the light is mixed (`ColorSpace::Srgb`), of any other map the numbers (`Encoded`). Shaders only read it. It takes a third more memory. |
+| `.texture(width, height, format, sizes)`, `.upload_level(image, n, area, pixels)` | The same with sizes the app fills itself; clear at first, size 0 is its own. |
 | `.render(vertex, fragment, drawing)` | A pipeline that draws. `Drawing` says what a corner has in which buffer, and how triangles are drawn: which side is shown, depth, marks, blending, smooth edges, the format of the image. |
 | `.pass(Pass { … })` | Draws, one `Draw` after the other, on an image; all of them or, if one is refused, none. `Said::Done` comes when they are done. |
 
@@ -326,6 +328,10 @@ An image cannot be used in two ways at once: not read by a pass that draws on it
 Marks (a stencil buffer) are numbers from 0 to 255, one for each pixel, that say where is drawn: a pipeline with a `Stencil` compares the
 `mark` of the draw with the one that is there, and may change it, by the side a triangle shows. So a shape cuts out what is drawn after it, or an outline
 goes round it: draw it once with `StencilOp::Replace`, then a larger one where the mark is another (`Compare::NotEqual`).
+
+A texture that is seen from far away, or small, flickers and shows patterns that are not there if a pixel takes one of many of its pixels. With
+smaller sizes of itself (`.texture_of`) `texture()` in a shader for pixels takes the one that fits, and `Sampler::between` says whether two are mixed.
+On the processor such a draw takes a quarter longer, or two thirds where two sizes are mixed. A few graphics cards refuse such textures (`Error::Limit`); use `.image` with `.upload` then.
 
 Smooth edges: pipelines with `samples: Samples::Four` look at each pixel in four places, and a pixel at an edge gets a colour between. All pipelines of
 such a pass have them. It has no `depth_image`: depths and marks are its own and begin with `Load::Clear`, as the colours do. While it is drawn it takes

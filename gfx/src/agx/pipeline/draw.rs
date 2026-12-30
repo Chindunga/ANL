@@ -231,11 +231,11 @@ impl Canvas {
         }
         let (vs, fs) = (&*p.vertex, &*p.fragment);
         let mut m = Machine::new(vs).ok_or(RunError::Allocation)?;
-        // One for all pixels, or one for each of four that go together.
-        let mut pixels = Vec::new();
-        pixels.try_reserve_exact(4).map_err(|_| RunError::Allocation)?;
-        for _ in 0..if fs.slopes { 4 } else { 1 } { pixels.push(Machine::new(fs).ok_or(RunError::Allocation)?); }
         let mut view = world.view(n, &d.push, 0, images, buffers)?;
+        // One for all pixels, or one for each of four that go together.
+        let (mut pixels, fours) = (Vec::new(), fs.slopes || view.sized(fs, &p.slots[1]));
+        pixels.try_reserve_exact(4).map_err(|_| RunError::Allocation)?;
+        for _ in 0..if fours { 4 } else { 1 } { let mut m = Machine::new(fs).ok_or(RunError::Allocation)?; m.fours = fours; pixels.push(m); }
         let mut bounds = self.area;
         if let Some(s) = d.scissor { let s = s.bounds(); bounds = (bounds.0.max(s.0), bounds.1.max(s.1), bounds.2.min(s.2), bounds.3.min(s.3)); }
         // What a shader does besides its colour it does for pixels that turn out to be hidden, too.

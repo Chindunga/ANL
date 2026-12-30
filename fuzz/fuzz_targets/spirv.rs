@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 mod any;
 
 macro_rules! ours { ($($n:literal)*) => { [$(include_bytes!(concat!("../../gfx/shaders/", $n, ".spv")), include_bytes!(concat!("../../gfx/shaders/", $n, ".o.spv")),)*] } }
-static OURS: [&[u8]; 20] = ours!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "world.vert" "world.frag" "plain.vert" "plain.frag");
+static OURS: [&[u8]; 30] = ours!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "world.vert" "world.frag" "plain.vert" "plain.frag" "marks.frag" "slopes.frag" "edges.frag" "levels.frag" "fitting.frag");
 
 fn run(bytes: &[u8]) {
     static OTHERS: OnceLock<[Arc<Shader>; 2]> = OnceLock::new();

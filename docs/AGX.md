@@ -636,13 +636,13 @@ for what is no valid SPIR-V, with the place in both cases. Nothing is skipped.
 | Stages | vertex, fragment (origin at the upper left), compute; `Logical` addressing, `GLSL450` memory model |
 | Capabilities | `Matrix`, `Shader`, `ImageQuery`, `DerivativeControl`, `StorageImageReadWithoutFormat`, `StorageImageWriteWithoutFormat` |
 | Values | 32-bit floats and whole numbers, booleans, vectors, matrices, arrays, structures |
-| Resources | uniform buffers, storage buffers (with an open array at the end), push constants, 2D textures, samplers, both together, storage images, shared memory with atomics |
+| Resources | uniform buffers, storage buffers (with an open array at the end), push constants, 2D textures in one or several sizes, samplers, both together, storage images, shared memory with atomics |
 | Slopes | `dFdx`, `dFdy`, `fwidth`, fine and coarse, in fragment shaders |
 | Flow | all structured control flow, functions (32 deep, none that calls itself), `discard`, barriers |
 | Functions | GLSL.std.450 but for the matrix functions and most of the packed ones |
 | Between stages | 32 locations, smooth, `flat` and `noperspective` |
 
-Not in it: levels of textures (each has one, and is read at it), 8, 16 and 64-bit numbers, arrays of textures, geometry
+Not in it: 8, 16 and 64-bit numbers, `textureQueryLod` and what keeps a sampler off some sizes (`MinLod`), arrays of textures, geometry
 and tessellation, pointers kept in variables, subgroups.
 
 Limits, so that no module costs much more than its size: 65536 identifiers and registers, 131072 steps, 4096 words for one
@@ -677,6 +677,15 @@ says) and every invocation 2^22 of them.
   compare with, and neither write to memory nor count. All slopes are the finest there are: from the pixel beside, and from the one above or below.
   Vulkan leaves open what a slope is towards a pixel that was discarded or goes another way in the shader; the processor says 0. Shaders without
   slopes run once for each pixel, as before; those with them run more often, the more so the smaller the triangles are.
+- **Textures in several sizes** (mip levels) neither flicker nor blur where they are seen from far away. `ImagePool::create_with_levels`, `Worker::texture` and the
+  SDK's `gpu::Queue::texture` make one of up to 15 sizes, each half as large as the one before, down to a single pixel; shaders only read it. `agx::levels` makes the
+  smaller ones from the first: of colours the light is mixed (`ColorSpace::Srgb`), of anything else the numbers, and what is clear does not colour what is beside it;
+  `Queue::texture_of` does all that for a program. As it is done before anything goes to the worker, a device and the processor have the same bytes.
+  `texture()` takes the size of which one pixel is about one of the picture: the logarithm of how much of the first size is in a pixel, of the longer of its two sides, with
+  the shader's bias. The four pixels that go together take the same, by the first of them; Vulkan leaves that open, and a device may take it for each. Between two sizes
+  a sampler takes the nearer or mixes them (`Sampler::between`). `textureLod`, `textureGrad`, `texelFetch`, `textureSize` and `textureQueryLevels` name a size themselves.
+  A shader for pixels is only drawn four at a time for it if a texture that it samples this way has more than one size. A device that can only share
+  images of one size with this side (all its memory is visible, and its driver says so) refuses such a texture with `Limit`.
 - **All or nothing:** shaders write to copies, which take the places of the images and buffers when the whole submission is
   done. After a fault (`Fault::Fuel`, `Unreachable`, `Barrier`) or a refusal everything is as it was.
 - A buffer bound at two places of a submission is one and the same. Vertices and indices may not come from a buffer that the
@@ -686,10 +695,13 @@ says) and every invocation 2^22 of them.
 
 ### How it is checked
 
-`scripts/test-agx-shaders.sh` runs 18 jobs, each with the shaders as `glslang` makes them and after `spirv-opt -O`, on the
+`scripts/test-agx-shaders.sh` runs 20 jobs, each with the shaders as `glslang` makes them and after `spirv-opt -O`, on the
 interpreter and on the machine's Vulkan 1.3 device through `tools/agx-vulkan/shade.cpp`, with the validation layers, and
 compares numbers, pixels, depths and marks. `--keep` writes what the device made to `gfx/shaders/expected`, which the host test
 `shaders` compares with where there is no Vulkan. `--compile` makes the SPIR-V anew. With lavapipe (Mesa 25.2.8) all agree.
+
+lavapipe takes shortcuts when it chooses a texture's size. The script turns off those that can be (`GALLIVM_PERF`); its logarithm stays a rough one, up to a
+twentieth of a size off, so the job `levels` allows as much, and the host test `pipelines` compares with exact values.
 
 Where a triangle reaches behind the viewer, lavapipe's values for `noperspective` inputs are off the screen, some of them
 infinite. AGX follows the formula of the specification; the host test `pipelines` checks that every pixel still has its own
@@ -707,7 +719,7 @@ and the fuzz target `spirv` change words of these shaders and run what still pas
 
 ### What is open here
 
-- Mip levels, several colour targets, indirect draws. (Samples that one would read in a shader, or keep between passes.)
+- Several colour targets, indirect draws, sizes of a texture that are drawn on. (Samples that one would read in a shader, or keep between passes.)
 - Speed. The interpreter is for comparing and for small pictures; the desktop's own drawing does not go through it.
 
 ## A Vulkan device behind messages (Venus) · 2026-12-29

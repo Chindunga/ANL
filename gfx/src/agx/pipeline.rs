@@ -151,10 +151,13 @@ impl Layout {
 pub enum Wrap { #[default] Edge, Repeat, Mirror,
     /// Nothing: a clear pixel.
     Border }
-/// How a texture is read. It has one level, so there is nothing to choose between levels.
+/// How a texture is read: between its pixels, beyond its edge, and `between` two of its sizes, if it has more than one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Sampler { pub filter: Filter, pub wrap: [Wrap; 2] }
-impl Sampler { pub const fn new(filter: Filter, wrap: Wrap) -> Self { Self { filter, wrap: [wrap; 2] } } }
+pub struct Sampler { pub filter: Filter, pub wrap: [Wrap; 2], pub between: Filter }
+impl Sampler {
+    /// Between sizes as between pixels.
+    pub const fn new(filter: Filter, wrap: Wrap) -> Self { Self { filter, wrap: [wrap; 2], between: filter } }
+}
 
 /// One resource of a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

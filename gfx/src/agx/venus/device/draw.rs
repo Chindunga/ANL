@@ -4,7 +4,7 @@
 //! that names a vertex beyond its buffer gives a vertex of zeros or of that buffer (here all of the pass is refused), and
 //! edges and mixed colours may differ in the last bit.
 use super::{call::{self, Arranged, Fixed, Rearranged}, *};
-use crate::agx::{pipeline::{self, ColorBlend, Compare, Cull, Drawing, Front, IndexFormat, Load, RenderPipeline, Samples, StencilFace, StencilOp, Topology, VertexFormat, Viewport, Wrap}, render::{Area, Filter}, Format};
+use crate::agx::{pipeline::{self, ColorBlend, Compare, Cull, Drawing, Front, IndexFormat, Load, RenderPipeline, Samples, StencilFace, StencilOp, Topology, VertexFormat, Viewport, Wrap}, render::{Area, Filter}, level_pixels, level_size, most_levels, Format};
 use alloc::vec;
 use core::{ops::Range, sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed}};
 
@@ -24,7 +24,9 @@ pub(super) const DEPTH_FORMAT: u32 = 126;
 pub(super) const MARKS_FORMAT: u32 = 130;
 fn depth_format(holds: Holds) -> u32 { if holds == Holds::DepthStencil { MARKS_FORMAT } else { DEPTH_FORMAT } }
 /// (Images with more than one sample are only drawn on.)
-pub(super) fn kind(holds: Holds, samples: Samples) -> call::Kind {
+/// With several `levels` they are only textures.
+pub(super) fn kind(holds: Holds, samples: Samples, levels: u32) -> call::Kind {
+    if let (Holds::Color(f), 2..) = (holds, levels) { return call::Kind { format: formats(f)[0], usage: call::IMAGE_COPY | call::IMAGE_SAMPLED, flags: call::IMAGE_MUTABLE, samples: 1 }; }
     let more = if samples != Samples::One { call::IMAGE_PASSING } else if holds == Holds::Color(Format::Rgba8) { call::IMAGE_COPY | call::IMAGE_SAMPLED | call::IMAGE_STORAGE } else if matches!(holds, Holds::Color(_)) { call::IMAGE_COPY | call::IMAGE_SAMPLED } else { call::IMAGE_COPY };
     let samples = samples.count() as u32;
     match holds {
@@ -36,7 +38,7 @@ pub(super) fn kind(holds: Holds, samples: Samples) -> call::Kind {
 fn formats(f: Format) -> [u32; 2] { match f { Format::Rgba8 => [37, 43], Format::Bgra8 => [44, 50] } }
 fn format_of(f: Format, space: ColorSpace) -> u32 { formats(f)[(space == ColorSpace::Srgb) as usize] }
 
-pub(super) struct Picture { of: Arc<()>, image: call::Image, memory: call::Memory, views: [call::View; 2], size: (u32, u32), holds: Holds, samples: Samples, whole: u64,
+pub(super) struct Picture { of: Arc<()>, image: call::Image, memory: call::Memory, views: [call::View; 2], size: (u32, u32), levels: u32, holds: Holds, samples: Samples, whole: u64,
     /// The [`Arranged`] it was left as.
     how: AtomicI32 }
 /// An image in memory of the device's own.
@@ -44,6 +46,8 @@ pub(super) struct Picture { of: Arc<()>, image: call::Image, memory: call::Memor
 pub struct Image(pub(super) Arc<Picture>);
 impl Image {
     pub fn size(&self) -> (u32, u32) { self.0.size }
+    /// How many sizes it has, with its own.
+    pub fn levels(&self) -> u32 { self.0.levels }
     pub fn holds(&self) -> Holds { self.0.holds }
     pub fn bytes(&self) -> u64 { self.0.asked() }
     pub(super) fn is_of(&self, d: &Arc<()>) -> bool { Arc::ptr_eq(&self.0.of, d) }
@@ -51,7 +55,7 @@ impl Image {
     pub(super) fn view(&self, space: ColorSpace) -> call::View { self.0.views[(space == ColorSpace::Srgb) as usize] }
 }
 impl Picture {
-    pub(super) fn asked(&self) -> u64 { u64::from(self.size.0) * u64::from(self.size.1) * self.holds.pixel() * self.samples.count() as u64 }
+    pub(super) fn asked(&self) -> u64 { level_pixels(self.size, self.levels) * self.holds.pixel() * self.samples.count() as u64 }
     fn is(&self) -> Arranged {
         [Arranged::General, Arranged::Color, Arranged::Depth, Arranged::Read, Arranged::From, Arranged::To].into_iter().find(|a| *a as i32 == self.how.load(Relaxed)).unwrap_or(Arranged::Undefined)
     }
@@ -144,10 +148,14 @@ fn rect((l, t, r, b): (usize, usize, usize, usize)) -> call::Rect { (l as u32, t
 
 impl<H: Host> Device<H> {
     /// An image: clear, or as far as can be.
-    pub fn image(&mut self, width: u32, height: u32, holds: Holds) -> Result<Image, Error> {
-        let i = match self.image_of(width, height, holds, Samples::One) {
+    pub fn image(&mut self, width: u32, height: u32, holds: Holds) -> Result<Image, Error> { self.clear_image(width, height, holds, 1) }
+    /// An image that is only a texture, in so many sizes, `levels` with its own, each half as large as the one before. (Where images must be
+    /// shared and the device cannot share such, it is [`Error::Limit`].)
+    pub fn texture(&mut self, width: u32, height: u32, format: Format, levels: u32) -> Result<Image, Error> { self.clear_image(width, height, Holds::Color(format), levels) }
+    fn clear_image(&mut self, width: u32, height: u32, holds: Holds, levels: u32) -> Result<Image, Error> {
+        let i = match self.image_of(width, height, holds, Samples::One, levels) {
             // (What is only kept for the next pass makes room.)
-            Err(Error::Limit) if !self.ready.own.is_empty() => { self.ready.own.clear(); self.sweep(); self.image_of(width, height, holds, Samples::One) }
+            Err(Error::Limit) if !self.ready.own.is_empty() => { self.ready.own.clear(); self.sweep(); self.image_of(width, height, holds, Samples::One, levels) }
             r => r,
         }?;
         let image = i.0.image;
@@ -162,25 +170,26 @@ impl<H: Host> Device<H> {
             // (One set of them is enough: whoever draws two pictures in turn mostly has them of one size.)
             self.ready.own.retain(|i| wants.iter().flatten().any(|h| fits(i, *h)));
             self.sweep();
-            for h in wants.into_iter().flatten() { if !self.ready.own.iter().any(|i| fits(i, h)) { let i = self.image_of(size.0, size.1, h, samples)?; self.ready.own.push(i); } }
+            for h in wants.into_iter().flatten() { if !self.ready.own.iter().any(|i| fits(i, h)) { let i = self.image_of(size.0, size.1, h, samples, 1)?; self.ready.own.push(i); } }
         }
         let find = |h: Holds| self.ready.own.iter().find(|i| fits(i, h)).cloned();
         Ok((find(Holds::Color(format)).ok_or(Error::Limit)?, deep.and_then(find)))
     }
     /// Whether it is only there for passes with more than one sample.
     pub(super) fn passing(&self, i: &Arc<Picture>) -> bool { self.ready.own.iter().any(|o| Arc::ptr_eq(&o.0, i)) }
-    fn image_of(&mut self, width: u32, height: u32, holds: Holds, samples: Samples) -> Result<Image, Error> {
+    fn image_of(&mut self, width: u32, height: u32, holds: Holds, samples: Samples, levels: u32) -> Result<Image, Error> {
         self.room()?;
         let p = &self.adapter.properties;
         let most = p.image.min(pipeline::MAX_SIDE);
-        if width == 0 || height == 0 || width > most || height > most { return Err(Error::Limit); }
+        if width == 0 || height == 0 || width > most || height > most || levels == 0 || levels > most_levels((width, height)) { return Err(Error::Limit); }
         if holds == Holds::Depth && !self.adapter.draws || holds == Holds::DepthStencil && !self.adapter.marks { return Err(Error::Unsupported); }
         // The least it can take, before the device says how much it is.
-        if u64::from(width) * u64::from(height) * 4 * samples.count() as u64 > self.limits.images - self.used_images { return Err(Error::Limit); }
+        if level_pixels((width, height), levels) * 4 * samples.count() as u64 > self.limits.images - self.used_images { return Err(Error::Limit); }
         let (d, image, memory) = (self.device, call::Image(self.name()), call::Memory(self.name()));
-        let k = kind(holds, samples);
+        let k = kind(holds, samples, levels);
         let way = HOLDS.iter().position(|h| *h == holds).and_then(|i| self.adapter.image_ways[(samples != Samples::One) as usize][i]);
-        self.done(Until::Called, |s| call::create_image(s, d, (width, height), k, way, image), call::create_image_answer)?;
+        if way.is_some_and(|w| levels > w.1) { return Err(Error::Limit); }
+        self.done(Until::Called, |s| call::create_image(s, d, (width, height), levels, k, way.map(|w| w.0), image), call::create_image_answer)?;
         let mut views = Vec::new();
         let made = self.image_memory(image, memory).and_then(|whole| {
             let of = match holds { Holds::Color(f) => vec![(k.format, k.usage & !call::IMAGE_COPY), (formats(f)[1], k.usage & (call::IMAGE_SAMPLED | call::IMAGE_COLOR | call::IMAGE_PASSING))], Holds::Depth | Holds::DepthStencil => vec![(k.format, k.usage & !call::IMAGE_COPY)] };
@@ -194,7 +203,7 @@ impl<H: Host> Device<H> {
         });
         let whole = match made { Ok(w) => w, Err(e) => { self.tell(|s| { for v in &views { call::destroy_view(s, d, *v); } call::destroy_image(s, d, image) }); return Err(e); } };
         self.used_images += whole;
-        let i = Arc::new(Picture { of: self.of.clone(), image, memory, views: [views[0], views[views.len() - 1]], size: (width, height), holds, samples, whole, how: AtomicI32::new(Arranged::Undefined as i32) });
+        let i = Arc::new(Picture { of: self.of.clone(), image, memory, views: [views[0], views[views.len() - 1]], size: (width, height), levels, holds, samples, whole, how: AtomicI32::new(Arranged::Undefined as i32) });
         self.images.push(i.clone());
         Ok(Image(i))
     }
@@ -225,11 +234,12 @@ impl<H: Host> Device<H> {
         self.used_images -= i.whole;
     }
 
-    fn copies(&mut self, i: &Image, area: Area, n: usize) -> Result<(), Error> {
+    fn copies(&mut self, i: &Image, level: u32, area: Area, n: usize) -> Result<(), Error> {
         if self.lost { return Err(Error::Lost); }
         if !i.is_of(&self.of) { return Err(Error::Foreign); }
         let (l, t, r, b) = area.bounds();
-        if r > i.0.size.0 as usize || b > i.0.size.1 as usize || n != (r - l) * (b - t) * 4 { return Err(Error::Range); }
+        let size = level_size(i.0.size, level);
+        if level >= i.0.levels || r > size.0 as usize || b > size.1 as usize || n != (r - l) * (b - t) * 4 { return Err(Error::Range); }
         Ok(())
     }
     /// The buffer images are copied through, and how many rows of so many bytes it takes.
@@ -244,9 +254,9 @@ impl<H: Host> Device<H> {
         let n = b.bytes() / row;
         Ok((b, n))
     }
-    /// Puts pixels into a part of an image of colours, row after row.
-    pub fn upload(&mut self, i: &Image, area: Area, data: &[u8]) -> Result<(), Error> {
-        self.copies(i, area, data.len())?;
+    /// Puts pixels into a part of an image of colours, in one of its levels, row after row.
+    pub fn upload(&mut self, i: &Image, level: u32, area: Area, data: &[u8]) -> Result<(), Error> {
+        self.copies(i, level, area, data.len())?;
         if !matches!(i.0.holds, Holds::Color(_)) { return Err(Error::Unsupported); }
         let (l, t, w, h) = rect(area.bounds());
         let row = u64::from(w) * 4;
@@ -255,21 +265,21 @@ impl<H: Host> Device<H> {
         for part in data.chunks((rows * row) as usize) {
             self.write(&b, 0, part)?;
             let to = (l, top, w, (part.len() as u64 / row) as u32);
-            self.work(&vec![(i.0.clone(), Arranged::To)], |s, c| call::copy_in(s, c, b.0.buffer, 0, i.0.image, to, call::COLORS))?;
+            self.work(&vec![(i.0.clone(), Arranged::To)], |s, c| call::copy_in(s, c, b.0.buffer, 0, i.0.image, to, call::COLORS, level))?;
             top += to.3;
         }
         Ok(())
     }
-    /// The pixels of a part of an image; those of a depth image are floats.
-    pub fn download(&mut self, i: &Image, area: Area, out: &mut [u8]) -> Result<(), Error> {
-        self.copies(i, area, out.len())?;
+    /// The pixels of a part of an image, in one of its levels; those of a depth image are floats.
+    pub fn download(&mut self, i: &Image, level: u32, area: Area, out: &mut [u8]) -> Result<(), Error> {
+        self.copies(i, level, area, out.len())?;
         let (l, t, w, h) = rect(area.bounds());
         let row = u64::from(w) * 4;
         let (b, rows) = self.staging(row, h.into())?;
         let mut top = t;
         for part in out.chunks_mut((rows * row) as usize) {
             let from = (l, top, w, (part.len() as u64 / row) as u32);
-            self.work(&vec![(i.0.clone(), Arranged::From)], |s, c| call::copy_out(s, c, i.0.image, from, b.0.buffer, 0, i.0.holds.copied()))?;
+            self.work(&vec![(i.0.clone(), Arranged::From)], |s, c| call::copy_out(s, c, i.0.image, from, b.0.buffer, 0, i.0.holds.copied(), level))?;
             self.read(&b, 0, part)?;
             top += from.3;
         }
@@ -280,7 +290,7 @@ impl<H: Host> Device<H> {
         if let Some(s) = self.ready.samplers.iter().find(|s| s.0 == x) { return Ok(s.1); }
         let (d, id) = (self.device, call::Sampler(self.name()));
         let wrap = x.wrap.map(|w| match w { Wrap::Repeat => 0, Wrap::Mirror => 1, Wrap::Edge => 2, Wrap::Border => 3 });
-        self.done(Until::Called, |s| call::create_sampler(s, d, x.filter == Filter::Linear, wrap, id), call::create_sampler_answer)?;
+        self.done(Until::Called, |s| call::create_sampler(s, d, [x.filter, x.between].map(|f| f == Filter::Linear), wrap, id), call::create_sampler_answer)?;
         self.ready.samplers.push((x, id));
         Ok(id)
     }
@@ -346,7 +356,7 @@ impl<H: Host> Device<H> {
     pub fn pass(&mut self, pass: &Pass, target: &Image, depth: Option<&Image>) -> Result<(), Error> {
         if self.lost { return Err(Error::Lost); }
         if !target.is_of(&self.of) || depth.is_some_and(|d| !d.is_of(&self.of)) { return Err(Error::Foreign); }
-        let Holds::Color(format) = target.0.holds else { return Err(Error::Target) };
+        let (Holds::Color(format), 1) = (target.0.holds, target.0.levels) else { return Err(Error::Target) };
         let (size, frame) = (target.0.size, self.adapter.properties.frame);
         let samples = pass.draws.first().and_then(|d| Some(d.pipeline.drawing()?.samples)).unwrap_or_default();
         let one = samples == Samples::One;

@@ -12,7 +12,7 @@ use gfx::agx::compute::{self, wire, Limits, Nowhere, With, Worker};
 use gfx::agx::pipeline::*;
 use gfx::agx::render::{Area, ColorSpace, Filter};
 use gfx::agx::venus::device::{Holds, Use};
-use gfx::agx::Format;
+use gfx::agx::{level_size, levels, Format};
 entry!(main);
 
 #[global_allocator]
@@ -22,6 +22,7 @@ const HEAP_BYTES: usize = 12 << 20;
 static FLOW: &[u8] = include_bytes!("../../../gfx/shaders/flow.comp.o.spv");
 static UNTIL: &[u8] = include_bytes!("../../../gfx/shaders/until.comp.o.spv");
 static PLAIN: [&[u8]; 2] = [include_bytes!("../../../gfx/shaders/plain.vert.o.spv"), include_bytes!("../../../gfx/shaders/plain.frag.o.spv")];
+static FITTING: &[u8] = include_bytes!("../../../gfx/shaders/fitting.frag.o.spv");
 static SHOW: &[u8] = include_bytes!("../../../gfx/shaders/show.frag.o.spv");
 const NUMBERS: usize = 8 * 16 * 8;
 const GROUPS: [u32; 3] = [16, 8, 1];
@@ -186,6 +187,47 @@ fn draws(g: &mut Gpu) -> Result<bool, Error> {
     Ok(good)
 }
 
+/// A texture of noise in seven sizes: seen from nearer and further away the right one is there, pixel for pixel.
+fn sizes(g: &mut Gpu) -> Result<bool, Error> {
+    use aurora_userland::gpuipc::RGBA;
+    const TEXTURE: (u32, u32) = (64, 32);
+    let mut seed = 77;
+    let first: Vec<u8> = (0..TEXTURE.0 * TEXTURE.1).flat_map(|_| noise(&mut seed).to_le_bytes()).collect();
+    let mut all = levels::all_smaller(TEXTURE, &first, ColorSpace::Srgb);
+    all.insert(0, first);
+    let t = g.texture(TEXTURE.0, TEXTURE.1, RGBA, all.len() as u32)?;
+    for (n, data) in all.iter().enumerate() { g.upload_level(t, n as u32, level_size(TEXTURE, n as u32), data)?; }
+    let (picture, corners) = (g.image(WIDE, HIGH, RGBA)?, &corners()[..6 * 32]);
+    let b = g.buffer(corners.len() as u32, Kind::Vertex)?;
+    g.write(b, 0, corners)?;
+    let p = g.render(PLAIN[0], FITTING, &wire::drawing(&drawing(Format::Rgba8)))?;
+    let near = Sampler::new(Filter::Nearest, Wrap::Repeat);
+    let group = g.group_of(p, &wire::group(&[(0, 0, With::TextureAndSampler(t.0, ColorSpace::Encoded, near))]))?;
+    let mut good = all.len() == 7;
+    let mut out = alloc::vec![0; (WIDE * HIGH * 4) as usize];
+    for (n, level) in all.iter().enumerate() {
+        let (scale, size) = ((1 << n) as f32, level_size(TEXTURE, n as u32));
+        let push = [scale / TEXTURE.0 as f32, scale / TEXTURE.1 as f32, 0.0, 0.0].iter().flat_map(|f: &f32| f.to_le_bytes()).collect();
+        let area = Area::new(0, 0, WIDE as usize, HIGH as usize).map_err(|_| Error::Wrong)?;
+        let draw = compute::Draw { pipeline: p.0, group: Some(group.0), push, vertices: alloc::vec![(b.0, 0)], indices: None, range: 0..6, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(WIDE, HIGH), scissor: None, mark: 0 };
+        g.pass(&wire::pass(&compute::Pass { target: picture.0, depth_image: None, area, color: Load::Clear([0.0; 4]), space: ColorSpace::Encoded, depth: Load::Keep, stencil: Load::Keep, draws: alloc::vec![draw] }))?;
+        g.download(picture, (0, 0), (WIDE, HIGH), &mut out)?;
+        // (The last ones have a single row, and every place is on it.)
+        good &= out.chunks_exact(4).enumerate().all(|(i, c)| {
+            let (x, y) = (i as u32 % WIDE, i as u32 / WIDE);
+            let y = if size.1 << n == TEXTURE.1 { y } else { 0 };
+            let at = ((y % size.1 * size.0 + x % size.0) * 4) as usize;
+            level.get(at..at + 4) == Some(c)
+        });
+    }
+    good &= g.texture(TEXTURE.0, TEXTURE.1, RGBA, 8) == Err(Error::Limit) && g.upload_level(t, 7, (1, 1), &[0; 4]) == Err(Error::Wrong);
+    for i in [t, picture] { g.drop_image(i)?; }
+    g.drop_buffer(b)?;
+    g.drop_group(group)?;
+    g.drop_pipeline(p)?;
+    Ok(good)
+}
+
 /// More than fits the shared memory at once goes there and comes back.
 fn carries(g: &mut Gpu) -> Result<bool, Error> {
     let mut seed = 7;
@@ -340,6 +382,7 @@ fn main() -> i32 {
     let each = |what: &str, r: Result<bool, Error>| { if let Err(e) = r { Line::new().s("gputest: ").s(name(e)).say(); } ok(what, r == Ok(true)); };
     each("a shader leaves what the interpreter makes of it", computes(&mut g));
     each("it draws what the interpreter draws", draws(&mut g));
+    each("a texture is seen in the size that fits", sizes(&mut g));
     each("large buffers go there and come back", carries(&mut g));
     each("what is not there or does not fit is refused", refuses(&mut g));
     each("broken shaders are refused", Ok(checks(&mut g)));

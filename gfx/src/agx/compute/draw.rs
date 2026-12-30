@@ -1,6 +1,6 @@
 //! Pictures of a [`Worker`]: images, pipelines that draw, and passes, on a device or on the processor.
 use super::*;
-use crate::agx::{pipeline::{Drawing, IndexFormat, Load, RenderPipeline, Sampler, Samples, Viewport, MAX_SIDE}, render::{Area, ColorSpace}, resources::ImageHandle, state::{ImageBarrier, ImageState}, venus::device::{Given, Holds}, Format, ImageDesc};
+use crate::agx::{pipeline::{Drawing, IndexFormat, Load, RenderPipeline, Sampler, Samples, Viewport, MAX_SIDE}, render::{Area, ColorSpace}, resources::ImageHandle, state::{ImageBarrier, ImageState}, venus::device::{Given, Holds}, level_pixels, level_size, most_levels, Format, ImageDesc};
 use core::ops::Range;
 
 /// Something for a binding, by the numbers of buffers and images.
@@ -25,13 +25,14 @@ pub struct Draw {
 pub struct Pass { pub target: u32, pub depth_image: Option<u32>, pub area: Area, pub color: Load<[f32; 4]>, pub space: ColorSpace, pub depth: Load<f32>, pub stencil: Load<u8>, pub draws: Vec<Draw> }
 
 /// An image of the processor's.
-pub(super) struct Seen { pixels: Pixels, size: (u32, u32), holds: Holds }
+pub(super) struct Seen { pixels: Pixels, size: (u32, u32), holds: Holds, levels: u32 }
 #[derive(Clone, Copy)]
 enum Pixels { Color(ImageHandle), Depth(u32) }
 #[derive(Clone)]
 pub(super) enum Image { There(device::Image), Here(Arc<Seen>) }
 impl Image {
     fn size(&self) -> (u32, u32) { match self { Image::There(i) => i.size(), Image::Here(i) => i.size } }
+    fn levels(&self) -> u32 { match self { Image::There(i) => i.levels(), Image::Here(i) => i.levels } }
 }
 /// Images that work needs, and the state they must be in.
 pub(super) type Needed = Vec<(Arc<Seen>, ImageState)>;
@@ -46,11 +47,11 @@ impl Processor {
             match self.seen.swap_remove(i).pixels { Pixels::Color(h) => { let _ = self.images.destroy(h); } Pixels::Depth(n) => { self.depths.remove(&n); } }
         }
     }
-    pub(super) fn image_bytes(&self) -> u64 { self.seen.iter().map(|s| u64::from(s.size.0) * u64::from(s.size.1) * s.holds.pixel()).sum() }
-    fn image(&mut self, width: u32, height: u32, holds: Holds) -> Result<Arc<Seen>, Error> {
+    pub(super) fn image_bytes(&self) -> u64 { self.seen.iter().map(|s| level_pixels(s.size, s.levels) * s.holds.pixel()).sum() }
+    fn image(&mut self, width: u32, height: u32, holds: Holds, levels: u32) -> Result<Arc<Seen>, Error> {
         let pixels = match holds {
             Holds::Color(f) => {
-                let h = self.images.create(ImageDesc::new(width, height, f)).map_err(|_| Error::Limit)?;
+                let h = self.images.create_with_levels(ImageDesc::new(width, height, f), levels).map_err(|_| Error::Limit)?;
                 let _ = self.images.barrier(h, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst });
                 Pixels::Color(h)
             }
@@ -61,7 +62,7 @@ impl Processor {
                 Pixels::Depth(self.last_depth)
             }
         };
-        let s = Arc::new(Seen { pixels, size: (width, height), holds });
+        let s = Arc::new(Seen { pixels, size: (width, height), holds, levels });
         self.seen.push(s.clone());
         Ok(s)
     }
@@ -86,50 +87,57 @@ impl<H: Host> Worker<H> {
     fn an_image(&self, id: u32) -> Result<&Image, Error> { match self.things.get(&id) { Some(Thing::Image(i)) => Ok(i), _ => Err(Error::Unknown) } }
 
     /// An image: clear, or as far as can be.
-    pub fn image(&mut self, width: u32, height: u32, holds: Holds) -> Result<u32, Error> {
+    pub fn image(&mut self, width: u32, height: u32, holds: Holds) -> Result<u32, Error> { self.image_of(width, height, holds, 1) }
+    /// An image that is only a texture, in so many sizes, `levels` with its own, each half as large as the one before.
+    pub fn texture(&mut self, width: u32, height: u32, format: Format, levels: u32) -> Result<u32, Error> { self.image_of(width, height, Holds::Color(format), levels) }
+    fn image_of(&mut self, width: u32, height: u32, holds: Holds, levels: u32) -> Result<u32, Error> {
         self.room()?;
-        if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE { return Err(Error::Limit); }
-        let bytes = u64::from(width) * u64::from(height) * holds.pixel();
+        if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || levels == 0 || levels > most_levels((width, height)) { return Err(Error::Limit); }
+        let bytes = level_pixels((width, height), levels) * holds.pixel();
         let i = match &mut self.place {
             Place::Device(d) => {
                 d.sweep();
                 if bytes > self.limits.images.saturating_sub(d.asked_images()) { return Err(if d.is_lost() { Error::Lost } else { Error::Limit }); }
-                Image::There(d.image(width, height, holds)?)
+                Image::There(match holds { Holds::Color(f) if levels > 1 => d.texture(width, height, f, levels)?, _ => d.image(width, height, holds)? })
             }
             Place::Processor(p) => {
                 p.sweep();
                 if bytes > self.limits.images.saturating_sub(p.image_bytes()) { return Err(Error::Limit); }
-                Image::Here(p.image(width, height, holds)?)
+                Image::Here(p.image(width, height, holds, levels)?)
             }
         };
         self.keep(Thing::Image(i))
     }
-    fn part_of(&self, id: u32, area: Area, n: usize) -> Result<Image, Error> {
+    fn part_of(&self, id: u32, level: u32, area: Area, n: usize) -> Result<Image, Error> {
         let i = self.an_image(id)?.clone();
-        let ((l, t, r, b), (w, h)) = (area.bounds(), i.size());
+        if level >= i.levels() { return Err(Error::Range); }
+        let ((l, t, r, b), (w, h)) = (area.bounds(), level_size(i.size(), level));
         if r > w as usize || b > h as usize || n != (r - l) * (b - t) * 4 { return Err(Error::Range); }
         Ok(i)
     }
     /// Pixels into a part of an image of colours, row after row.
-    pub fn upload(&mut self, id: u32, area: Area, data: &[u8]) -> Result<(), Error> {
-        match (self.part_of(id, area, data.len())?, &mut self.place) {
-            (Image::There(i), Place::Device(d)) => Ok(d.upload(&i, area, data)?),
+    pub fn upload(&mut self, id: u32, area: Area, data: &[u8]) -> Result<(), Error> { self.upload_level(id, 0, area, data) }
+    /// The same for one of its sizes: 0 is its own.
+    pub fn upload_level(&mut self, id: u32, level: u32, area: Area, data: &[u8]) -> Result<(), Error> {
+        match (self.part_of(id, level, area, data.len())?, &mut self.place) {
+            (Image::There(i), Place::Device(d)) => Ok(d.upload(&i, level, area, data)?),
             (Image::Here(i), Place::Processor(p)) => {
                 let Pixels::Color(h) = i.pixels else { return Err(Error::Unsupported) };
-                let to = p.images.raw_mut(h).ok_or(Error::Unknown)?;
-                for (there, here) in Processor::rows(i.size.0, area) { to[there].copy_from_slice(&data[here]); }
+                let to = p.images.level_mut(h, level).ok_or(Error::Unknown)?;
+                for (there, here) in Processor::rows(level_size(i.size, level).0, area) { to[there].copy_from_slice(&data[here]); }
                 Ok(())
             }
             _ => Err(Error::Unknown),
         }
     }
     /// The pixels of a part of an image; those of a depth image are floats.
-    pub fn download(&mut self, id: u32, area: Area, out: &mut [u8]) -> Result<(), Error> {
-        match (self.part_of(id, area, out.len())?, &mut self.place) {
-            (Image::There(i), Place::Device(d)) => Ok(d.download(&i, area, out)?),
+    pub fn download(&mut self, id: u32, area: Area, out: &mut [u8]) -> Result<(), Error> { self.download_level(id, 0, area, out) }
+    pub fn download_level(&mut self, id: u32, level: u32, area: Area, out: &mut [u8]) -> Result<(), Error> {
+        match (self.part_of(id, level, area, out.len())?, &mut self.place) {
+            (Image::There(i), Place::Device(d)) => Ok(d.download(&i, level, area, out)?),
             (Image::Here(i), Place::Processor(p)) => {
                 match i.pixels {
-                    Pixels::Color(h) => { let from = p.images.raw(h).ok_or(Error::Unknown)?; for (there, here) in Processor::rows(i.size.0, area) { out[here].copy_from_slice(&from[there]); } }
+                    Pixels::Color(h) => { let from = p.images.level(h, level).ok_or(Error::Unknown)?; for (there, here) in Processor::rows(level_size(i.size, level).0, area) { out[here].copy_from_slice(&from[there]); } }
                     Pixels::Depth(n) => {
                         let from = p.depths.get(&n).ok_or(Error::Unknown)?.values();
                         for (there, here) in Processor::rows(i.size.0, area) { for (to, z) in out[here].chunks_exact_mut(4).zip(&from[there.start / 4..there.end / 4]) { to.copy_from_slice(&z.to_le_bytes()); } }
@@ -185,7 +193,7 @@ impl<H: Host> Worker<H> {
             // An image as it is needed, and its handle.
             let mut seen = |id, state| -> Result<ImageHandle, Error> {
                 let Image::Here(i) = self.an_image(id)? else { return Err(Error::Unknown) };
-                let (Pixels::Color(h), true) = (i.pixels, state != ImageState::Storage || i.holds == Holds::Color(Format::Rgba8)) else { return Err(wrong) };
+                let (Pixels::Color(h), true) = (i.pixels, state != ImageState::Storage || i.holds == Holds::Color(Format::Rgba8) && i.levels == 1) else { return Err(wrong) };
                 need(&mut images, i, state)?;
                 Ok(h)
             };
@@ -248,7 +256,7 @@ impl<H: Host> Worker<H> {
         let Place::Processor(p) = &mut self.place else { return Err(Error::Unknown) };
         let things = &self.things;
         let buffer = |id: u32, what| match things.get(&id) { Some(Thing::Buffer(Buffer::Here(b))) if b.what == what => Ok(b.handle), Some(Thing::Buffer(_)) => Err(Error::Range), _ => Err(Error::Unknown) };
-        let (Pixels::Color(to), mut needs) = (target.pixels, Needed::new()) else { return Err(Error::Target) };
+        let (Pixels::Color(to), 1, mut needs) = (target.pixels, target.levels, Needed::new()) else { return Err(Error::Target) };
         need(&mut needs, target, ImageState::ColorAttachment)?;
         let deep = match depth.map(|d| d.pixels) { None => None, Some(Pixels::Depth(n)) => Some(n), Some(Pixels::Color(_)) => return Err(Error::Target) };
         let mut draws = Vec::new();

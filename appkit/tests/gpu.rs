@@ -283,3 +283,36 @@ fn shaders_that_do_not_go_together() {
     assert!(of(3).0 == nameless && matches!(of(3).1, Error::Shader(_)), "{:?}", s[3]);
     assert_eq!(of(4), (missing, Error::Parts(Some(1))));
 }
+
+#[test]
+fn a_texture_has_all_its_smaller_sizes() {
+    let line = Line::new(Limits::default());
+    let mut q = Queue::new(line.clone());
+    // Black and white in turn: from far away as light as half of its pixels are.
+    let checks: Vec<u8> = (0..64 * 64).flat_map(|i| if (i % 64 + i / 64) % 2 == 0 { [255; 4] } else { [0, 0, 0, 255] }).collect();
+    let t = q.texture_of(64, 64, Format::Rgba8, checks, ColorSpace::Srgb);
+    let shader = include_bytes!("../../gfx/shaders/fitting.frag.o.spv");
+    let p = q.render((include_bytes!("../../gfx/shaders/plain.vert.o.spv"), "main"), (shader, "main"), drawing(None));
+    let g = q.group(p, &[(0, 0, Bound::TextureAndSampler(t, ColorSpace::Encoded, Sampler::new(Filter::Linear, appkit::gpu::Wrap::Repeat)))]);
+    let v = q.buffer(6 * 32, Kind::Vertex);
+    let corners: Vec<f32> = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0f32]].iter().flat_map(|c| [c[0], c[1], 0.5, 1.0, 0.0, 0.0, 0.0, 0.0]).collect();
+    q.write(v, 0, corners.iter().flat_map(|f| f.to_le_bytes()).collect());
+    let i = q.image(4, 4, Format::Rgba8);
+    let mut seen = Vec::new();
+    for scale in [1.0f32, 4.0] {
+        let push = [scale / 64.0, scale / 64.0, 0.0, 0.0].iter().flat_map(|f: &f32| f.to_le_bytes()).collect();
+        let d = Draw { group: Some(g), push, vertices: vec![(v, 0)], ..Draw::new(p, appkit::gpu::Viewport::whole(4, 4), 0..3) };
+        q.pass(Pass { color: Load::Clear([0.0; 4]), draws: vec![d], ..Pass::new(i, area(0, 0, 4, 4)) });
+        q.download(i, area(0, 0, 4, 4));
+    }
+    // One of no such size, and one with too few pixels; the next one is as it should be.
+    let none = q.texture(4, 4, Format::Bgra8, 4);
+    let short = q.texture_of(4, 4, Format::Bgra8, vec![0; 60], ColorSpace::Encoded);
+    let one = q.texture_of(1, 1, Format::Bgra8, vec![5; 4], ColorSpace::Encoded);
+    let r = q.download(one, area(0, 0, 1, 1));
+    for s in all(&mut q) { match s { Said::Data(_, d) => seen.push(d), Said::Ready { .. } | Said::Done(_) => {} Said::Refused(w, e) => assert!([(What::Image(none), Error::Limit), (What::Upload(short), Error::Wrong)].contains(&(w, e)), "{w:?} {e:?}"), Said::Lost => panic!() } }
+    let _ = r;
+    assert_eq!(seen.len(), 3);
+    assert_eq!((&seen[0][..8], &seen[1][..], &seen[2][..]), (&[255, 255, 255, 255, 0, 0, 0, 255][..], &[188, 188, 188, 255].repeat(16)[..], &[5; 4][..]));
+    assert_eq!(line.0.borrow().asked.iter().filter(|a| **a == ipc::UPLOAD).count(), 7 + 1);
+}

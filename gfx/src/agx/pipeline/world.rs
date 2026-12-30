@@ -10,7 +10,7 @@ enum Seen { Buffer { buffer: BufferHandle, at: usize, len: usize }, Texture { im
 /// The same for one draw, with the bytes at hand.
 pub(super) struct View<'a> { slots: Vec<Open<'a>>, buffers: &'a mut [(BufferHandle, Vec<u8>)], images: &'a mut [(ImageHandle, ImageDesc, Vec<u8>)], push: &'a [u8], shared: Vec<u8> }
 enum Open<'a> { Bytes(&'a [u8]), Copy { of: usize, at: usize, len: usize }, Texture(Texture<'a>), Sampler(Sampler), Image(usize) }
-struct Texture<'a> { bytes: &'a [u8], desc: ImageDesc, light: bool, sampler: Option<Sampler> }
+struct Texture<'a> { bytes: &'a [u8], smaller: &'a [Vec<u8>], desc: ImageDesc, light: bool, sampler: Option<Sampler> }
 
 /// What one shader sees: its resources are these slots.
 pub(super) struct Eye<'v, 'a> { pub view: &'v mut View<'a>, pub map: &'v [u16], /** Only looks: a pixel that is there for the slopes of others. */ pub looks: bool }
@@ -73,7 +73,7 @@ impl Resources {
                 },
                 Seen::Texture { image, space, sampler } => {
                     let (desc, bytes) = images.texture(image).map_err(|e| RunError::Submit { draw, error: SubmitError::ImageTarget(e) })?;
-                    Open::Texture(Texture { bytes, desc, light: space == ColorSpace::Srgb && desc.color.encoding == super::super::colors::Encoding::Srgb, sampler })
+                    Open::Texture(Texture { bytes, smaller: images.smaller(image), desc, light: space == ColorSpace::Srgb && desc.color.encoding == super::super::colors::Encoding::Srgb, sampler })
                 }
                 Seen::Sampler(s) => Open::Sampler(s),
                 Seen::Image(k) => Open::Image(k),
@@ -158,8 +158,33 @@ fn pixel_at(bytes: &[u8], desc: ImageDesc, x: usize, y: usize) -> [u8; 4] {
 }
 
 impl Texture<'_> {
-    fn sample(&self, s: Sampler, at: [f32; 2]) -> [f32; 4] {
-        let size = [self.desc.width as i64, self.desc.height as i64];
+    /// `n`: a level that there is.
+    fn level(&self, n: usize) -> (ImageDesc, &[u8]) { match n { 0 => (self.desc, self.bytes), n => (self.desc.level(n as u32), &self.smaller[n - 1]) } }
+    /// Which level, and how far it is to the next one, from how much of the texture is in a pixel.
+    fn pick(&self, s: Sampler, lod: f32, grad: Option<[f32; 4]>) -> (usize, f32) {
+        let most = self.smaller.len() as f32;
+        let base = grad.map_or(0.0, |g| {
+            let (w, h) = (self.desc.width as f32, self.desc.height as f32);
+            let long = |x: f32, y: f32| { let (x, y) = (x * w, y * h); x * x + y * y };
+            0.5 * libm::log2f(long(g[0], g[1]).max(long(g[2], g[3])))
+        });
+        // (`max` and `min` make a number of what is none.)
+        let l = (base + lod).max(0.0).min(most);
+        if s.between == Filter::Nearest { return ((libm::ceilf(l + 0.5) as usize).saturating_sub(1).min(self.smaller.len()), 0.0); }
+        let whole = libm::floorf(l);
+        (whole as usize, l - whole)
+    }
+    fn sample(&self, s: Sampler, at: [f32; 2], lod: f32, grad: Option<[f32; 4]>) -> [f32; 4] {
+        if self.smaller.is_empty() { return self.sample_in(0, s, at); }
+        let (n, part) = self.pick(s, lod, grad);
+        let near = self.sample_in(n, s, at);
+        if part == 0.0 { return near; }
+        let far = self.sample_in(n + 1, s, at);
+        core::array::from_fn(|i| near[i] + (far[i] - near[i]) * part)
+    }
+    fn sample_in(&self, level: usize, s: Sampler, at: [f32; 2]) -> [f32; 4] {
+        let (desc, bytes) = self.level(level);
+        let size = [desc.width as i64, desc.height as i64];
         let texel = |x: i64, y: i64| -> [f32; 4] {
             let place = |i: i64, n: i64, w: Wrap| match w {
                 Wrap::Edge => Some(i.clamp(0, n - 1)),
@@ -168,7 +193,7 @@ impl Texture<'_> {
                 Wrap::Border => (0..n).contains(&i).then_some(i),
             };
             match (place(x, size[0], s.wrap[0]), place(y, size[1], s.wrap[1])) {
-                (Some(x), Some(y)) => numbers(pixel_at(self.bytes, self.desc, x as usize, y as usize), self.desc.format, self.light),
+                (Some(x), Some(y)) => numbers(pixel_at(bytes, desc, x as usize, y as usize), desc.format, self.light),
                 _ => [0.0; 4],
             }
         };
@@ -186,12 +211,19 @@ impl Texture<'_> {
     }
 }
 
+impl View<'_> {
+    /// Whether a shader whose resources are these slots leaves it to the pixels which of a texture's sizes it sees, and there are some.
+    pub fn sized(&self, s: &Shader, map: &[u16]) -> bool {
+        map.iter().enumerate().any(|(i, &slot)| s.sized >> i & 1 != 0 && matches!(&self.slots[slot as usize], Open::Texture(t) if !t.smaller.is_empty()))
+    }
+}
+
 impl<'a> Eye<'_, 'a> {
     fn slot(&self, i: u16) -> &Open<'a> { &self.view.slots[self.map[i as usize] as usize] }
-    fn image(&self, i: u16) -> Option<(ImageDesc, &[u8], bool)> {
+    fn image(&self, i: u16, level: u32) -> Option<(ImageDesc, &[u8], bool)> {
         match self.slot(i) {
-            Open::Texture(t) => Some((t.desc, t.bytes, t.light)),
-            &Open::Image(k) => self.view.images.get(k).map(|(_, d, b)| (*d, &b[..], false)),
+            Open::Texture(t) => (level as usize <= t.smaller.len()).then(|| { let (d, b) = t.level(level as usize); (d, b, t.light) }),
+            &Open::Image(k) if level == 0 => self.view.images.get(k).map(|(_, d, b)| (*d, &b[..], false)),
             _ => None,
         }
     }
@@ -212,13 +244,13 @@ impl World for Eye<'_, '_> {
     }
     fn push(&self) -> &[u8] { self.view.push }
     fn shared(&mut self) -> &mut [u8] { &mut self.view.shared }
-    fn sample(&self, image: u16, sampler: u16, at: [f32; 2]) -> [f32; 4] {
+    fn sample(&self, image: u16, sampler: u16, at: [f32; 2], lod: f32, grad: Option<[f32; 4]>) -> [f32; 4] {
         let Open::Texture(t) = self.slot(image) else { return [0.0; 4] };
         let s = match self.slot(sampler) { Open::Sampler(s) => *s, Open::Texture(Texture { sampler: Some(s), .. }) => *s, _ => return [0.0; 4] };
-        t.sample(s, at)
+        t.sample(s, at, lod, grad)
     }
-    fn pixel(&self, image: u16, at: [i32; 2]) -> Option<[f32; 4]> {
-        let (desc, bytes, as_light) = self.image(image)?;
+    fn pixel(&self, image: u16, at: [i32; 2], level: u32) -> Option<[f32; 4]> {
+        let (desc, bytes, as_light) = self.image(image, level)?;
         let (x, y) = inside(desc, at)?;
         Some(numbers(pixel_at(bytes, desc, x, y), desc.format, as_light))
     }
@@ -231,5 +263,6 @@ impl World for Eye<'_, '_> {
         if desc.color.alpha == Alpha::Opaque { p[3] = 255; }
         if let Some(to) = bytes.get_mut((y * desc.width as usize + x) * 4..).and_then(|b| b.first_chunk_mut()) { *to = p; }
     }
-    fn image_size(&self, image: u16) -> [u32; 2] { self.image(image).map_or([0; 2], |(d, ..)| [d.width, d.height]) }
+    fn image_size(&self, image: u16, level: u32) -> [u32; 2] { self.image(image, level).map_or([0; 2], |(d, ..)| [d.width, d.height]) }
+    fn image_levels(&self, image: u16) -> u32 { match self.slot(image) { Open::Texture(t) => t.smaller.len() as u32 + 1, _ => 1 } }
 }

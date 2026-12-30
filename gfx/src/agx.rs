@@ -7,6 +7,7 @@
 pub mod buffers;
 pub mod colors;
 pub mod compute;
+pub mod levels;
 pub mod pipeline;
 pub mod scene;
 pub mod shader;
@@ -38,6 +39,13 @@ impl ImageDesc {
     /// An image in sRGB with straight alpha; [`Self::with`] says it is another kind.
     pub const fn new(width: u32, height: u32, format: Format) -> Self { Self { width, height, format, color: colors::ColorInfo::SRGB } }
     pub const fn with(self, color: colors::ColorInfo) -> Self { Self { color, ..self } }
+    /// The same image at half the size, so many times: a pixel in each direction at least.
+    pub const fn level(self, n: u32) -> Self {
+        let (width, height) = level_size((self.width, self.height), n);
+        Self { width, height, ..self }
+    }
+    /// How many sizes there are down to a single pixel, with its own.
+    pub const fn levels(self) -> u32 { most_levels((self.width, self.height)) }
     pub fn checked_bytes(self, budget: usize) -> Result<usize, Error> {
         if self.width == 0 || self.height == 0 { return Err(Error::InvalidExtent); }
         let bytes = (self.width as usize).checked_mul(self.height as usize)
@@ -63,6 +71,8 @@ mod tests {
 }
 
  
+pub use levels::{level_pixels, level_size, most_levels};
+use render::ColorSpace;
 /// Native graphics adapter capabilities. Software is the only advertised backend
 /// until a hardware implementation has successfully initialized.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1401,7 +1411,9 @@ pub mod resources {
     pub struct ImageHandle { pool: u64, slot: usize, generation: u64 }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Error { Descriptor(DescriptorError), Budget, Limit, Allocation, InvalidHandle, AliasedImages, Range, State(state::Error) }
-    struct Image { desc: ImageDesc, bytes: Vec<u8>, state: ImageState }
+    struct Image { desc: ImageDesc, bytes: Vec<u8>, state: ImageState,
+        /// The smaller ones that go with it, each half as large as the one before.
+        smaller: Vec<Vec<u8>> }
     struct Slot { generation: u64, image: Option<Image> }
     /// An image to read, and the pixels of what is drawn on: another image's, or a screen's.
     pub(super) struct BlitViews<'a, P = [u8; 4]> {
@@ -1430,9 +1442,14 @@ pub mod resources {
         }
         pub fn used_bytes(&self) -> usize { self.used }
         pub fn budget_bytes(&self) -> usize { self.budget }
-        pub fn create(&mut self, desc: ImageDesc) -> Result<ImageHandle, Error> {
+        pub fn create(&mut self, desc: ImageDesc) -> Result<ImageHandle, Error> { self.create_with_levels(desc, 1) }
+        /// An image with smaller ones for where it is seen from far away: `levels` with its own.
+        pub fn create_with_levels(&mut self, desc: ImageDesc, levels: u32) -> Result<ImageHandle, Error> {
             if self.id == 0 { return Err(Error::Limit); }
-            let size = self.caps.validate_image(desc).map_err(Error::Descriptor)?;
+            let first = self.caps.validate_image(desc).map_err(Error::Descriptor)?;
+            if levels == 0 || levels > desc.levels() { return Err(Error::Range); }
+            let mut size = first;
+            for n in 1..levels { size = size.checked_add(desc.level(n).checked_bytes(first).map_err(Error::Descriptor)?).ok_or(Error::Budget)?; }
             let next_used = self.used.checked_add(size).ok_or(Error::Budget)?;
             if next_used > self.budget { return Err(Error::Budget); }
             let vacant = self.slots.iter().position(|s| s.image.is_none() && s.generation != u64::MAX);
@@ -1444,11 +1461,17 @@ pub mod resources {
                     self.slots.len()
                 }
             };
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(size).map_err(|_| Error::Allocation)?;
-            bytes.resize(size, 0);
-            desc.color.settle(&mut bytes);
-            let image = Some(Image { desc, bytes, state: ImageState::Undefined });
+            let clear = |d: ImageDesc| {
+                let (n, mut bytes) = (d.width as usize * d.height as usize * 4, Vec::new());
+                bytes.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
+                bytes.resize(n, 0);
+                d.color.settle(&mut bytes);
+                Ok(bytes)
+            };
+            let (bytes, mut smaller) = (clear(desc)?, Vec::new());
+            smaller.try_reserve_exact(levels as usize - 1).map_err(|_| Error::Allocation)?;
+            for n in 1..levels { smaller.push(clear(desc.level(n))?); }
+            let image = Some(Image { desc, bytes, smaller, state: ImageState::Undefined });
             if slot == self.slots.len() {
                 self.slots.push(Slot { generation: 1, image });
             } else {
@@ -1483,6 +1506,17 @@ pub mod resources {
             self.in_state(h, ImageState::ShaderRead)?;
             let image = self.image(h)?;
             Ok((image.desc, &image.bytes))
+        }
+        /// The smaller ones that go with an image.
+        pub(super) fn smaller(&self, h: ImageHandle) -> &[Vec<u8>] { self.image(h).map_or(&[], |i| &i.smaller) }
+        /// One of an image's levels, 0 for its own, whatever its state.
+        pub(super) fn level(&self, h: ImageHandle, n: u32) -> Option<&[u8]> {
+            let i = self.image(h).ok()?;
+            match n.checked_sub(1) { None => Some(&i.bytes), Some(n) => i.smaller.get(n as usize).map(|b| &b[..]) }
+        }
+        pub(super) fn level_mut(&mut self, h: ImageHandle, n: u32) -> Option<&mut [u8]> {
+            let i = self.image_mut(h).ok()?;
+            match n.checked_sub(1) { None => Some(&mut i.bytes), Some(n) => i.smaller.get_mut(n as usize).map(|b| &mut b[..]) }
         }
         /// The bytes of an image, whatever its state.
         pub(super) fn raw(&self, h: ImageHandle) -> Option<&[u8]> { Some(&self.image(h).ok()?.bytes) }
@@ -1560,6 +1594,16 @@ pub mod resources {
             image.desc.color.settle(dst);
             Ok(())
         }
+        /// The pixels of one of an image's levels, all of them.
+        pub fn upload_level(&mut self, h: ImageHandle, level: u32, data: &[u8]) -> Result<(), Error> {
+            let image = self.image(h)?;
+            if image.state != ImageState::TransferDst { return Err(Error::State(state::Error::StateMismatch)); }
+            let color = image.desc.color;
+            let to = self.level_mut(h, level).filter(|to| to.len() == data.len()).ok_or(Error::Range)?;
+            to.copy_from_slice(data);
+            color.settle(to);
+            Ok(())
+        }
         pub fn readback(&self, h: ImageHandle, offset: usize, out: &mut [u8]) -> Result<(), Error> {
             let image = self.image(h)?;
             if image.state != ImageState::TransferSrc { return Err(Error::State(state::Error::StateMismatch)); }
@@ -1574,7 +1618,7 @@ pub mod resources {
             let slot = self.slots.get_mut(h.slot).ok_or(Error::InvalidHandle)?;
             if slot.generation != h.generation { return Err(Error::InvalidHandle); }
             let image = slot.image.take().ok_or(Error::InvalidHandle)?;
-            self.used -= image.bytes.len();
+            self.used -= image.bytes.len() + image.smaller.iter().map(Vec::len).sum::<usize>();
             // Retire the slot permanently on generation exhaustion.
             slot.generation = slot.generation.saturating_add(1);
             Ok(())

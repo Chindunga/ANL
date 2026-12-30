@@ -38,7 +38,10 @@ pub(in crate::agx) enum Atomic { Load, Store, Swap, CompareSwap, Add, Sub, SMin,
 
 /// How a value changes from one pixel to the next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::agx) enum Slope { X, Y, /** Both, without their signs, together. */ Width }
+pub(in crate::agx) enum Slope { X, Y, /** Both, without their signs, together. */ Width,
+    /// All of X, then all of Y, of a place in a texture: only for those who draw four pixels at a time. For others the texture has one size, and
+    /// it does not matter how much of it is in a pixel.
+    Both }
 
 /// Registers are named by their number; `n` is how many words in a row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,11 +78,15 @@ pub(in crate::agx) enum Step {
     Atomic { f: Atomic, to: u32, space: Space, at: u32, value: u32, expect: u32 },
     /// How many elements of `stride` bytes a buffer has after `offset`.
     Len { to: u32, buffer: u16, offset: u32, stride: u32 },
-    Sample { to: u32, image: u16, sampler: u16, at: u32 },
-    /// One pixel by its place. `level`: a register that must be 0, or [`NONE`].
+    /// `grad`: where the slopes of the place are, two for X and two for Y, or [`NONE`]. `lod`: which size of the texture, or how much is added to what
+    /// the slopes say.
+    Sample { to: u32, image: u16, sampler: u16, at: u32, lod: u32, grad: u32 },
+    /// One pixel by its place. `level`: a register, or [`NONE`] for 0.
     Fetch { to: u32, image: u16, at: u32, level: u32 },
     ImageWrite { image: u16, at: u32, from: u32 },
-    ImageSize { to: u32, image: u16 },
+    /// `level` as above.
+    ImageSize { to: u32, image: u16, level: u32 },
+    ImageLevels { to: u32, image: u16 },
     Jump { to: u32 },
     Unless { on: u32, to: u32 },
     /// `maps[first..]` has `n` pairs of a value and where to go on; the last word after them is where to go otherwise.
@@ -116,15 +123,19 @@ pub(in crate::agx) trait World {
     fn buffer_mut(&mut self, i: u16) -> Option<&mut [u8]>;
     fn push(&self) -> &[u8];
     fn shared(&mut self) -> &mut [u8];
-    fn sample(&self, image: u16, sampler: u16, at: [f32; 2]) -> [f32; 4];
+    /// `grad`: how much the place changes to the next pixel in each direction, x and y each; `lod` is added to the level that this makes. `None`: `lod`
+    /// is the level.
+    fn sample(&self, image: u16, sampler: u16, at: [f32; 2], lod: f32, grad: Option<[f32; 4]>) -> [f32; 4];
     /// `None` outside the image.
-    fn pixel(&self, image: u16, at: [i32; 2]) -> Option<[f32; 4]>;
+    fn pixel(&self, image: u16, at: [i32; 2], level: u32) -> Option<[f32; 4]>;
     fn set_pixel(&mut self, image: u16, at: [i32; 2], v: [f32; 4]);
-    fn image_size(&self, image: u16) -> [u32; 2];
+    /// Of a level it does not have: nothing.
+    fn image_size(&self, image: u16, level: u32) -> [u32; 2];
+    fn image_levels(&self, image: u16) -> u32;
 }
 
 /// One invocation: its registers, and where it is.
-pub(in crate::agx) struct Machine { pub regs: Vec<u32>, at: usize, calls: Vec<u32> }
+pub(in crate::agx) struct Machine { pub regs: Vec<u32>, at: usize, calls: Vec<u32>, /** It is one of four pixels that go together. */ pub fours: bool }
 
 fn f(v: u32) -> f32 { f32::from_bits(v) }
 
@@ -136,7 +147,7 @@ impl Machine {
         regs.extend_from_slice(&s.start);
         let mut calls = Vec::new();
         calls.try_reserve_exact(super::check::MAX_DEPTH).ok()?;
-        Some(Self { regs, at: 0, calls })
+        Some(Self { regs, at: 0, calls, fours: false })
     }
 
     /// To the beginning again. Values and constants stay as they are: every value is made before it is used, and the steps at
@@ -241,18 +252,21 @@ impl Machine {
                     if to != NONE { r[to as usize] = old; }
                 }
                 Step::Len { to, buffer, offset, stride } => r[to as usize] = (world.buffer(buffer).len() as u32).saturating_sub(offset) / stride,
-                Step::Sample { to, image, sampler, at } => {
-                    let v = world.sample(image, sampler, [f(r[at as usize]), f(r[at as usize + 1])]);
+                Step::Sample { to, image, sampler, at, lod, grad } => {
+                    let lod = if lod == NONE { 0.0 } else { f(r[lod as usize]) };
+                    let grad = (grad != NONE).then(|| core::array::from_fn(|i| f(r[grad as usize + i])));
+                    let v = world.sample(image, sampler, [f(r[at as usize]), f(r[at as usize + 1])], lod, grad);
                     *fuel = fuel.saturating_sub(8);
                     for (i, v) in v.into_iter().enumerate() { r[to as usize + i] = v.to_bits(); }
                 }
                 Step::Fetch { to, image, at, level } => {
-                    let there = level == NONE || r[level as usize] == 0;
-                    let v = if there { world.pixel(image, [r[at as usize] as i32, r[at as usize + 1] as i32]) } else { None }.unwrap_or_default();
+                    let level = if level == NONE { 0 } else { r[level as usize] };
+                    let v = world.pixel(image, [r[at as usize] as i32, r[at as usize + 1] as i32], level).unwrap_or_default();
                     for (i, v) in v.into_iter().enumerate() { r[to as usize + i] = v.to_bits(); }
                 }
                 Step::ImageWrite { image, at, from } => world.set_pixel(image, [r[at as usize] as i32, r[at as usize + 1] as i32], core::array::from_fn(|i| f(r[from as usize + i]))),
-                Step::ImageSize { to, image } => { let v = world.image_size(image); r[to as usize..][..2].copy_from_slice(&v); }
+                Step::ImageLevels { to, image } => r[to as usize] = world.image_levels(image),
+                Step::ImageSize { to, image, level } => { let v = world.image_size(image, if level == NONE { 0 } else { r[level as usize] }); r[to as usize..][..2].copy_from_slice(&v); }
                 Step::Jump { to } => at = to as usize,
                 Step::Unless { on, to } => if r[on as usize] == 0 { at = to as usize; },
                 Step::Switch { on, first, n } => {
@@ -264,6 +278,7 @@ impl Machine {
                 Step::Return => match self.calls.pop() { Some(back) => at = back as usize, None => return Ok(Stop::End) },
                 Step::Discard => return Ok(Stop::Discard),
                 Step::Barrier => { self.at = at; return Ok(Stop::Barrier); }
+                Step::Slope { f: Slope::Both, .. } if !self.fours => {}
                 Step::Slope { .. } => { self.at = at; return Ok(Stop::Slope); }
                 Step::Trap => return Err(Fault::Unreachable),
             }
@@ -277,16 +292,23 @@ impl Machine {
         let mut found = [[0u32; 4]; 4];
         for (i, out) in found.iter_mut().enumerate() {
             let Some(Step::Slope { f: way, a, n, .. }) = at[i].map(|at| s.steps[at - 1]) else { continue };
-            let step = |bit: usize, v: usize| {
+            let step = |i: usize, bit: usize, v: usize| {
                 let (from, to) = (i & !bit, i | bit);
                 if at[from] == at[to] { f(four[to].regs[a as usize + v]) - f(four[from].regs[a as usize + v]) } else { 0.0 }
             };
+            if way == Slope::Both {
+                // The same for all four, as GPUs have it, so that they see the same size of a texture: from the first and those next to it, if they are here.
+                let of = |bit: usize| if at[0] == at[i] && at[bit] == at[i] { 0 } else { i };
+                *out = [step(of(1), 1, 0), step(of(1), 1, 1), step(of(2), 2, 0), step(of(2), 2, 1)].map(f32::to_bits);
+                continue;
+            }
             for (v, o) in out.iter_mut().enumerate().take(n as usize) {
-                *o = match way { Slope::X => step(1, v), Slope::Y => step(2, v), Slope::Width => libm::fabsf(step(1, v)) + libm::fabsf(step(2, v)) }.to_bits();
+                *o = match way { Slope::Both => 0.0, Slope::X => step(i, 1, v), Slope::Y => step(i, 2, v), Slope::Width => libm::fabsf(step(i, 1, v)) + libm::fabsf(step(i, 2, v)) }.to_bits();
             }
         }
         for (i, v) in found.iter().enumerate() {
-            let Some(Step::Slope { to, n, .. }) = at[i].map(|at| s.steps[at - 1]) else { continue };
+            let Some(Step::Slope { f, to, n, .. }) = at[i].map(|at| s.steps[at - 1]) else { continue };
+            let n = if f == Slope::Both { 4 } else { n };
             for (r, v) in four[i].regs[to as usize..].iter_mut().zip(v).take(n as usize) { *r = *v; }
         }
     }

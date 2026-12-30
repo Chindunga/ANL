@@ -140,8 +140,8 @@ pub struct Adapter { pub properties: Properties, pub memories: Memories, pub fam
     pub features: u64,
     /// How its memory is shared.
     way: u32,
-    /// The same for images, by [`draw::HOLDS`], and for those with four samples; none where they need not be shared.
-    image_ways: [[Option<u32>; draw::HOLDS.len()]; 2],
+    /// The same for images, by [`draw::HOLDS`], and for those with four samples, and in how many sizes; none where they need not be shared.
+    image_ways: [[Option<(u32, u32)>; draw::HOLDS.len()]; 2],
     /// The newest version of Vulkan both sides speak.
     pub version: u32 }
 
@@ -213,8 +213,8 @@ impl<H: Host> Device<H> {
             if memories.kinds.iter().all(|k| k.0 & call::MEMORY_VISIBLE != 0) {
                 for (ways, samples) in ways.iter_mut().zip([Samples::One, Samples::Four]) {
                     for (to, holds) in ways.iter_mut().zip(draw::HOLDS) {
-                        let k = draw::kind(holds, samples);
-                        if ask(&mut host, &mut s, Until::Called, |s| call::image_shareable(s, d, k, way), |r| call::image_shareable_answer(r, k.samples))? { *to = Some(way); }
+                        let k = draw::kind(holds, samples, 1);
+                        *to = ask(&mut host, &mut s, Until::Called, |s| call::image_shareable(s, d, k, way), |r| call::image_shareable_answer(r, k.samples))?.map(|levels| (way, levels));
                     }
                 }
             }
@@ -429,7 +429,7 @@ impl<H: Host> Device<H> {
                 (Kind::Sampler, Given::Sampler(x)) => (Descriptor::Sampler, seen(call::View(0), self.sampler(x)?, Arranged::Undefined)),
                 (Kind::Texture, Given::Texture(i, space)) if matches!(i.holds(), Holds::Color(_)) => { draw::need(&mut images, &i.0, Arranged::Read)?; (Descriptor::Texture, seen(i.view(space), call::Sampler(0), Arranged::Read)) }
                 (Kind::TextureAndSampler, Given::TextureAndSampler(i, space, x)) if matches!(i.holds(), Holds::Color(_)) => { draw::need(&mut images, &i.0, Arranged::Read)?; (Descriptor::TextureAndSampler, seen(i.view(space), self.sampler(x)?, Arranged::Read)) }
-                (Kind::Image, Given::Image(i)) if i.holds() == Holds::Color(crate::agx::Format::Rgba8) => {
+                (Kind::Image, Given::Image(i)) if i.holds() == Holds::Color(crate::agx::Format::Rgba8) && i.levels() == 1 => {
                     draw::need(&mut images, &i.0, Arranged::General)?;
                     stored.push((i.id(), true));
                     (Descriptor::Image, seen(i.view(ColorSpace::Encoded), call::Sampler(0), Arranged::General))
