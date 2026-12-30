@@ -6710,7 +6710,8 @@ def own_look(q, require):
     require(r"files: small pictures: 4 of 5 there", k, 200); print(f"  small pictures: five files, one of 4000x3000, after {time.time() - t0:.1f} s"); time.sleep(1.0); q.shot("small-pictures")
     with open("target/shots/small-pictures.ppm", "rb") as f: f.readline(); f.readline(); f.readline(); px = f.read()
     n = sum(1 for i in range(2, len(px), 3) if abs(px[i] - 96) <= 1 and px[i - 2] + px[i - 1] > 8)
-    if not 6000 < n < 9000: failures.append(f"small pictures: {n} pixels have the large picture's blue, not some 7000")
+    # (100x75 of its own, and a part of two others.)
+    if not 7000 < n < 14000: failures.append(f"small pictures: {n} pixels have the large picture's blue, not some 10000")
     # Gone and back again they are there at once: nothing is read twice.
     k = q.mark(); q.click(191, 16); require(r"menu: View", k, 15); keys("f", "ret"); require(r"files: view name(?=\s)", k, 15)
     keys("b"); time.sleep(0.5)
