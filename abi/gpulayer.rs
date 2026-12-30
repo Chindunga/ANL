@@ -120,7 +120,8 @@ impl Layer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
+    extern crate std;
+    use std::vec;
 
     fn window() -> Layer {
         let whole = Part { from: (0, 0, 40, 30), to: (-10, 5, 20, 15), opacity: 200 };
