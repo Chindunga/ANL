@@ -6345,14 +6345,20 @@ def terminal_select(q, require):
     if re.search(r"(?:clipboard|term): [^\n]*alpha", log()[k:]): failures.append("terminal: what was copied is in the log")
 
 
-def wheel_files(q, require, what, turn=None):
+def first_disk(disks):
+    """Where the first of so many disks is in the sidebar of Files, whose window is where it opens: the nine places above it
+    are nearer to each other when there are more disks (`rail_rows` in gfx/src/apps.rs)."""
+    return round(150 + 178 + 9 * min(28, max(24, (300 - 24 * disks) / 9)) + 11)
+
+
+def wheel_files(q, require, what, turn=None, disks=4):
     """The wheel over Files, whose list of the disk's top folder is longer than the window: the same spot shows other
     folders at the end of the list than at its start. `turn(x, y, steps)` moves there and turns another device's wheel,
     which then has the clicks as well."""
     def by_hand(x, y, n): q.move(x, y); time.sleep(0.4); q.wheel(n)
-    # (The first disk in the sidebar. With four disks or more the rows are 24 pixels apart, and it is the tenth.)
-    if turn: turn(560, 555, 0); q.pos = (560, 555)
-    n = q.mark(); q.click(560, 555)
+    y = first_disk(disks)
+    if turn: turn(560, y, 0); q.pos = (560, y)
+    n = q.mark(); q.click(560, y)
     require(r"files: / \(", n, 15)
     seen = []
     for steps in (-15, 15, -15):
@@ -6368,7 +6374,7 @@ def wheel_desktop(q, require):
     q.click(100, 300)
     q.run("calls"); time.sleep(0.5)
     q.run("shut files"); n = q.mark(); q.run("open ~"); require(r"wm: open Files", n, 15); time.sleep(1.0); files_aside(q)
-    wheel_files(q, require, "PS/2 mouse")
+    wheel_files(q, require, "PS/2 mouse", disks=2)
     at = (60, 125, 380, 200)
     before = q.region("wheel-terminal-end", *at)
     q.move(200, 300); q.wheel(-4); up = q.region("wheel-terminal-up", *at)
