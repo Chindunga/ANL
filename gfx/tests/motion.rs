@@ -1,11 +1,11 @@
 //! Windows that open, close, go down to the shelf and come up do it in steps; what the desktop knows of them is there at once,
 //! and when a movement is over the screen is what it is without one.
-use aurora_gfx::{desktop::Rect, App, Desktop, Event, Key};
+use aurora_gfx::{desktop::Rect, scale::Scale, App, Desktop, Event, Key};
 mod common;
-use common::{desktop, System};
+use common::{desktop, fonts, System};
 
-fn moving() -> Desktop {
-    let mut d = desktop();
+fn moving() -> Desktop { begun(desktop()) }
+fn begun(mut d: Desktop) -> Desktop {
     d.set_verify(true);
     // (Those that a new desktop begins with.)
     while let Some(app) = d.wins.last().map(|w| w.app) { d.close(app); }
@@ -30,10 +30,13 @@ fn differs(a: &[u32], b: &[u32], (x0, y0, x1, y1): (usize, usize, usize, usize))
 fn frames(d: &mut Desktop, now: &mut u64) -> Vec<Vec<u32>> {
     let mut all = Vec::new();
     let mut before = d.back().px.clone();
+    let s = d.scale();
     for _ in 0..60 {
         d.render();
-        let (told, after) = (d.take_damage(), d.back().px.clone());
-        let missed = (0..after.len()).filter(|&i| before[i] != after[i]).filter(|&i| !told.iter().any(|r| (r.x0..r.x1).contains(&((i % 1280) as u32)) && (r.y0..r.y1).contains(&((i / 1280) as u32)))).count();
+        let wide = d.back().pw;
+        let told: Vec<_> = d.take_damage().iter().map(|r| (s.reach(r.x0 as i32, r.x1 as i32), s.reach(r.y0 as i32, r.y1 as i32))).collect();
+        let after = d.back().px.clone();
+        let missed = (0..after.len()).filter(|&i| before[i] != after[i]).filter(|&i| !told.iter().any(|(x, y)| (x.0..x.1).contains(&((i % wide) as i32)) && (y.0..y.1).contains(&((i / wide) as i32)))).count();
         assert_eq!(missed, 0, "frame {}", all.len());
         before = after.clone();
         all.push(after);
@@ -437,7 +440,10 @@ impl aurora_gfx::provider::Provider for Someone {
     fn is_admin(&self) -> bool { false }
     fn home(&self) -> String { format!("/home/{}", self.who) }
     fn prompt(&self) -> String { "$".into() }
-    fn list(&mut self, _: &str) -> Result<Vec<aurora_gfx::provider::Item>, String> { Ok(Vec::new()) }
+    fn list(&mut self, _: &str) -> Result<Vec<aurora_gfx::provider::Item>, String> {
+        Ok(vec![aurora_gfx::provider::Item { name: "letter.txt".into(), folder: false, public: false, size: 5000, encrypted: true, system: false, changed: 0 }])
+    }
+    fn glance(&mut self, _: &str, _: u32, _: u32) -> Result<aurora_gfx::provider::Glance, String> { Ok(aurora_gfx::provider::Glance::Text("Dear Ada,\nall is well.\n".repeat(30))) }
     fn read_text(&mut self, _: &str) -> Result<String, String> { Err("none".into()) }
     fn is_dir(&mut self, _: &str) -> Option<bool> { None }
     fn search(&mut self, _: &str, _: usize) -> Vec<aurora_gfx::provider::Found> { Vec::new() }
@@ -447,4 +453,62 @@ impl aurora_gfx::provider::Provider for Someone {
     fn sphere_note(&mut self, _: &str) -> String { String::new() }
     fn about(&mut self) -> Vec<(String, String)> { Vec::new() }
     fn complete(&self, _: &str) -> Vec<String> { Vec::new() }
+}
+
+/// Panels come a short way to their place: from the bar and from above, the quick look from below. What shows of one on its way is what will be
+/// there, moved, and all around it is as it was. With scales, and with everything laid out from the right.
+#[test]
+fn panels_come_to_their_place() {
+    for (scale, rtl) in [(100, false), (100, true), (150, false)] {
+        let s = Scale::from_percent(scale).unwrap();
+        let mut p = Someone { who: "alice", question: None };
+        let mut d = begun(Desktop::on_screen_of(s.px(1280), s.px(800), Some(s), fonts(), &mut p, Vec::new(), "08:30".into()));
+        d.locale.rtl = rtl;
+        let mut now = 1000;
+        d.ensure_open(App::Files, &mut p);
+        d.handle(Event::Key(Key::Down), &mut p);
+        frames(&mut d, &mut now);
+        for (what, key, up) in [("the notifications", Key::Notifications, true), ("find", Key::ToggleFind, true), ("the quick look", Key::Char(' '), false)] {
+            let before = d.back().px.clone();
+            d.handle(Event::Key(key), &mut p);
+            let all = frames(&mut d, &mut now);
+            let (end, wide) = (all.last().unwrap(), d.back().pw);
+            // The rows in which much changes (not only a sign on the bar or the shelf), and the columns that do in most of them.
+            let rows: Vec<usize> = (0..end.len() / wide).filter(|y| before[y * wide..][..wide].iter().zip(&end[y * wide..]).filter(|(a, b)| a != b).count() > wide / 6).collect();
+            assert!(!rows.is_empty(), "{what} at {scale}, {rtl}: {:?}", d.trace);
+            let (top, low) = (rows[0], *rows.last().unwrap());
+            let across: Vec<usize> = (0..wide).filter(|x| (top..low).filter(|y| before[y * wide + x] != end[y * wide + x]).count() * 10 > (low - top) * 8).collect();
+            assert!(!across.is_empty(), "{what} at {scale}, {rtl}: rows {top} to {low}");
+            let (left, right) = (across[0] + 24, *across.last().unwrap() - 24);
+            // How far `f` is from its end when that is moved up by `n`.
+            let far = |f: &[u32], n: i32| {
+                let (mut sum, mut of) = (0u64, 0u64);
+                for y in (top + (low - top) / 4)..(top + (low - top) * 3 / 4) {
+                    for x in (left..right).step_by(3) {
+                        let (a, b) = (f[y * wide + x], end[(y as i32 + n) as usize * wide + x]);
+                        sum += [0, 8, 16].iter().map(|s| u64::from((a >> s & 255).abs_diff(b >> s & 255))).sum::<u64>();
+                        of += 3;
+                    }
+                }
+                sum as f32 / of as f32
+            };
+            let most = 16 * scale as i32 / 100;
+            let mut ways = Vec::new();
+            // (The first ones still show some of what was there.)
+            for f in &all[6..] {
+                let n = (-most..=most).min_by(|a, b| far(f, *a).total_cmp(&far(f, *b))).unwrap();
+                assert!(far(f, n) < 1.5, "{what} at {scale}: {} at {n}", far(f, n));
+                ways.push(if up { n } else { -n });
+            }
+            assert!(ways[0] > 0 && *ways.last().unwrap() == 0 && ways.windows(2).all(|w| w[1] <= w[0]), "{what} at {scale}: {ways:?}");
+            // Beside it nothing moves.
+            let touched: Vec<usize> = (0..wide).filter(|x| (top..=low).any(|y| before[y * wide + x] != end[y * wide + x])).collect();
+            // (The outermost columns of its shadow are a shade of one level: they may show only where it was on its way.)
+            let columns = touched[0].saturating_sub(4)..=touched.last().unwrap() + 4;
+            for f in &all { assert!(f.iter().zip(&before).zip(end).enumerate().all(|(i, ((f, b), e))| f == b || b != e || columns.contains(&(i % wide))), "{what} at {scale}, {rtl}"); }
+            d.handle(Event::Key(Key::Escape), &mut p);
+            frames(&mut d, &mut now);
+            assert!(*d.back().px == before, "{what}: something is left");
+        }
+    }
 }

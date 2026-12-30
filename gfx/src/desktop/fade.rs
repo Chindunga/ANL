@@ -2,6 +2,8 @@
 //! new is there at once, for the pointer, the keyboard and the screen reader; for a moment the part of the screen it is on
 //! still shows some of what was there in the last frame, less and less of it.
 //!
+//! A panel also comes a short way to its place: from the bar, the quick look from below.
+//!
 //! It is found out here, before each frame, by comparing what shows over the windows with the frame before. So whatever
 //! opens or closes a panel need not know of it. It is for the same computers as windows that move (`motion`). Questions that
 //! give rights never fade, nothing fades over them, and nothing of one person's screen is left when another one's comes.
@@ -10,12 +12,18 @@ use super::*;
 
 /// What can appear and go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Over { Menu, Wifi, Notifications, Volume, Find, Keys, Look, Print, Question, Note, Desk(u8), Dark(bool) }
+pub(super) enum Over { Menu, Wifi, Notifications, Volume, Find, Keys, Look, Print, Question, Note, Desk(u8), Dark(bool) }
 impl Over {
-    /// How long it takes, in milliseconds, to appear or to go.
-    fn lasts(self, appears: bool) -> u64 {
+    /// How long it takes, in milliseconds, until all of it shows or nothing any more.
+    fn fades(self, appears: bool) -> u64 {
         match self { Over::Desk(_) | Over::Dark(_) => 180, Over::Menu if appears => 70, _ if appears => 110, _ => 130 }
     }
+    /// How many points above its place it begins (below, if that is less than 0).
+    fn above(self) -> i32 {
+        match self { Over::Wifi | Over::Notifications | Over::Volume => 12, Over::Find | Over::Keys | Over::Print | Over::Question => 16, Over::Look => -16, _ => 0 }
+    }
+    /// How long it takes to appear or to go, in milliseconds, with its way.
+    fn lasts(self, appears: bool) -> u64 { if appears && self.above() != 0 { 240 } else { self.fades(appears) } }
     fn word(self) -> &'static str {
         match self {
             Over::Menu => "a menu", Over::Wifi => "the wifi panel", Over::Notifications => "the notifications", Over::Volume => "the volume panel", Over::Find => "find", Over::Keys => "the list of keys",
@@ -132,12 +140,27 @@ impl Desktop {
         Some(Fade { what, appears, r, px, old, since: 0, frames: 0 })
     }
 
+    /// Draws a panel: on its way to its place, if it has just come.
+    pub(super) fn coming(&mut self, what: Over, draw: impl FnOnce(&mut Desktop)) {
+        let way = self.fades.run.iter().find(|f| f.appears && f.what == what).map(|f| {
+            let age = if f.since == 0 { FRAME_MS } else { self.now.saturating_sub(f.since) };
+            let far = self.scale.px(what.above().unsigned_abs() as usize) as f32 * (1.0 - icons::settle_motion(age as f32 / what.lasts(true) as f32));
+            // (The bar is in front of what comes from there.)
+            let (x0, y0, x1, y1) = f.px;
+            ((x0, y0.max(self.scale.px(BAR_H as usize + 1)), x1, y1), libm::roundf(far) as i32 * what.above().signum())
+        });
+        let lifted = way.filter(|w| w.1 != 0).map(|(area, by)| self.comp.back.lift(area, by));
+        draw(self);
+        if let Some(l) = lifted { self.comp.back.land(l); }
+    }
+
     /// Over all that was drawn, but for the pointer: what is left of the pictures from before.
     pub(super) fn draw_fades(&mut self) {
         let (now, back) = (self.now, &mut self.comp.back);
         for f in &self.fades.run {
             let age = if f.since == 0 { FRAME_MS } else { now.saturating_sub(f.since) };
-            let t = so_far(age, f.what.lasts(f.appears));
+            let t = so_far(age, f.what.fades(f.appears));
+            if t == 256 { continue; }
             let (x0, y0, x1, y1) = f.px;
             for (row, y) in f.old.chunks_exact((x1 - x0).max(1)).zip(y0..y1) {
                 let at = y * back.pw;

@@ -34,6 +34,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 use udsp::Kind;
+use fade::Over;
 use dragged::{Dragged, DraggedText, DRAG_START};
 
 pub mod again;
@@ -5179,21 +5180,23 @@ impl Desktop {
         if !self.floats() { self.draw_cursor(); }
     }
 
-    fn draw_overlays(&mut self) {
-        if self.find_open {
-            let wf = self.w as f32;
-            if self.backdrop.is_none() {
-                let (px, py, pw, ph) = chrome::find_rect(wf, chrome::FIND_ROWS);
-                let (x0, y0) = (px as usize, py as usize);
-                let (x1, y1) = ((px + pw) as usize + 1, (py + ph) as usize + 1);
-                let b = self.comp.under.turned(self.over(), |cv| cv.blur_region(x0, y0, x1, y1, 16));
-                self.backdrop = Some(b);
-            }
-            let v = FindView { query: &self.query, sel: self.sel, hits: &self.hits, signs: &self.hit_signs, user: &self.user, admin: self.admin, accent: self.accent };
-            chrome::find_panel(&mut self.comp.back, &mut self.fonts, &v, self.backdrop.as_ref().unwrap(), wf);
+    fn draw_find(&mut self) {
+        let wf = self.w as f32;
+        if self.backdrop.is_none() {
+            let (px, py, pw, ph) = chrome::find_rect(wf, chrome::FIND_ROWS);
+            let (x0, y0) = (px as usize, py as usize);
+            let (x1, y1) = ((px + pw) as usize + 1, (py + ph) as usize + 1);
+            let b = self.comp.under.turned(self.over(), |cv| cv.blur_region(x0, y0, x1, y1, 16));
+            self.backdrop = Some(b);
         }
-        if self.centre.open { centre::panel(&mut self.comp.back, &mut self.fonts, &self.centre, self.accent, self.w as f32); }
-        if let Some(m) = &self.wifi { wifimenu::panel(&mut self.comp.back, &mut self.fonts, m, self.accent, self.w as f32); }
+        let v = FindView { query: &self.query, sel: self.sel, hits: &self.hits, signs: &self.hit_signs, user: &self.user, admin: self.admin, accent: self.accent };
+        chrome::find_panel(&mut self.comp.back, &mut self.fonts, &v, self.backdrop.as_ref().unwrap(), wf);
+    }
+
+    fn draw_overlays(&mut self) {
+        if self.find_open { self.coming(Over::Find, Self::draw_find); }
+        self.coming(Over::Notifications, |d| if d.centre.open { centre::panel(&mut d.comp.back, &mut d.fonts, &d.centre, d.accent, d.w as f32); });
+        self.coming(Over::Wifi, |d| if let Some(m) = &d.wifi { wifimenu::panel(&mut d.comp.back, &mut d.fonts, m, d.accent, d.w as f32); });
         if let Some(m) = &self.menu {
             // One for something on an extended output shows there: it is where it is on the screen, not turned with the rest.
             self.comp.back.turn(0);
@@ -5205,10 +5208,10 @@ impl Desktop {
             let over = self.over();
             self.comp.back.turn(over);
         }
-        self.draw_keys();
-        self.draw_glance();
-        if let Some(s) = &self.sheet { printsheet::panel(&mut self.comp.back, &mut self.fonts, s, self.accent, self.w as f32, self.h as f32); }
-        if let Some(s) = &self.asking { crate::filesheet::panel(&mut self.comp.back, &mut self.fonts, s, self.accent, self.w as f32, self.h as f32); }
+        self.coming(Over::Keys, Self::draw_keys);
+        self.coming(Over::Look, Self::draw_glance);
+        self.coming(Over::Print, |d| if let Some(s) = &d.sheet { printsheet::panel(&mut d.comp.back, &mut d.fonts, s, d.accent, d.w as f32, d.h as f32); });
+        self.coming(Over::Question, |d| if let Some(s) = &d.asking { crate::filesheet::panel(&mut d.comp.back, &mut d.fonts, s, d.accent, d.w as f32, d.h as f32); });
         if let Some((order, sel, _)) = &self.switcher {
             let mut signs = order.iter().filter(|a| self.idx(**a).is_some()).map(|a| self.sign_of(*a)).collect::<Vec<_>>().into_iter();
             let Desktop { comp, fonts, wins, clients, accent, w, h, .. } = self;
@@ -5225,7 +5228,7 @@ impl Desktop {
         self.draw_placing();
         self.draw_desk();
         self.draw_typing();
-        self.draw_sound();
+        self.coming(Over::Volume, Self::draw_sound);
         self.draw_toast();
         self.draw_caption();
         // Beside the pointer, and round a part of the screen.

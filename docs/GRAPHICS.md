@@ -643,6 +643,11 @@ Next:
      before, less and less. Each frame is compared with the one before it, so no panel needs to know of it. Questions that
      give rights never fade and end whatever does, nothing fades when another person's screen comes or the screen
      is locked, and the pictures from before take 12 MiB at most (larger ones change at once). Host tests `gfx/tests/motion.rs`.
+   - **Panels that come to their place** (`Desktop::coming`, `Over::above`), a part of the same: the panels of the bar begin 12 points higher,
+     behind the bar, Find, the list of keys, the print sheet and questions of Files 16 points higher, the quick look as much
+     lower, and settle within 240 ms without going past. Clicks count at the place they are on their way to. A panel is drawn as always
+     and knows nothing of it: `Canvas::lift` moves what is beneath out of the way, and `land` moves it back together with the panel, so that glass
+     and shadow lie on what is really there.
    - **Frame pacing** (`video::pace`): the desktop's frames are presented at most once per refresh: 60 a second, or what the monitor
      says ("What a screen says about itself"). A frame asked for sooner waits for the next one, and the changes made meanwhile go out with it (the
      compositor keeps adding to the damage until it renders). The pointer and video pictures are not held

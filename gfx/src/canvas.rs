@@ -67,6 +67,9 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 #[derive(Default)]
 pub struct Blurred { pub px: Vec<u32>, pub x0: usize, pub y0: usize, pub w: usize }
 
+/// What [`Canvas::lift`] put aside.
+pub struct Lifted { area: (usize, usize, usize, usize), by: i32, kept: Vec<u32> }
+
 pub struct Canvas {
     /// The size in points: what is drawn here is given in them.
     pub w: usize,
@@ -204,6 +207,32 @@ impl Canvas {
             let row = &page.px[(y + first) * page.pw..][..page.pw];
             for (x, &c) in (left..).zip(row) { if c != paper && x >= x0 && x < x1 { self.px[y * self.pw + x] = c; } }
         }
+    }
+    /// What is drawn in these pixels from here until [`Canvas::land`] shows `by` pixels higher than it says (lower, if that is
+    /// less than 0). What is beneath stays, and shines through as it is there: it is moved out of the way and back.
+    pub fn lift(&mut self, area: (usize, usize, usize, usize), by: i32) -> Lifted {
+        let (x0, y0, x1, y1) = (area.0.min(self.pw), area.1.min(self.ph), area.2.min(self.pw), area.3.min(self.ph));
+        let area = (x0, y0, x1.max(x0), y1.max(y0));
+        let by = by.clamp(-((area.3 - y0) as i32), (area.3 - y0) as i32);
+        let far = by.unsigned_abs() as usize;
+        // (These rows have no room while the others are away.)
+        let rows = if by > 0 { area.3 - far..area.3 } else { y0..y0 + far };
+        let mut kept = Vec::with_capacity(far * (area.2 - x0));
+        for y in rows { kept.extend_from_slice(&self.px[y * self.pw + x0..y * self.pw + area.2]); }
+        self.move_rows(area, -by);
+        Lifted { area, by, kept }
+    }
+    pub fn land(&mut self, l: Lifted) {
+        let (x0, y0, x1, y1) = l.area;
+        self.move_rows(l.area, l.by);
+        let first = if l.by > 0 { y1 - l.by as usize } else { y0 };
+        for (y, row) in (first..).zip(l.kept.chunks_exact((x1 - x0).max(1))) { self.px[y * self.pw + x0..y * self.pw + x1].copy_from_slice(row); }
+    }
+    /// Moves the rows in `area` up by so many (down, if that is less than 0); those left over stay as they are.
+    fn move_rows(&mut self, (x0, y0, x1, y1): (usize, usize, usize, usize), up: i32) {
+        let (far, pw) = (up.unsigned_abs() as usize, self.pw);
+        let mut row = |from: usize, to: usize| self.px.copy_within(from * pw + x0..from * pw + x1, to * pw + x0);
+        if up > 0 { for y in y0 + far..y1 { row(y, y - far); } } else if up < 0 { for y in (y0 + far..y1).rev() { row(y - far, y); } }
     }
     /// Draws something `w` wide at `x` the right way round also when the canvas is turned; `draw` is given where that is.
     pub fn upright<R>(&mut self, x: f32, w: f32, draw: impl FnOnce(&mut Canvas, f32) -> R) -> R {
@@ -685,6 +714,31 @@ pub fn mix_all(px: &mut [u32], b: Color, t: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Something lifted is what it would be if it said so itself, glass and shadow included, and what is beneath stays.
+    #[test]
+    fn what_is_lifted_is_drawn_there() {
+        let ground = || { let mut c = Canvas::new(60, 80, 0); for (i, p) in c.px.iter_mut().enumerate() { *p = (i as u32).wrapping_mul(0x9E37_79B1) >> 8; } c };
+        let paint = |c: &mut Canvas, y: f32| {
+            c.shadow(14.0, y + 2.0, 30.0, 16.0, 5.0, 6.0, 0, 0.5);
+            c.fill_rrect(14.0, y, 30.0, 16.0, 5.0, 0x0040_80C0, 0.7);
+        };
+        for by in [-9, -1, 0, 1, 9] {
+            let (mut a, mut b) = (ground(), ground());
+            let l = a.lift((3, 2, 57, 78), by);
+            paint(&mut a, 30.0);
+            a.land(l);
+            paint(&mut b, (30 - by) as f32);
+            assert!(a.px == b.px, "{by}");
+        }
+        // More than there is room for, and nothing at all.
+        for (area, by) in [((3, 2, 57, 78), 400), ((3, 2, 57, 78), -400), ((3, 78, 57, 2), 5), ((90, 90, 99, 99), 5), ((0, 0, 60, 80), 80)] {
+            let mut a = ground();
+            let l = a.lift(area, by);
+            a.land(l);
+            assert!(a.px == ground().px, "{area:?} {by}");
+        }
+    }
 
     /// Made smaller, a pixel is the mean of what it stands for, none of which counts twice or is left out; corners are round.
     #[test]

@@ -136,8 +136,9 @@ synchronization and isolation tests.
   control centre, notifications and transitions; support retargeting and
   reduced motion. Avoid needless redraw on static content. (Done: notifications,
   the network sign, windows that open, close and go to the shelf; menus, panels,
-  notes, desktops and light/dark fade; the light under an app that starts; icons
-  of the shelf that glide to their places.)
+  notes, desktops and light/dark fade; panels, sheets and the quick look come to
+  their place; the light under an app that starts; icons of the shelf that glide
+  to their places. Open: the numbers and switches inside of windows.)
 - [ ] Refine native desktop with macOS-inspired global menu bar, dock, native
   window controls and Finder/Explorer fusion for Files; Android-inspired
   expressive icon motion; original visual assets only. Preserve Aurora identity.
