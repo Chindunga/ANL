@@ -2267,8 +2267,8 @@ def app_permissions_smoke():
         n = q.mark(); q.click(*settings_at(120, 431)); require(r"settings: permissions of edit", n)
         n = q.mark(); q.click(*settings_at(120, 471)); require(r"settings: permissions of pictures", n)
         n = q.mark(); q.click(*settings_at(120, 511)); require(r"settings: permissions of pdfview", n)
-        # One more than show at once: the wheel moves the list to its end.
-        q.move(*settings_at(120, 471)); q.wheel(3); time.sleep(0.4)
+        # One more than show at once: the wheel moves the list by a row. (After the apps come what is at work without one.)
+        q.move(*settings_at(120, 471)); q.wheel(1); time.sleep(0.4)
         n = q.mark(); q.click(*settings_at(120, 511)); require(r"settings: permissions of appdemo", n)
         time.sleep(0.5); q.shot("settings-permissions")
         n = q.mark(); q.click(*settings_at(611, 258)); require(r"permission: appdemo files\.read off", n)
