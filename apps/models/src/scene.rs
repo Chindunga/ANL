@@ -79,6 +79,6 @@ impl Scene {
         let wide = self.point / n as f32;
         let floor = grid.map(|of| Draw { push: v.floor(size, of, [r, g, b, c.seen * wide.clamp(0.35, 1.0)], wide.max(1.0)).into(), ..Draw::new(lines, place, 0..GRID_CORNERS) });
         gpu.pass(Pass { depth_image: (!smooth).then_some(depth), color: Load::Clear([0.0; 4]), space: ColorSpace::Srgb, depth: Load::Clear(1.0), draws: [behind, model].into_iter().chain(floor).collect(), ..Pass::new(color, area) });
-        Some((gpu.download(color, area), size))
+        Some((gpu.frame(color, area), size))
     }
 }

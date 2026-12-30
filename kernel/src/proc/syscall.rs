@@ -1210,7 +1210,7 @@ pub(super) fn syscall_inner(rsp: u64) -> u64 {
             let t = s.tasks[cur].as_mut().unwrap();
             if t.pid == 0 || t.idle || crate::udrv::granted(t.pid) { f.rax = Errno::Perm.ret(); return rsp; }
             if !crate::helperport::known(f.rdi) { f.rax = Errno::Inval.ret(); return rsp; }
-            t.req = (f.rdi, 0, 0, 0);
+            t.req = (f.rdi, if f.rdi == sysabi::HELPER_MORE { f.rsi } else { 0 }, 0, 0);
             t.svc = 22;
             t.taken = false;
             t.state = State::Grow;

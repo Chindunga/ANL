@@ -253,6 +253,56 @@ fn bright(g: &mut Gpu) -> Result<bool, Error> {
     Ok(good)
 }
 
+/// A picture as large as a screen comes at once into memory of the program's own, and is the same as in pieces.
+fn shown(g: &mut Gpu) -> Result<bool, Error> {
+    use aurora_userland::gpuipc::{BGRA, HALVES, LENT, LENT_BYTES};
+    let (wide, high, rows) = (1920usize, 1080usize, 120);
+    let i = g.image(wide as u32, high as u32, BGRA)?;
+    let color = |n: usize| (n as u32).wrapping_mul(0x9E37_79B1).to_le_bytes();
+    let mut part = alloc::vec![0; wide * rows * 4];
+    for y in (0..high).step_by(rows) {
+        for (n, p) in part.chunks_exact_mut(4).enumerate() { p.copy_from_slice(&color(y * wide + n)); }
+        g.upload(i, (0, y as u32), (wide as u32, rows as u32), &part)?;
+    }
+    let (to, memory) = g.lend(wide * high * 4)?;
+    let mut good = memory.bytes() >= wide * high * 4 && !memory.copy(memory.bytes() - 3, &mut [0; 4]);
+    let t0 = uptime_ms();
+    g.show(i, (wide as u32, high as u32), to)?;
+    let t1 = uptime_ms();
+    for y in (0..high).step_by(rows) {
+        good &= memory.copy(y * wide * 4, &mut part) && part.chunks_exact(4).enumerate().all(|(n, p)| p == color(y * wide + n));
+    }
+    let t2 = uptime_ms();
+    for y in (0..high).step_by(rows) { g.download(i, (0, y as u32), (wide as u32, rows as u32), &mut part)?; }
+    Line::new().s("gputest: a picture of ").u(wide as u64).s("x").u(high as u64).s(" at once in ").u(t1 - t0).s(" ms, in pieces in ").u(uptime_ms() - t2).s(" ms").say();
+    // A smaller part, from the beginning on; the rest stays.
+    g.show(i, (2, 2), to)?;
+    good &= memory.copy(0, &mut part[..20]) && [0, 1, wide, wide + 1, 4].iter().zip(part.chunks_exact(4)).all(|(n, p)| p == color(*n));
+    // Not more than there is, no other number, nothing that is not between this program and this worker.
+    let small = g.lend(4096)?;
+    let light = g.image(4, 4, HALVES)?;
+    good &= g.show(i, (33, 32), small.0) == Err(Error::Wrong) && g.show(i, (32, 32), small.0) == Ok(()) && g.show(light, (4, 4), small.0) == Ok(());
+    good &= g.show(i, (32, 32), 9999) == Err(Error::Wrong) && g.show(i, (32, 32), i.0) == Err(Error::Wrong) && g.show(i, (wide as u32 + 1, 1), to) == Err(Error::Wrong);
+    good &= g.lend_as(0xFFFF_0000, 4096) == Err(Error::Limit) && g.lend_as(memory.number(), 0) == Err(Error::Wrong) && g.lend_as(memory.number(), LENT_BYTES as u32 + 1) == Err(Error::Wrong);
+    good &= g.lend_as(small.1.number(), 8192) == Err(Error::Limit);
+    let mut other = Gpu::start()?;
+    good &= other.lend_as(memory.number(), 4096) == Err(Error::Limit);
+    drop(other);
+    good &= matches!(g.lend(0), Err(Error::Wrong)) && matches!(g.lend(LENT_BYTES + 1), Err(Error::Wrong));
+    // So many, and no more; when they are let go of there is room again. What was shown stays as long as somebody looks at it.
+    let more: [_; LENT - 2] = core::array::from_fn(|_| g.lend(4096));
+    good &= more.iter().all(|m| m.is_ok()) && matches!(g.lend(4096), Err(Error::Limit));
+    for (n, _) in more.into_iter().flatten() { g.take_back(n)?; }
+    g.take_back(to)?;
+    good &= memory.copy(0, &mut part[..4]) && part[..4] == color(0) && g.show(i, (1, 1), to) == Err(Error::Wrong) && g.take_back(to) == Err(Error::Wrong);
+    drop(memory);
+    let again = g.lend(wide * high * 4)?;
+    g.show(i, (wide as u32, 1), again.0)?;
+    for n in [again.0, small.0] { g.take_back(n)?; }
+    for x in [i, light] { g.drop_image(x)?; }
+    Ok(good)
+}
+
 /// A texture of noise in seven sizes: seen from nearer and further away the right one is there, pixel for pixel.
 fn sizes(g: &mut Gpu) -> Result<bool, Error> {
     use aurora_userland::gpuipc::RGBA;
@@ -490,6 +540,7 @@ fn main() -> i32 {
     each("light brighter than white is kept", bright(&mut g));
     each("a texture is seen in the size that fits", sizes(&mut g));
     each("what a shader counted is drawn, and copied into a texture", handed(&mut g));
+    each("a picture as large as a screen comes at once", shown(&mut g));
     each("large buffers go there and come back", carries(&mut g));
     each("what is not there or does not fit is refused", refuses(&mut g));
     each("broken shaders are refused", Ok(checks(&mut g)));

@@ -221,11 +221,16 @@ pub const SOUND_CARD: u64 = 4;
 /// nothing but compute and answer. `HELPER_PDF`: reads and draws one PDF document (`abi/pdfipc.rs`). `HELPER_GPU` (ABI 1.46):
 /// computes with the caller's shaders, on the GPU where there is one (`abi/gpuipc.rs`). Returns the handle of a
 /// channel to it, and in the high 32 bits the number of the memory the two share, for `mmap` with `MAP_SHM`; no other process
-/// can map that. It ends when the channel is closed or its program ends. Errors: `Again` (as many as there can be: two for a
-/// program), `NoMem`, `Inval` (an unknown kind), `Perm` (not for the system's own processes), `NoSys` (it is not installed).
+/// can map that. It ends when the channel is closed or its program ends. `HELPER_MORE` (ABI 1.46), with a second argument: more
+/// memory between the caller and the GPU worker at the other end of that handle (low 32 bits), so many pages (high 32 bits, at most
+/// `HELPER_PAGES`). Returns its number alone. It is there until both have unmapped it; what nobody has mapped goes when the caller
+/// asks for more. Errors: `Again` (as many as there can be: two workers for a program, and so much memory for a worker), `NoMem`,
+/// `Inval` (an unknown kind, no such worker, no such size), `Perm` (not for the system's own processes), `NoSys` (it is not installed).
 pub const SYS_HELPER: u64 = 0xb7;
 pub const HELPER_PDF: u64 = 1;
 pub const HELPER_GPU: u64 = 2;
+pub const HELPER_MORE: u64 = 3;
+pub const HELPER_PAGES: u64 = 8192;
 /// `gpu_kick()` (ABI 1.46): a GPU worker (`gpud`) has put something into its box (`abi/gpubox.rs`); wakes the display driver,
 /// which looks at once. Errors: `Perm` (the caller has no box), `Srch` (the driver that lent it has ended).
 pub const SYS_GPU_KICK: u64 = 0xb8;
@@ -1536,7 +1541,7 @@ pub const TABLE: &[Sys] = &[
     Sys { nr: SYS_SETUID, name: "setuid", args: "mode, uid", class: Class::Process, who: Who::Any, about: "change user ids: SETUID_EFFECTIVE switches the effective id, SETUID_ALL sets real, effective and saved ids (gives up the rest); without admin rights only to an id already held; threads share them, children inherit them (ABI 1.9)" },
     Sys { nr: SYS_POWER, name: "power", args: "op, a, b, name", class: Class::Service, who: Who::Any, about: "ask the power daemon: hold or release a sleep assertion, register for sleep and wake notices and acknowledge them, change a setting or sleep now (admin), collect an answer by its ticket, read the power status (ABI 1.10)" },
     Sys { nr: SYS_SOUND, name: "sound", args: "op, a, b, c", class: Class::Service, who: Who::Any, about: "make a stream of sound, end it, or say there is something new in it; the sound daemon reads what streams there are and starts and stops the card (ABI 1.38)" },
-    Sys { nr: SYS_HELPER, name: "helper_open", args: "kind", class: Class::Service, who: Who::Any, about: "a locked-in process of the system's that works for the caller alone (a PDF document's reader, a GPU worker): the handle of a channel to it, with the number of the memory they share in bits 32 and up (ABI 1.40)" },
+    Sys { nr: SYS_HELPER, name: "helper_open", args: "kind, handle_and_pages", class: Class::Service, who: Who::Any, about: "a locked-in process of the system's that works for the caller alone (a PDF document's reader, a GPU worker): the handle of a channel to it, with the number of the memory they share in bits 32 and up (ABI 1.40); with HELPER_MORE the number of more memory between the caller and its GPU worker (ABI 1.46)" },
     Sys { nr: SYS_GPU_KICK, name: "gpu_kick", args: "", class: Class::Service, who: Who::Any, about: "a GPU worker has put something into its box: wakes the display driver (ABI 1.46)" },
     Sys { nr: SYS_MSYNC, name: "msync", args: "addr", class: Class::Memory, who: Who::Any, about: "write a file mapping made with MAP_WRITEBACK back to the same live pathname incarnation, with the caller's write rights; the file keeps its length (ABI 1.5)" },
     Sys { nr: SYS_SHM_OPEN, name: "shm_open", args: "name, len, pages, flags", class: Class::Memory, who: Who::Any, about: "create (SHM_CREATE, SHM_EXCL) or open a named shared object of the caller's user; returns its id" },

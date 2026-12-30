@@ -58,7 +58,7 @@ fn main() -> i32 {
     let Ok(mem) = mmap_shm(mem, ipc::PAGES as usize, true, false) else { bail("no shared memory") };
     let heap = (mib as usize) << 20;
     unsafe {
-        START = Some(Start { p: Peer { h, mem, logs: logs != 0 }, line: (boxed, window), heap });
+        START = Some(Start { p: Peer { h, mem, logs: logs != 0, lent: Vec::new() }, line: (boxed, window), heap });
         ALLOC.init(map(heap), heap);
     }
     let top = (map(STACK_BYTES) as u64 + STACK_BYTES as u64) & !15;
@@ -71,7 +71,9 @@ static mut START: Option<Start> = None;
 struct Start { p: Peer, line: (u32, u32), heap: usize }
 
 /// The channel to the program, and the memory shared with it.
-struct Peer { h: u32, mem: *mut u8, logs: bool }
+struct Peer { h: u32, mem: *mut u8, logs: bool, lent: Vec<Lent> }
+/// Memory for whole pictures that the program has, too: its number here, where it is, and how long.
+struct Lent { id: u32, at: *mut u8, bytes: usize }
 impl Peer {
     fn log(&self, l: impl FnOnce(&mut Line) -> &mut Line) { if self.logs { l(Line::new().s("gpud: ")).say(); } }
 }
@@ -85,6 +87,23 @@ impl Shared for Peer {
     }
     // SAFETY: as above.
     fn give(&mut self, b: &[u8]) { let n = b.len().min(ipc::DATA_BYTES); unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), self.mem, n) } }
+    fn lend(&mut self, id: u32, nr: u32, bytes: usize) -> bool {
+        if self.lent.len() >= ipc::LENT { return false; }
+        // (The kernel looks whether it is between the program and this worker, and so long.)
+        let Ok(at) = mmap_shm(nr, bytes.div_ceil(4096), true, false) else { return false };
+        self.lent.push(Lent { id, at, bytes });
+        true
+    }
+    fn lent(&mut self, id: u32) -> Option<&mut [u8]> {
+        // SAFETY: mapped and so long until `unlend`. It is only written, and nothing here depends on what is in it, whatever the program does there.
+        self.lent.iter().find(|l| l.id == id).map(|l| unsafe { core::slice::from_raw_parts_mut(l.at, l.bytes) })
+    }
+    fn unlend(&mut self, id: u32) -> bool {
+        let Some(i) = self.lent.iter().position(|l| l.id == id) else { return false };
+        let l = self.lent.remove(i);
+        let _ = munmap(l.at, l.bytes);
+        true
+    }
 }
 
 /// Device memory in the window: the number the device knows it by, where it is, how long.

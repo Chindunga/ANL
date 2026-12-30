@@ -148,6 +148,8 @@ pub fn attach(id: u32, uid: u32, group: u32, pages: u64, private: bool) -> Resul
     })
 }
 
+/// How many mappings there are of the object, with what the kernel holds of it.
+pub fn holders(id: u32) -> u32 { without_interrupts(|| OBJECTS.lock().iter().find(|o| o.id == id).map_or(0, |o| o.refs)) }
 /// Whether the object is still there: somebody has it mapped, or the kernel holds it.
 pub fn there(id: u32) -> bool { without_interrupts(|| OBJECTS.lock().iter().any(|o| o.id == id)) }
 

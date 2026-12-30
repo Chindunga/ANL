@@ -711,7 +711,7 @@ pub(super) fn serve_memory_of(only: Option<u32>, quick: bool, spawner: &mut dyn 
                 }
             }
         } else if j.kind == 22 {
-            match crate::helperport::open(j.req.0, j.group, j.uid) { Ok((h, mem)) => h as u64 | (mem as u64) << 32, Err(e) => e.ret() }
+            match crate::helperport::open(j.req.0, j.req.1, j.group, j.uid) { Ok((h, mem)) => h as u64 | (mem as u64) << 32, Err(e) => e.ret() }
         } else {
             match make_thread(j.pid, &j.tname, j.uid, &j.user, j.req, j.group, j.space, j.cr3, j.prio) {
                 Ok(pid) => {

@@ -257,6 +257,7 @@ fn main() {
     for l in std::env::var("LOOK").unwrap_or_default().split(',').filter(|l| !l.is_empty()) {
         match l { "dark" | "light" => { d.dark = l == "dark"; } "contrast" => { d.access_command("contrast", "on"); } size => { d.access_command("text", size); } }
     }
+    if only == "player" { player(); return; }
     if only == "words" { words(&mut d, &mut s); return; }
     if only == "lumen" { lumen(&mut d, &mut s); return; }
     if only == "print" { print_sheet(&mut d, &mut s); return; }
@@ -391,6 +392,30 @@ fn at_work() {
         task_manager::render(&mut cv, &mut f, &tasks, &[], if dark { &aurora_gfx::theme::DARK } else { &aurora_gfx::theme::LIGHT }, 0x2FB6C4);
         save(&cv, &format!("tasks-{}{}", v as usize, if dark { "-dark" } else { "" }));
     } }
+}
+
+/// The Player with a film, with music, with a file it cannot play, and at the end of one, each by itself.
+fn player() {
+    use aurora_gfx::apps::{self, PlayerState};
+    let film = |s: &mut PlayerState| {
+        (s.fw, s.fh) = (640, 360);
+        s.frame = (0..s.fw * s.fh).map(|n| { let (x, y) = (n % 640, n / 640); if y > 230 + x / 9 { 0x24_4A_3A } else { (0x50 + y as u32 / 3) << 16 | (0x90 + y as u32 / 4) << 8 | 0xD8 } }).collect();
+        (s.title, s.video_info, s.audio_info) = ("By the lake.mp4".into(), "H.264 1280x720, 30 fps".into(), "AAC 48 kHz stereo".into());
+    };
+    let music = |s: &mut PlayerState| {
+        s.levels = (0..64).map(|i| 0.35 + 0.3 * (i as f32 * 0.4).sin() + 0.2 * (i as f32 * 1.9).cos()).collect();
+        (s.title, s.audio_info) = ("Morning walk.mp3".into(), "MP3 44.1 kHz stereo, played at 48 kHz".into());
+    };
+    let new = |playing| PlayerState { path: String::new(), title: String::new(), video_info: String::new(), audio_info: String::new(), audio_failed: false, output: "HD Audio, line out".into(), frame: Vec::new(), fw: 0, fh: 0, levels: Vec::new(),
+        pos_ms: 83_000, dur_ms: 215_000, aim: None, playing, ended: false, presented: 0, dropped: 0, error: None };
+    let mut f = fonts();
+    for (i, name) in ["film", "music", "paused", "broken", "ended"].into_iter().enumerate() {
+        let mut s = new(i < 2);
+        match i { 0 => film(&mut s), 1 | 2 => music(&mut s), 3 => { s.error = Some("this is not a sound or video file".into()); s.dur_ms = 0; s.pos_ms = 0; s.title = "notes.mp3".into(); } _ => { film(&mut s); s.pos_ms = s.dur_ms; s.ended = true; } }
+        let mut cv = Canvas::new(680, 540, 0);
+        apps::player(&mut cv, &mut f, &s, 0x2FB6C4);
+        save(&cv, &format!("player-{name}"));
+    }
 }
 
 /// Settings > Region, in English, while something is typed, and in Arabic.

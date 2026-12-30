@@ -66,6 +66,7 @@ fn main() -> i32 {
     c.expect("gpu_kick by a program that is no GPU worker", syscall(s::SYS_GPU_KICK, 0, 0), Errno::Perm.ret());
     // A worker for documents: two for one program, and its memory is nobody else's.
     c.expect("helper_open of an unknown kind", syscall(s::SYS_HELPER, 99, 0), Errno::Inval.ret());
+    c.expect("helper_open: more memory of no worker", syscall(s::SYS_HELPER, s::HELPER_MORE, 63 | 1 << 32), Errno::Inval.ret());
     let mut two = [pdf::Worker::start(), pdf::Worker::start()];
     c.expect("helper_open: two workers", two.iter().flatten().count() as u64, 2);
     c.expect("helper_open: a third one", syscall(s::SYS_HELPER, s::HELPER_PDF, 0), Errno::Again.ret());

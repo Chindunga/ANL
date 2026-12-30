@@ -1,21 +1,37 @@
 //! What an app asks of the GPU worker, against the worker's own side of it (`gfx::agx::compute::serve`) on the processor.
-use appkit::gpu::{from_half, to_half, Area, Attribute, Bound, ColorSpace, Compare, Depth, Draw, Drawing, Error, Filter, Format, Gone, IndexFormat, Kind, Load, Pass, Other, Queue, Said, Sampler, Samples, Stencil, StencilFace, StencilOp, VertexBuffer, VertexFormat, Viewport, What, Wire, Wrap, PART};
+use appkit::gpu::{from_half, Pixels, to_half, Area, Attribute, Bound, ColorSpace, Compare, Depth, Draw, Drawing, Error, Filter, Format, Gone, IndexFormat, Kind, Load, Pass, Other, Queue, Said, Sampler, Samples, Stencil, StencilFace, StencilOp, VertexBuffer, VertexFormat, Viewport, What, Wire, Wrap, PART};
 use gfx::agx::compute::{serve::{ipc, serve, Shared}, Limits, Nowhere, Worker};
 use std::cell::RefCell;
 use std::rc::Rc;
 
 const UNTIL: &[u8] = include_bytes!("../../gfx/shaders/until.comp.spv");
 
-struct Memory(Vec<u8>);
+/// The shared memory; that for whole pictures, by its number with the kernel (which these tests are); and which of it the worker has, as what.
+struct Memory { small: Vec<u8>, made: Vec<Rc<RefCell<Vec<u8>>>>, lent: Vec<(u32, usize, Vec<u8>)>, takes: bool }
 impl Shared for Memory {
-    fn take(&self, n: usize) -> Vec<u8> { self.0[..n].to_vec() }
-    fn give(&mut self, b: &[u8]) { self.0[..b.len()].copy_from_slice(b); }
+    fn take(&self, n: usize) -> Vec<u8> { self.small[..n].to_vec() }
+    fn give(&mut self, b: &[u8]) { self.small[..b.len()].copy_from_slice(b); }
+    fn lend(&mut self, id: u32, nr: u32, bytes: usize) -> bool {
+        assert!(self.lent.len() < ipc::LENT && bytes <= self.made[nr as usize].borrow().len());
+        if self.takes { self.lent.push((id, nr as usize, vec![0xEE; bytes])); }
+        self.takes
+    }
+    fn lent(&mut self, id: u32) -> Option<&mut [u8]> { self.lent.iter_mut().find(|l| l.0 == id).map(|l| &mut l.2[..]) }
+    fn unlend(&mut self, id: u32) -> bool { let n = self.lent.len(); self.lent.retain(|l| l.0 != id); self.lent.len() < n }
 }
-struct There { w: Worker<Nowhere>, m: Memory, answer: Option<[u8; ipc::ANSWER]>, asked: Vec<u32>, slow: bool, gone: bool }
+struct Shown(Rc<RefCell<Vec<u8>>>);
+impl Pixels for Shown {
+    fn bytes(&self) -> usize { self.0.borrow().len() }
+    fn copy(&self, at: usize, to: &mut [u8]) { to.copy_from_slice(&self.0.borrow()[at..at + to.len()]); }
+}
+struct There { w: Worker<Nowhere>, m: Memory, answer: Option<[u8; ipc::ANSWER]>, asked: Vec<u32>, slow: bool, gone: bool, /** How much more memory there may be. */ room: usize }
 #[derive(Clone)]
 struct Line(Rc<RefCell<There>>);
 impl Line {
-    fn new(limits: Limits) -> Line { Line(Rc::new(RefCell::new(There { w: Worker::on_processor(limits), m: Memory(vec![0; PART]), answer: None, asked: Vec::new(), slow: false, gone: false }))) }
+    fn new(limits: Limits) -> Line {
+        let m = Memory { small: vec![0; PART], made: Vec::new(), lent: Vec::new(), takes: true };
+        Line(Rc::new(RefCell::new(There { w: Worker::on_processor(limits), m, answer: None, asked: Vec::new(), slow: false, gone: false, room: usize::MAX })))
+    }
 }
 impl Wire for Line {
     fn send(&mut self, b: &[u8]) -> Result<(), Gone> {
@@ -25,11 +41,20 @@ impl Wire for Line {
         let q = ipc::Ask::from(b).unwrap();
         t.asked.push(q.op);
         t.answer = Some(serve(&mut t.w, &q, &b[ipc::ASK..], &mut t.m).bytes());
+        // (The worker writes there itself.)
+        for l in t.m.lent.iter().filter(|l| q.op == ipc::SHOW && l.0 == q.d) { t.m.made[l.1].borrow_mut()[..l.2.len()].copy_from_slice(&l.2); }
         Ok(())
     }
     fn hear(&mut self) -> Result<Option<[u8; ipc::ANSWER]>, Gone> { let t = &mut *self.0.borrow_mut(); if t.gone { Err(Gone) } else if t.slow { Ok(None) } else { Ok(t.answer.take()) } }
-    fn put(&mut self, b: &[u8]) { self.0.borrow_mut().m.0[..b.len()].copy_from_slice(b); }
-    fn take(&mut self, to: &mut [u8]) { to.copy_from_slice(&self.0.borrow().m.0[..to.len()]); }
+    fn put(&mut self, b: &[u8]) { self.0.borrow_mut().m.small[..b.len()].copy_from_slice(b); }
+    fn take(&mut self, to: &mut [u8]) { to.copy_from_slice(&self.0.borrow().m.small[..to.len()]); }
+    fn more(&mut self, bytes: usize) -> Option<(u32, Rc<dyn Pixels>)> {
+        let t = &mut *self.0.borrow_mut();
+        t.room = t.room.checked_sub(bytes)?;
+        let m = Rc::new(RefCell::new(vec![0; bytes]));
+        t.m.made.push(m.clone());
+        Some((t.m.made.len() as u32 - 1, Rc::new(Shown(m))))
+    }
 }
 fn all(q: &mut Queue<Line>) -> Vec<Said> { std::iter::from_fn(|| q.step()).collect() }
 fn count(n: u32) -> Vec<u8> { [n.to_le_bytes(), [0; 4]].concat() }
@@ -334,7 +359,7 @@ fn a_texture_has_all_its_smaller_sizes() {
     let short = q.texture_of(4, 4, Format::Bgra8, vec![0; 60], ColorSpace::Encoded);
     let one = q.texture_of(1, 1, Format::Bgra8, vec![5; 4], ColorSpace::Encoded);
     let r = q.download(one, area(0, 0, 1, 1));
-    for s in all(&mut q) { match s { Said::Data(_, d) => seen.push(d), Said::Ready { .. } | Said::Done(_) => {} Said::Refused(w, e) => assert!([(What::Image(none), Error::Limit), (What::Upload(short), Error::Wrong)].contains(&(w, e)), "{w:?} {e:?}"), Said::Lost => panic!() } }
+    for s in all(&mut q) { match s { Said::Data(_, d) => seen.push(d), Said::Ready { .. } | Said::Done(_) => {} Said::Refused(w, e) => assert!([(What::Image(none), Error::Limit), (What::Upload(short), Error::Wrong)].contains(&(w, e)), "{w:?} {e:?}"), _ => panic!() } }
     let _ = r;
     assert_eq!(seen.len(), 3);
     assert_eq!((&seen[0][..8], &seen[1][..], &seen[2][..]), (&[255, 255, 255, 255, 0, 0, 0, 255][..], &[188, 188, 188, 255].repeat(16)[..], &[5; 4][..]));
@@ -405,4 +430,123 @@ fn a_drawn_picture_goes_into_a_texture() {
     assert_eq!(seen, [[0; 4], [255, 0, 0, 255], [0; 4]]);
     let refused: Vec<_> = said.iter().filter_map(|s| if let Said::Refused(w, e) = s { Some((*w, *e)) } else { None }).collect();
     assert_eq!(refused, [(What::Upload(t), Error::Wrong), (What::Upload(halves), Error::Wrong), (What::Upload(t), Error::Wrong)]);
+}
+
+/// The pictures among what was said.
+fn frames(said: Vec<Said>) -> Vec<appkit::gpu::Frame> { said.into_iter().map(|s| if let Said::Frame(_, f) = s { f } else { panic!("{s:?}") }).collect() }
+/// An image with other colours everywhere, and the same as 0x00RRGGBB.
+fn colourful(q: &mut Queue<Line>, w: usize, h: usize, format: Format, seed: u32) -> (appkit::gpu::Image, Vec<u32>) {
+    let px: Vec<u32> = (0..(w * h) as u32).map(|n| n.wrapping_mul(0x01_0305).wrapping_add(seed * 0x31_1077) & 0xFF_FFFF).collect();
+    let i = q.image(w as u32, h as u32, format);
+    q.upload(i, area(0, 0, w, h), px.iter().flat_map(|p| { let [b, g, r, _] = p.to_le_bytes(); if format == Format::Bgra8 { [b, g, r, 200] } else { [r, g, b, 200] } }).collect());
+    (i, px)
+}
+
+#[test]
+fn a_picture_is_shown_from_where_it_was_drawn() {
+    let l = Line::new(Limits::default());
+    let mut q = Queue::new(l.clone());
+    let asked = || std::mem::take(&mut l.0.borrow_mut().asked);
+    // Larger than what goes through the small memory at once.
+    let (i, px) = colourful(&mut q, 700, 500, Format::Bgra8, 1);
+    let (other, other_px) = colourful(&mut q, 700, 500, Format::Rgba8, 2);
+    all(&mut q);
+    asked();
+    q.frame(i, area(0, 0, 700, 500));
+    let first = frames(all(&mut q));
+    assert_eq!(asked(), [ipc::LEND, ipc::SHOW]);
+    assert!(first[0].size() == (700, 500) && first[0].pixels() == px);
+    let mut some = [0; 5];
+    first[0].row(690, 499, &mut some);
+    assert_eq!(some, px[499 * 700 + 690..][..5]);
+    // The first is still looked at, so the next one goes elsewhere; then the first one's place is free.
+    q.frame(other, area(0, 0, 700, 500));
+    let second = frames(all(&mut q));
+    assert_eq!(asked(), [ipc::LEND, ipc::SHOW]);
+    assert!(first[0].pixels() == px && second[0].pixels() == other_px, "red first is red, too");
+    drop(first);
+    q.frame(other, area(3, 2, 101, 50));
+    let part = frames(all(&mut q));
+    assert_eq!(asked(), [ipc::SHOW]);
+    assert!((0..50).all(|y| part[0].pixels()[y * 101..][..101] == other_px[(y + 2) * 700 + 3..][..101]) && second[0].pixels() == other_px);
+    // At most three: a fourth comes in pieces, and looks the same.
+    q.frame(i, area(0, 0, 700, 500));
+    q.frame(i, area(0, 0, 700, 500));
+    let more = frames(all(&mut q));
+    assert_eq!(asked(), [ipc::LEND, ipc::SHOW, ipc::LEND, ipc::SHOW][..2].iter().copied().chain([ipc::DOWNLOAD, ipc::DOWNLOAD]).collect::<Vec<_>>());
+    assert!(more.len() == 2 && more.iter().all(|f| f.pixels() == px));
+    // What is too small for a larger one is given back.
+    drop((second, part, more));
+    let (large, large_px) = colourful(&mut q, 1000, 700, Format::Bgra8, 3);
+    all(&mut q);
+    asked();
+    q.frame(large, area(0, 0, 1000, 700));
+    let f = frames(all(&mut q));
+    assert_eq!(asked(), [ipc::DROP, ipc::DROP, ipc::DROP, ipc::LEND, ipc::SHOW]);
+    assert!(f[0].pixels() == large_px && l.0.borrow().m.lent.len() == 1);
+    // Only colours are pictures, and only what is there.
+    let depth = q.depth_image(4, 4);
+    let halves = q.image(4, 4, Format::Rgba16F);
+    let r: Vec<_> = [q.frame(depth, area(0, 0, 4, 4)), q.frame(halves, area(0, 0, 4, 4)), q.frame(i, area(0, 0, 701, 500))].into_iter().map(|r| Said::Refused(What::Read(r), Error::Wrong)).collect();
+    q.drop_image(i);
+    let gone = q.frame(i, area(0, 0, 4, 4));
+    let said = all(&mut q);
+    assert_eq!(said, [&r[..], &[Said::Refused(What::Read(gone), Error::Wrong)]].concat());
+    // The memory outlives the worker, for whoever still looks at it.
+    l.0.borrow_mut().gone = true;
+    q.frame(large, area(0, 0, 9, 9));
+    assert_eq!(all(&mut q), [Said::Lost]);
+    assert_eq!(f[0].pixels(), large_px);
+}
+
+#[test]
+fn without_memory_for_it_a_picture_comes_in_pieces() {
+    for (room, takes) in [(0, true), (usize::MAX, false)] {
+        let l = Line::new(Limits::default());
+        (l.0.borrow_mut().room, l.0.borrow_mut().m.takes) = (room, takes);
+        let mut q = Queue::new(l.clone());
+        let (i, px) = colourful(&mut q, 700, 500, Format::Rgba8, 5);
+        all(&mut q);
+        l.0.borrow_mut().asked.clear();
+        for _ in 0..2 { q.frame(i, area(0, 0, 700, 500)); }
+        let f = frames(all(&mut q));
+        assert!(f.len() == 2 && f.iter().all(|f| f.pixels() == px));
+        // (It is not asked again for as much.)
+        let lend = if takes { 0 } else { 1 };
+        assert_eq!(l.0.borrow().asked, [&[ipc::LEND][..lend], &[ipc::DOWNLOAD; 4]].concat());
+        // For a smaller one there may be some.
+        (l.0.borrow_mut().room, l.0.borrow_mut().m.takes) = (usize::MAX, true);
+        l.0.borrow_mut().asked.clear();
+        q.frame(i, area(0, 0, 70, 50));
+        assert_eq!(frames(all(&mut q))[0].size(), (70, 50));
+        assert_eq!(l.0.borrow().asked, [ipc::LEND, ipc::SHOW]);
+    }
+}
+
+#[test]
+fn a_window_shows_a_drawn_picture_like_any_other() {
+    use appkit::{theme::Theme, ui::{Rect, Ui}};
+    let mut fonts = gfx::text::Fonts::new(include_bytes!("../../assets/fonts/Inter-Regular-sub.ttf"), include_bytes!("../../assets/fonts/Inter-SemiBold-sub.ttf"), include_bytes!("../../assets/fonts/JetBrainsMono-Regular-sub.ttf"));
+    let mut q = Queue::new(Line::new(Limits::default()));
+    // As large as its place, smaller, and larger than it.
+    for (w, h) in [(120, 90), (31, 40), (200, 90), (121, 91)] {
+        let (i, px) = colourful(&mut q, w, h, Format::Bgra8, 7);
+        q.frame(i, area(0, 0, w, h));
+        let f = all(&mut q).into_iter().find_map(|s| if let Said::Frame(_, f) = s { Some(f) } else { None }).unwrap();
+        for percent in [100, 150] {
+            let scale = gfx::scale::Scale::from_percent(percent).unwrap();
+            let mut picture = |how: &dyn Fn(&mut Ui)| {
+                let mut ui = Ui::new(160, 120, Theme::default());
+                ui.set_scale(percent);
+                ui.image(5, Rect::new(20, 15, 120, 90), 0, 0, Vec::new(), "a picture");
+                how(&mut ui);
+                let mut cv = gfx::canvas::Canvas::of_points(160, 120, scale, 0);
+                ui.draw(&mut cv, &mut fonts, 16);
+                cv.px
+            };
+            let (a, b) = (picture(&|ui| ui.set_frame(5, f.clone())), picture(&|ui| ui.fine_image(5, w, h, px.clone())));
+            assert!(a == b, "{w}x{h} at {percent} %");
+            assert!(w > 120 || h > 90 || a.iter().filter(|p| px.contains(p)).count() >= w * h);
+        }
+    }
 }

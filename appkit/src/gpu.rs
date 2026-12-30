@@ -8,6 +8,7 @@
 //! [`Queue::step`] brings what is there.
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 use gfx::agx::{level_size, levels, compute::{self, serve::ipc::{self, Answer, Ask}, wire}};
 pub use gfx::agx::pipeline::{Attribute, ColorBlend, Compare, Cull, Depth, Drawing, Front, IndexFormat, Load, Other, Sampler, Samples, Stencil, StencilFace, StencilOp, Topology, VertexBuffer, VertexFormat, Viewport, Wrap};
@@ -23,6 +24,15 @@ pub trait Wire {
     /// Into the shared memory, and out of it: at most [`PART`] bytes.
     fn put(&mut self, b: &[u8]);
     fn take(&mut self, to: &mut [u8]);
+    /// More memory that both have, for a whole picture: what the kernel calls it, and the memory, `bytes` long at least. None: there
+    /// is no more to be had now; the picture comes in pieces then.
+    fn more(&mut self, _bytes: usize) -> Option<(u32, Rc<dyn Pixels>)> { None }
+}
+/// Memory that the worker writes pictures into (1.25).
+pub trait Pixels {
+    fn bytes(&self) -> usize;
+    /// Out of it, from byte `at` on: `to` is within its bounds.
+    fn copy(&self, at: usize, to: &mut [u8]);
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gone;
@@ -37,7 +47,7 @@ pub enum Kind { Uniform, Storage,
 pub struct Buffer(u32);
 /// Colours, or how near what was drawn is (1.25).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Image(u32, /** Bytes of a pixel. */ u8);
+pub struct Image(u32, /** Bytes of a pixel. */ u8, /** Whether red comes first, in one of colours with 8 bits each. */ Option<bool>);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pipeline(u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -138,11 +148,50 @@ pub enum Said {
     Ready { on_gpu: bool, bytes: u32 },
     Done(Work),
     Data(Reading, Vec<u8>),
+    /// A picture ([`Queue::frame`], 1.25). (Later versions may say more: end a `match` with `_ => {}`.)
+    Frame(Reading, Frame),
     Refused(What, Error),
     /// The GPU was taken away (its driver was started again, or work on it did not end), and everything made here is gone.
     /// Nothing more comes; an app that wants to go on starts another.
     Lost,
 }
+
+/// A picture that was drawn, to show with [`Ui::set_frame`](crate::ui::Ui::set_frame) (1.25). Its pixels are where the worker put them; it writes there again when
+/// nobody has this any more.
+#[derive(Clone)]
+pub struct Frame { size: (usize, usize), red_first: bool, from: Source }
+#[derive(Clone)]
+enum Source { Lent(Rc<dyn Pixels>), Own(Rc<Vec<u8>>) }
+impl Frame {
+    /// Width and height in pixels.
+    pub fn size(&self) -> (usize, usize) { self.size }
+    /// Pixels of row `y` from column `x` on, 0x00RRGGBB; there have to be so many.
+    pub fn row(&self, x: usize, y: usize, to: &mut [u32]) {
+        let (w, h) = self.size;
+        assert!(y < h && x + to.len() <= w);
+        let at = (y * w + x) * 4;
+        // SAFETY: every four bytes are a number, and numbers are bytes one after the other.
+        let (_, bytes, _) = unsafe { to.align_to_mut::<u8>() };
+        match &self.from { Source::Lent(m) => m.copy(at, bytes), Source::Own(v) => bytes.copy_from_slice(&v[at..at + bytes.len()]) }
+        for p in to { *p = u32::from_le(*p) & 0xFF_FFFF; if self.red_first { *p = (*p & 0xFF) << 16 | *p & 0xFF00 | *p >> 16; } }
+    }
+    /// All of them, row after row.
+    pub fn pixels(&self) -> Vec<u32> {
+        let mut all = alloc::vec![0; self.size.0 * self.size.1];
+        if self.size.0 > 0 { for (y, row) in all.chunks_exact_mut(self.size.0).enumerate() { self.row(0, y, row); } }
+        all
+    }
+}
+impl PartialEq for Frame { fn eq(&self, o: &Frame) -> bool { self.size == o.size && self.pixels() == o.pixels() } }
+impl Eq for Frame {}
+impl core::fmt::Debug for Frame { fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result { write!(f, "Frame({} x {})", self.size.0, self.size.1) } }
+
+/// Memory for pictures: what the kernel calls it, and the worker, once it has it.
+struct Lent { nr: u32, there: Option<u32>, memory: Rc<dyn Pixels> }
+/// So many at once: one that is shown, one that is drawn, and one between.
+const FRAMES: usize = 3;
+#[derive(Clone, Copy)]
+enum Step { Lend, Drop(u32), Show(usize) }
 
 enum Job {
     /// First of buffers, then, once those are known, of images.
@@ -153,7 +202,10 @@ enum Job {
     Image { new: Image, size: (u32, u32), holds: u32, levels: u32 },
     Upload { to: Image, level: u32, part: Part, data: Vec<u8>, sent: usize },
     Copy { from: Image, part: Part, to: Image, level: u32, at: (u32, u32) },
-    Download { r: Reading, from: Image, part: Part, data: Vec<u8>, got: usize },
+    /// `frame`: what comes of it is a picture, and whether its pixels have red first.
+    Download { r: Reading, from: Image, part: Part, data: Vec<u8>, got: usize, frame: Option<bool> },
+    /// `step`: what was asked last for it.
+    Frame { r: Reading, from: Image, part: Part, red_first: bool, step: Step },
     Pipeline { new: u32, module: Vec<u8>, entry: String },
     Render { new: u32, modules: Vec<u8>, vertex: u32, names: String, how: Drawing },
     Group { new: u32, of: Pipeline, with: Vec<(u32, u32, Bound)> },
@@ -169,7 +221,7 @@ impl Job {
         Some(match self {
             Job::About { .. } | Job::Drop(_) => return None, Job::Never(w) => *w,
             Job::Buffer { new, .. } => What::Buffer(Buffer(*new)), Job::Pipeline { new, .. } | Job::Render { new, .. } => What::Pipeline(Pipeline(*new)), Job::Group { new, .. } => What::Group(Group(*new)),
-            Job::Write { to, .. } => What::Write(*to), Job::Read { r, .. } | Job::Download { r, .. } => What::Read(*r), Job::Run { w, .. } | Job::RunCounted { w, .. } | Job::Pass { w, .. } => What::Run(*w),
+            Job::Write { to, .. } => What::Write(*to), Job::Read { r, .. } | Job::Download { r, .. } | Job::Frame { r, .. } => What::Read(*r), Job::Run { w, .. } | Job::RunCounted { w, .. } | Job::Pass { w, .. } => What::Run(*w),
             Job::Image { new, .. } => What::Image(*new), Job::Upload { to, .. } | Job::Copy { to, .. } => What::Upload(*to),
         })
     }
@@ -201,11 +253,14 @@ pub struct Queue<W: Wire> {
     /// The worker's numbers for ours.
     there: BTreeMap<u32, u32>,
     jobs: VecDeque<Job>, on: Option<Job>, said: VecDeque<Said>, images: u32,
+    lent: Vec<Lent>,
+    /// There was no memory for a picture of so many bytes.
+    most: usize,
 }
 
 impl<W: Wire> Queue<W> {
     pub fn new(w: W) -> Self {
-        let mut q = Queue { w: Some(w), nr: 0, last: 0, there: BTreeMap::new(), jobs: VecDeque::new(), on: None, said: VecDeque::new(), images: 0 };
+        let mut q = Queue { w: Some(w), nr: 0, last: 0, there: BTreeMap::new(), jobs: VecDeque::new(), on: None, said: VecDeque::new(), images: 0, lent: Vec::new(), most: usize::MAX };
         q.add(Job::About { bytes: None });
         q
     }
@@ -245,7 +300,7 @@ impl<W: Wire> Queue<W> {
     /// The same with a mark for each pixel, a number from 0 to 255 that says where is drawn (see [`Stencil`]): 0 (1.25). It takes twice the memory.
     pub fn depth_stencil_image(&mut self, width: u32, height: u32) -> Image { self.any_image(width, height, ipc::DEPTH_MARKS, 4, 1) }
     fn any_image(&mut self, width: u32, height: u32, holds: u32, pixel: usize, levels: u32) -> Image {
-        let new = Image(self.name(), pixel as u8);
+        let new = Image(self.name(), pixel as u8, match holds { ipc::RGBA => Some(true), ipc::BGRA => Some(false), _ => None });
         self.add(Job::Image { new, size: (width, height), holds, levels });
         new
     }
@@ -280,7 +335,15 @@ impl<W: Wire> Queue<W> {
     /// Asks for the pixels of a part of an image; those of a depth image are floats (1.25). They come as [`Said::Data`].
     pub fn download(&mut self, from: Image, area: Area) -> Reading {
         let r = Reading(self.name());
-        match Part::of(area, from) { Some(part) => self.add(Job::Download { r, from, part, data: alloc::vec![0; part.bytes()], got: 0 }), None => self.no(What::Read(r)) }
+        match Part::of(area, from) { Some(part) => self.add(Job::Download { r, from, part, data: alloc::vec![0; part.bytes()], got: 0, frame: None }), None => self.no(What::Read(r)) }
+        r
+    }
+    /// Asks for a part of an image of colours, 8 bits each, as a picture to show (1.25). It comes as [`Said::Frame`], from the memory the worker wrote it
+    /// into: for a large one that is much less work than [`Queue::download`]. Let go of the pictures that are not shown any more: no more than
+    /// three are kept like that, and others come in pieces.
+    pub fn frame(&mut self, from: Image, area: Area) -> Reading {
+        let r = Reading(self.name());
+        match (Part::of(area, from), from.2) { (Some(part), Some(red_first)) => self.add(Job::Frame { r, from, part, red_first, step: Step::Lend }), _ => self.no(What::Read(r)) }
         r
     }
     /// Says no to what cannot even be asked for.
@@ -318,6 +381,7 @@ impl<W: Wire> Queue<W> {
         (self.w, self.on) = (None, None);
         self.jobs.clear();
         self.there.clear();
+        self.lent.clear();
         self.said.push_back(Said::Lost);
     }
 
@@ -339,6 +403,15 @@ impl<W: Wire> Queue<W> {
     }
 
     fn next(&mut self, j: &mut Job) -> Next {
+        if let Job::Frame { r, from, part, red_first, step } = j {
+            if self.there.contains_key(&from.0) {
+                match self.memory(part.bytes()) {
+                    Some(s) => *step = s,
+                    // It comes in pieces, for there is no memory to put it into.
+                    None => *j = Job::Download { r: *r, from: *from, part: *part, data: alloc::vec![0; part.bytes()], got: 0, frame: Some(*red_first) },
+                }
+            }
+        }
         let no = |j: &Job, e| Next::Nothing(j.what().map(|w| Said::Refused(w, e)));
         let there = |n: u32| self.there.get(&n).copied();
         let Some(w) = self.w.as_mut() else { return Next::Nothing(None) };
@@ -398,6 +471,15 @@ impl<W: Wire> Queue<W> {
                 Some(i) => { let ([at, size], _) = part.next(*got); ask(ipc::DOWNLOAD, [i, at, size, 0]) }
                 None => no(j, Error::Wrong),
             },
+            Job::Frame { from, part, step, .. } => match (there(from.0), step) {
+                (Some(_), Step::Lend) => match self.lent.last() { Some(l) => ask(ipc::LEND, [l.nr, l.memory.bytes().min(ipc::LENT_BYTES) as u32, 0, 0]), None => no(j, Error::Limit) },
+                (Some(_), Step::Drop(n)) => ask(ipc::DROP, [*n, 0, 0, 0]),
+                (Some(i), Step::Show(n)) => match self.lent.get(*n).and_then(|l| l.there) {
+                    Some(to) => ask(ipc::SHOW, [i, part.y << 16 | part.x, part.height << 16 | part.width, to]),
+                    None => no(j, Error::Limit),
+                },
+                _ => no(j, Error::Wrong),
+            },
             Job::Render { modules, vertex, names, how, .. } => {
                 let (of, mut b) = (modules.len(), wire::drawing(how));
                 if of + b.len() > PART || names.len() > ipc::MORE_MAX { return no(j, Error::Limit); }
@@ -428,6 +510,20 @@ impl<W: Wire> Queue<W> {
         }
     }
 
+    /// What to do for a picture of so many bytes: into memory that is there and that nobody looks at, or first with more of it, or with less that is
+    /// too small. None: there is none.
+    fn memory(&mut self, bytes: usize) -> Option<Step> {
+        let free = |l: &Lent| Rc::strong_count(&l.memory) == 1;
+        if let Some(i) = self.lent.iter().position(|l| free(l) && l.memory.bytes() >= bytes && l.there.is_some()) { return Some(Step::Show(i)); }
+        if let Some(i) = self.lent.iter().position(free) { if let Some(n) = self.lent.remove(i).there { return Some(Step::Drop(n)); } }
+        if self.lent.len() >= FRAMES || bytes >= self.most || bytes > ipc::LENT_BYTES { return None; }
+        // (A little more than that: a window that is made larger does not need another each time.)
+        match self.w.as_mut()?.more((bytes + bytes / 4).next_multiple_of(1 << 16).min(ipc::LENT_BYTES)) {
+            Some((nr, memory)) if memory.bytes() >= bytes => { self.lent.push(Lent { nr, there: None, memory }); Some(Step::Lend) }
+            _ => { self.most = bytes; None }
+        }
+    }
+
     fn heard(&mut self, a: Answer) {
         let Some(mut j) = self.on.take() else { return };
         let e = match a.state {
@@ -437,13 +533,20 @@ impl<W: Wire> Queue<W> {
             _ => return self.lost(),
         };
         if let Some(e) = e {
+            // The worker cannot take that memory: without it, then.
+            if let Job::Frame { part, step: Step::Lend, .. } = &j {
+                self.most = part.bytes();
+                self.lent.pop();
+                self.jobs.push_front(j);
+                return self.go();
+            }
             self.said.extend(j.what().map(|w| Said::Refused(w, e)));
             return self.go();
         }
         match &mut j {
             Job::About { bytes: None } => self.jobs.push_front(Job::About { bytes: Some(a.b) }),
             Job::About { bytes: Some(bytes) } => { self.images = a.b; self.said.push_back(Said::Ready { on_gpu: a.a == ipc::ON_DEVICE, bytes: *bytes }); }
-            Job::Image { new: Image(new, _), .. } | Job::Buffer { new, .. } | Job::Pipeline { new, .. } | Job::Render { new, .. } | Job::Group { new, .. } => { self.there.insert(*new, a.a); }
+            Job::Image { new: Image(new, ..), .. } | Job::Buffer { new, .. } | Job::Pipeline { new, .. } | Job::Render { new, .. } | Job::Group { new, .. } => { self.there.insert(*new, a.a); }
             Job::Write { data, sent, .. } => { *sent = data.len().min(*sent + PART); if *sent < data.len() { self.jobs.push_front(j); } }
             Job::Read { r, data, got, .. } => {
                 let n = (data.len() - *got).min(PART);
@@ -452,11 +555,22 @@ impl<W: Wire> Queue<W> {
                 if *got < data.len() { self.jobs.push_front(j); } else { self.said.push_back(Said::Data(*r, core::mem::take(data))); }
             }
             Job::Upload { part, data, sent, .. } => { *sent += part.next(*sent).1; if *sent < data.len() { self.jobs.push_front(j); } }
-            Job::Download { r, part, data, got, .. } => {
+            Job::Frame { r, part, red_first, step, .. } => match *step {
+                Step::Show(n) => if let Some(l) = self.lent.get(n) {
+                    let size = (part.width as usize, part.height as usize);
+                    self.said.push_back(Said::Frame(*r, Frame { size, red_first: *red_first, from: Source::Lent(l.memory.clone()) }));
+                },
+                Step::Lend => { if let Some(l) = self.lent.last_mut() { l.there = Some(a.a); } self.jobs.push_front(j); }
+                Step::Drop(_) => self.jobs.push_front(j),
+            },
+            Job::Download { r, part, data, got, frame, .. } => {
                 let n = part.next(*got).1;
                 if let Some(w) = &mut self.w { w.take(&mut data[*got..*got + n]); }
                 *got += n;
-                if *got < data.len() { self.jobs.push_front(j); } else { self.said.push_back(Said::Data(*r, core::mem::take(data))); }
+                if *got < data.len() { self.jobs.push_front(j); } else {
+                    let data = core::mem::take(data);
+                    self.said.push_back(match *frame { None => Said::Data(*r, data), Some(red_first) => Said::Frame(*r, Frame { size: (part.width as usize, part.height as usize), red_first, from: Source::Own(Rc::new(data)) }) });
+                }
             }
             Job::Run { w, .. } | Job::RunCounted { w, .. } | Job::Pass { w, .. } => self.said.push_back(Said::Done(*w)),
             Job::Copy { .. } | Job::Drop(_) | Job::Never(_) => {}

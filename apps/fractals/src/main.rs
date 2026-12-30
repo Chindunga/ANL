@@ -111,7 +111,7 @@ impl Fractals {
             }
             Said::Refused(what, e) => { say(&format!("refused: {:?}, {:?}", what, e)); (self.card, self.piece, self.again) = (None, None, u64::MAX); ui.set_text(NOTE, ui.tr("Nothing can be computed just now")); }
             Said::Lost => { say("the graphics card is gone"); (self.card, self.piece, self.again) = (None, None, self.now + AGAIN_MS); }
-            Said::Done(_) => {}
+            _ => {}
         }
     }
 

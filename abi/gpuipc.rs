@@ -65,6 +65,14 @@ pub const PASS: u32 = 14;
 pub const COPY: u32 = 15;
 /// Like [`RUN`], for as many workgroups as three words say, from byte `c` of storage buffer `b` on (version 3).
 pub const RUN_COUNTED: u32 = 16;
+/// More memory, for whole pictures, that the kernel has made between the program and this worker (`helper_open` with `HELPER_MORE`; version 3): its number there is
+/// `a`, and it is `b` bytes long, at most [`LENT_BYTES`]. Answer: `a` is its number here; [`DROP`] lets go of it. [`LIMIT`]: the worker cannot map it, or has [`LENT`] already.
+pub const LEND: u32 = 17;
+/// Like [`DOWNLOAD`], of an image's own size, into the lent memory `d`, from its beginning on. The worker only writes there, and only until it has answered.
+pub const SHOW: u32 = 18;
+pub const LENT: usize = 4;
+/// A picture of 3840 x 2160.
+pub const LENT_BYTES: usize = 32 << 20;
 
 pub const UNIFORM: u32 = 1;
 pub const STORAGE: u32 = 2;

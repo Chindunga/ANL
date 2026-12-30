@@ -1,10 +1,11 @@
 #![no_main]
 //! Programs that compute and draw on the GPU, from both sides: a program that asks its worker for anything at all (`gpud`), and an app
 //! whose worker answers with anything at all (the SDK's `gpu`).
-use appkit::gpu::{Area, Bound, Buffer, Draw, Format, Gone, Kind, Load, Pass, Queue, Said, Viewport, Wire, PART};
+use appkit::gpu::{Area, Bound, Buffer, Draw, Format, Gone, Kind, Load, Pass, Pixels, Queue, Said, Viewport, Wire, PART};
 use aurora_gfx::agx::{compute::{self, serve::{ipc, serve, Shared}, wire, Limits, Nowhere, With, Worker}, pipeline::*, render::{ColorSpace, Filter}};
 use libfuzzer_sys::fuzz_target;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 
 #[path = "../../gfx/tests/shaders/any.rs"]
 #[allow(dead_code)]
@@ -44,20 +45,29 @@ fn drawing(f: &mut From) -> Drawing {
 }
 fn viewport(f: &mut From) -> Viewport { let mut v = || f32::from(f.byte()) - 64.0; Viewport { x: v(), y: v(), width: v(), height: v(), near: 0.0, far: 1.0 } }
 
-struct Memory(Vec<u8>);
+struct Memory(Vec<u8>, Vec<(u32, Vec<u8>)>);
 impl Shared for Memory {
     fn take(&self, n: usize) -> Vec<u8> { self.0[..n].to_vec() }
     fn give(&mut self, b: &[u8]) { self.0[..b.len()].copy_from_slice(b); }
+    fn lend(&mut self, id: u32, nr: u32, bytes: usize) -> bool {
+        assert!((1..=ipc::LENT_BYTES).contains(&bytes));
+        // (As the kernel would: what it does not know, or is not so long, cannot be mapped.)
+        let good = self.1.len() < ipc::LENT && nr % 4 != 0 && bytes <= 1 << 16;
+        if good { self.1.push((id, vec![0; bytes])); }
+        good
+    }
+    fn lent(&mut self, id: u32) -> Option<&mut [u8]> { self.1.iter_mut().find(|l| l.0 == id).map(|l| &mut l.1[..]) }
+    fn unlend(&mut self, id: u32) -> bool { let n = self.1.len(); self.1.retain(|l| l.0 != id); self.1.len() < n }
 }
 
 /// Requests to a worker on the processor.
 fn asked(mut f: From) {
     let mut w: Worker<Nowhere> = Worker::on_processor(LIMITS);
-    let mut m = Memory(vec![0; PART]);
+    let mut m = Memory(vec![0; PART], Vec::new());
     let mut given = BTreeSet::new();
     for nr in 0..48 {
         if f.0.is_empty() { break; }
-        let mut q = ipc::Ask { op: u32::from(f.byte()) % 18, nr, a: f.some(), b: f.some(), c: f.some(), d: 1 };
+        let mut q = ipc::Ask { op: u32::from(f.byte()) % 19, nr, a: f.some(), b: f.some(), c: f.some(), d: 1 };
         let mut more = Vec::new();
         match q.op {
             ipc::BUFFER => q.b = 1 + q.b % 5,
@@ -118,16 +128,18 @@ fn asked(mut f: From) {
                 let mut small = || match f.byte() { b @ 0..250 => u32::from(b) % 20, _ => f.word() };
                 more = [small() % 3, small(), small(), 1 + small(), 1 + small(), small() % 3, small(), small()].iter().flat_map(|w| w.to_le_bytes()).collect();
             }
+            ipc::LEND => if q.b < 256 { q.b *= 257; },
+            ipc::SHOW => { (q.b, q.c) = (q.b % 64 | (q.b >> 6) << 16, q.c % 64 | (q.c >> 6) << 16); q.d = m.1.get(f.byte() as usize % 5).map_or(q.d, |l| l.0); }
             ipc::RUN => { (q.b, q.c) = (q.b % 70000, q.c % 9); q.d = 1 + u32::from(f.byte() == 255); more = (0..f.byte() as usize).map(|i| i as u8).collect(); }
             _ => {}
         }
         // Many requests are about something there is.
-        if matches!(q.op, ipc::DROP | ipc::WRITE | ipc::READ | ipc::GROUP | ipc::RUN | ipc::RUN_COUNTED | ipc::COPY | ipc::UPLOAD | ipc::DOWNLOAD | ipc::GROUP_OF) { if let Some(id) = given.iter().rev().nth(q.a as usize % 16) { q.a = *id; } }
+        if matches!(q.op, ipc::DROP | ipc::WRITE | ipc::READ | ipc::GROUP | ipc::RUN | ipc::RUN_COUNTED | ipc::COPY | ipc::UPLOAD | ipc::DOWNLOAD | ipc::SHOW | ipc::GROUP_OF) { if let Some(id) = given.iter().rev().nth(q.a as usize % 16) { q.a = *id; } }
         let a = serve(&mut w, &q, &more, &mut m);
         assert_eq!(a.nr, nr);
         assert!(a.state <= ipc::ENDLESS || a.state == ipc::PARTS, "a worker on the processor was lost");
         assert!(w.used() <= LIMITS.bytes && w.used_images() <= LIMITS.images);
-        if a.state == ipc::DONE && matches!(q.op, ipc::BUFFER | ipc::COMPUTE | ipc::GROUP | ipc::IMAGE | ipc::RENDER | ipc::GROUP_OF) { assert!(given.insert(a.a), "a number was given twice"); }
+        if a.state == ipc::DONE && matches!(q.op, ipc::BUFFER | ipc::COMPUTE | ipc::GROUP | ipc::IMAGE | ipc::RENDER | ipc::GROUP_OF | ipc::LEND) { assert!(given.insert(a.a), "a number was given twice"); }
     }
 }
 
@@ -155,15 +167,25 @@ impl Wire for Any<'_> {
     }
     fn put(&mut self, b: &[u8]) { assert!(b.len() <= PART); }
     fn take(&mut self, to: &mut [u8]) { assert!(to.len() <= PART); to.fill(self.f.byte()); }
+    fn more(&mut self, bytes: usize) -> Option<(u32, Rc<dyn Pixels>)> {
+        assert!(bytes <= ipc::LENT_BYTES);
+        // (Or less than it should be.)
+        match self.f.byte() { 0..=180 => Some((self.f.word(), Rc::new(Lent(bytes)))), 181..=190 => Some((1, Rc::new(Lent(bytes / 2)))), _ => None }
+    }
+}
+struct Lent(usize);
+impl Pixels for Lent {
+    fn bytes(&self) -> usize { self.0 }
+    fn copy(&self, at: usize, to: &mut [u8]) { assert!(at + to.len() <= self.0); to.fill(7); }
 }
 fn answered(mut f: From) {
     let what: Vec<[u8; 3]> = (0..f.byte() % 24).map(|_| [f.byte(), f.byte(), f.byte()]).collect();
     let mut q = Queue::new(Any { f, nr: 0, open: true, asked: 0 });
     let (mut buffers, mut pipelines, mut groups): (Vec<Buffer>, _, _) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut reads, mut lost, mut images) = (Vec::new(), false, Vec::new());
+    let (mut reads, mut lost, mut images, mut kept) = (Vec::new(), false, Vec::new(), Vec::new());
     for [op, a, b] in what {
         let (at, i) = (u32::from(b) * 4, a as usize);
-        match op % 17 {
+        match op % 18 {
             0 => buffers.push(q.buffer(at, if a % 2 == 0 { Kind::Storage } else { Kind::Uniform })),
             1 => if let Some(to) = buffers.get(i % buffers.len().max(1)) { q.write(*to, at, vec![op; if a > 250 { PART + 4 } else { i }]); },
             2 => if let Some(of) = buffers.get(i % buffers.len().max(1)) { let n = if a > 250 { 2 * PART } else { b as usize }; reads.push((q.read(*of, at, n), n)); },
@@ -185,18 +207,26 @@ fn answered(mut f: From) {
             },
             14 => if let (Some((x, _)), Some((y, _))) = (images.get(i % images.len().max(1)), images.get(b as usize % images.len().max(1))) { q.copy(*x, Area::new(i, 0, if b == 255 { 70_000 } else { 4 }, 3).unwrap(), *y, op.into(), (a.into(), b.into())); },
             15 => if let (Some(g), Some(x)) = (groups.get(i % groups.len().max(1)), buffers.get(b as usize % buffers.len().max(1))) { q.run_counted(*g, &vec![1; i], (*x, at)); },
-            _ => for _ in 0..a % 4 { if let Some(s) = q.step() { heard(s, &mut reads, &mut lost); } },
+            16 => if let Some((of, _)) = images.get(i % images.len().max(1)) { let (w, h) = (if b == 255 { 70_000 } else { 1 + b as usize % 7 * 100 }, 1 + i * 4); reads.push((q.frame(*of, Area::new(0, 1, w, h).unwrap()), w * h * 4)); },
+            _ => for _ in 0..a % 4 { if let Some(s) = q.step() { heard(s, &mut reads, &mut kept, &mut lost); } },
         }
     }
     let mut n = 0;
-    while let Some(s) = q.step() { heard(s, &mut reads, &mut lost); n += 1; assert!(n < 1000); }
+    while let Some(s) = q.step() { heard(s, &mut reads, &mut kept, &mut lost); n += 1; assert!(n < 1000); }
     assert!(!q.busy(), "it waits for nothing");
     if !lost { assert!(reads.is_empty(), "nothing was said to a question"); }
 }
-fn heard(s: Said, reads: &mut Vec<(appkit::gpu::Reading, usize)>, lost: &mut bool) {
+fn heard(s: Said, reads: &mut Vec<(appkit::gpu::Reading, usize)>, kept: &mut Vec<appkit::gpu::Frame>, lost: &mut bool) {
     assert!(!*lost, "something came after the end");
     match s {
         Said::Data(r, d) => { let i = reads.iter().position(|x| x.0 == r).expect("not asked for, or twice"); assert_eq!(d.len(), reads.remove(i).1); }
+        Said::Frame(r, p) => {
+            let (i, (w, h)) = (reads.iter().position(|x| x.0 == r).expect("not asked for, or twice"), p.size());
+            assert_eq!(w * h * 4, reads.remove(i).1);
+            p.row(0, h - 1, &mut vec![0; w]);
+            // Some are looked at for longer.
+            if h % 8 > 4 { kept.push(p); } else if h % 8 == 1 { kept.clear(); }
+        }
         Said::Refused(appkit::gpu::What::Read(r), _) => { let i = reads.iter().position(|x| x.0 == r).expect("not asked for, or twice"); reads.remove(i); }
         Said::Lost => *lost = true,
         _ => {}

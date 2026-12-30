@@ -6,6 +6,11 @@ use gfx::canvas::Canvas;
 use gfx::scale::Scale;
 use gfx::text::{Face, Fonts};
 
+/// The pixels of a picture: the app's, or where a GPU worker put them.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Pixels { Own(Vec<u32>), Drawn(crate::gpu::Frame) }
+impl Pixels { fn is_empty(&self) -> bool { matches!(self, Pixels::Own(v) if v.is_empty()) } }
+
 /// The size `w` x `h` is shown at in `r`: whole, in proportion, never larger than it is.
 fn fitted(w: usize, h: usize, r: Rect) -> (usize, usize) {
     let (rw, rh) = (r.w.max(0) as u64, r.h.max(0) as u64);
@@ -44,10 +49,10 @@ fn kind(r: Rect, w: usize, h: usize, px: Vec<u32>, on: Scale, fine: bool) -> (Ki
         (_, true) => fitted(w, h, Rect::new(0, 0, on.first(r.w.max(0)), on.first(r.h.max(0)))),
         _ => { let (w, h) = fitted(w, h, r); (whole(w), whole(h)) }
     };
-    if sw == 0 || sh == 0 { return (Kind::Image { px: Vec::new(), w: 0, h: 0 }, (0, 0, on)); }
+    if sw == 0 || sh == 0 { return (Kind::Image { px: Pixels::Own(Vec::new()), w: 0, h: 0 }, (0, 0, on)); }
     let (kw, kh) = (w.min(sw), h.min(sh));
     let px = if (kw, kh) == (w, h) { px } else { shrink(&px, w, h, kw, kh) };
-    (Kind::Image { px, w: kw, h: kh }, (sw, sh, on))
+    (Kind::Image { px: Pixels::Own(px), w: kw, h: kh }, (sw, sh, on))
 }
 
 impl Ui {
@@ -55,7 +60,7 @@ impl Ui {
     /// smaller if it has to be. `about` says what it shows; it stands there when there is no picture (no pixels, or not
     /// `w` x `h` of them).
     pub fn image(&mut self, id: WidgetId, r: Rect, w: usize, h: usize, px: Vec<u32>, about: &str) -> WidgetId {
-        let id = self.add(id, Kind::Image { px: Vec::new(), w: 0, h: 0 }, r, about);
+        let id = self.add(id, Kind::Image { px: Pixels::Own(Vec::new()), w: 0, h: 0 }, r, about);
         self.set_image(id, w, h, px);
         id
     }
@@ -65,9 +70,25 @@ impl Ui {
     /// [`Ui::pixels`] of them for so many points. When that changes it is shown as large as before, until the app sets it anew.
     pub fn fine_image(&mut self, id: WidgetId, w: usize, h: usize, px: Vec<u32>) { self.put_image(id, w, h, px, true); }
 
+    /// The same with a picture that a GPU worker drew ([`Queue::frame`](crate::gpu::Queue::frame), 1.25). It is drawn from where it is, so
+    /// nothing of it is copied before it is seen; it is let go when another one comes.
+    pub fn set_frame(&mut self, id: WidgetId, f: crate::gpu::Frame) {
+        let (w, h) = f.size();
+        let Some(i) = self.image_at(id) else { return };
+        let r = self.widgets[i].rect;
+        let room = (self.scale.first(r.w.max(0)) as usize, self.scale.first(r.h.max(0)) as usize);
+        if w == 0 || h == 0 || w > room.0 || h > room.1 { return self.put_image(id, w, h, f.pixels(), true); }
+        self.put(i, Kind::Image { px: Pixels::Drawn(f), w, h }, (w, h, self.scale));
+    }
+
+    fn image_at(&self, id: WidgetId) -> Option<usize> { self.idx(id).filter(|&i| matches!(self.widgets[i].kind, Kind::Image { .. })) }
     fn put_image(&mut self, id: WidgetId, w: usize, h: usize, px: Vec<u32>, fine: bool) {
-        let Some(i) = self.idx(id).filter(|&i| matches!(self.widgets[i].kind, Kind::Image { .. })) else { return };
+        let Some(i) = self.image_at(id) else { return };
         let (kind, shown) = kind(self.widgets[i].rect, w, h, px, self.scale, fine);
+        self.put(i, kind, shown);
+    }
+    fn put(&mut self, i: usize, kind: Kind, shown: Shown) {
+        let id = self.widgets[i].id;
         self.widgets[i].kind = kind;
         match self.shown.iter_mut().find(|s| s.0 == id) { Some(s) => s.1 = shown, None => self.shown.push((id, shown)) }
         self.touch(i);
@@ -75,7 +96,7 @@ impl Ui {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw(cv: &mut Canvas, fonts: &mut Fonts, r: Rect, about: &str, (px, w, h): (&[u32], usize, usize), shown: Option<Shown>, size: f32, pal: &Palette) {
+pub(crate) fn draw(cv: &mut Canvas, fonts: &mut Fonts, r: Rect, about: &str, (px, w, h): (&Pixels, usize, usize), shown: Option<Shown>, size: f32, pal: &Palette) {
     if px.is_empty() {
         cv.stroke_rrect(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 6.0, 1.0, pal.border, 1.0);
         let t = fonts.fit(Face::Regular, size, about, r.w as f32 - 12.0, "\u{2026}");
@@ -93,17 +114,21 @@ pub(crate) fn draw(cv: &mut Canvas, fonts: &mut Fonts, r: Rect, about: &str, (px
     };
     let (x0, y0) = (rx + (rw - sw as i32) / 2, ry + (rh - sh as i32) / 2);
     if (sw, sh) != (w, h) {
+        let all;
+        let px = match px { Pixels::Own(v) => v, Pixels::Drawn(f) => { all = f.pixels(); &all } };
         if x0 >= 0 && y0 >= 0 { cv.stretch(px, (w, h), (x0 as usize, y0 as usize, sw, sh), None); }
         return;
     }
     let clip = cv.pixel_clip();
     let (from, to) = ((clip.0 as i32 - x0).clamp(0, w as i32), (clip.2 as i32 - x0).clamp(0, w as i32));
     if from >= to { return; }
-    for (y, row) in px.chunks_exact(w).enumerate() {
-        let y = y0 + y as i32;
+    let (from, to) = (from as usize, to as usize);
+    for row in 0..h {
+        let y = y0 + row as i32;
         if y < clip.1 as i32 || y >= clip.3 as i32 { continue; }
-        let start = y as usize * cv.pw + (x0 + from) as usize;
-        cv.px[start..start + (to - from) as usize].copy_from_slice(&row[from as usize..to as usize]);
+        let start = (y as usize * cv.pw).wrapping_add_signed(x0 as isize) + from;
+        let there = &mut cv.px[start..start + to - from];
+        match px { Pixels::Own(v) => there.copy_from_slice(&v[row * w + from..row * w + to]), Pixels::Drawn(f) => f.row(from, row, there) }
     }
 }
 
@@ -127,14 +152,14 @@ mod tests {
         let plain = |w: usize, h: usize, px: Vec<u32>| kind(r, w, h, px, Scale::ONE, false).0;
         assert!(matches!(plain(3, 3, vec![0; 8]), Kind::Image { w: 0, .. }), "not the pixels it says");
         assert!(matches!(plain(usize::MAX, 2, vec![]), Kind::Image { w: 0, .. }));
-        assert!(matches!(plain(200, 100, vec![7; 20_000]), Kind::Image { w: 100, h: 50, px } if px.iter().all(|p| *p == 7)));
+        assert!(matches!(plain(200, 100, vec![7; 20_000]), Kind::Image { w: 100, h: 50, px: Pixels::Own(px) } if px.iter().all(|p| *p == 7)));
     }
 
     #[test]
     fn a_screen_with_small_pixels_shows_more_of_a_picture() {
         let r = Rect::new(0, 0, 100, 50);
         let on = Scale::from_percent(150).unwrap();
-        let kept = |w: usize, h: usize, fine: bool| { let (k, s) = kind(r, w, h, vec![7; w * h], on, fine); let Kind::Image { w, h, px } = k else { panic!() }; assert_eq!(px.len(), w * h); ((w, h), (s.0, s.1)) };
+        let kept = |w: usize, h: usize, fine: bool| { let (k, s) = kind(r, w, h, vec![7; w * h], on, fine); let Kind::Image { w, h, px: Pixels::Own(px) } = k else { panic!() }; assert_eq!(px.len(), w * h); ((w, h), (s.0, s.1)) };
         // Shown as large as elsewhere, from as many pixels as there are and as fit.
         assert_eq!(kept(20, 10, false), ((20, 10), (30, 15)));
         assert_eq!(kept(120, 60, false), ((120, 60), (150, 75)));

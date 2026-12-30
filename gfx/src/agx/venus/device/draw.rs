@@ -130,7 +130,7 @@ pub(super) struct Ready { staging: Option<Buffer>, samplers: Vec<(Sampler, call:
 struct Framed { frame: call::Frame, on: Vec<call::View> }
 const MOST_FRAMES: usize = 64;
 /// Images are copied in pieces of so many bytes.
-const STAGING: u64 = 4 << 20;
+const STAGING: u64 = 8 << 20;
 const LEAST_STAGING: u64 = 1 << 16;
 
 /// One draw of a pass. (See [`pipeline::Draw`].)
@@ -260,8 +260,9 @@ impl<H: Host> Device<H> {
         let want = (row * rows).min(STAGING).max(LEAST_STAGING);
         if self.ready.staging.as_ref().is_none_or(|b| b.bytes() < want) {
             self.ready.staging = None;
-            let b = match self.buffer(want, Use::Copy) { Err(Error::Limit) => self.buffer(LEAST_STAGING, Use::Copy)?, r => r? };
-            self.ready.staging = Some(b);
+            // (Where there is no room for one, half as large.)
+            let mut n = want;
+            self.ready.staging = Some(loop { match self.buffer(n, Use::Copy) { Err(Error::Limit) if n > LEAST_STAGING.max(row) => n = (n / 2).next_multiple_of(4096).max(LEAST_STAGING).max(row), r => break r? } });
         }
         let b = self.ready.staging.clone().ok_or(Error::Limit)?;
         let n = b.bytes() / row;

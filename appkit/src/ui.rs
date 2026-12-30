@@ -53,7 +53,7 @@ pub enum Kind {
     /// Without `editable` it only shows and scrolls the text.
     TextArea { text: String, caret: usize, top: usize, editable: bool },
     /// A picture, the `w` x `h` pixels (0x00RRGGBB) that are kept of it (1.2).
-    Image { px: Vec<u32>, w: usize, h: usize },
+    Image { px: crate::picture::Pixels, w: usize, h: usize },
     /// A row of menus (1.2); `at` is the one the keyboard is on.
     /// `outside`: they are on the bar at the top of the screen, and not in the window.
     MenuBar { menus: Vec<Menu>, at: usize, outside: bool, /** Items with a tick: menu, item. */ ticks: Vec<(usize, usize)> },

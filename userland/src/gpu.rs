@@ -58,6 +58,13 @@ impl Line {
         fence(Ordering::SeqCst);
         Ok(Some(b))
     }
+    /// More memory between this program and the worker, for whole pictures: `bytes` long at least. The worker takes it as [`ipc::LEND`] by its number.
+    pub fn more(&self, bytes: usize) -> Result<Memory, Errno> {
+        let pages = bytes.div_ceil(4096);
+        if pages as u64 > sysabi::HELPER_PAGES { return Err(Errno::Inval); }
+        let nr = checked(syscall(sysabi::SYS_HELPER, sysabi::HELPER_MORE, self.h as u64 | (pages as u64) << 32))? as u32;
+        Ok(Memory { nr, at: mmap_shm(nr, pages, true, false)?, bytes: pages * 4096 })
+    }
     /// Into the shared memory, and out of it; what is longer than that is cut off.
     pub fn put(&mut self, b: &[u8]) { self.put_at(0, b); }
     fn put_at(&mut self, at: usize, b: &[u8]) {
@@ -76,6 +83,23 @@ impl Drop for Line {
         let _ = munmap(self.mem, ipc::BYTES);
     }
 }
+
+/// Memory that a worker writes pictures into. It is unmapped when this is dropped; the worker's part of it goes with [`ipc::DROP`].
+pub struct Memory { nr: u32, at: *mut u8, bytes: usize }
+impl Memory {
+    /// What the kernel calls it.
+    pub fn number(&self) -> u32 { self.nr }
+    pub fn bytes(&self) -> usize { self.bytes }
+    /// Out of it, from byte `at` on; false if there is not so much.
+    pub fn copy(&self, at: usize, to: &mut [u8]) -> bool {
+        if at.checked_add(to.len()).is_none_or(|end| end > self.bytes) { return false; }
+        fence(Ordering::SeqCst);
+        // SAFETY: the memory is mapped as long as this is there, it is so long, and there is no reference to it.
+        unsafe { core::ptr::copy_nonoverlapping(self.at.add(at), to.as_mut_ptr(), to.len()) };
+        true
+    }
+}
+impl Drop for Memory { fn drop(&mut self) { let _ = munmap(self.at, self.bytes); } }
 
 /// A worker, and all that was made with it. Everything here waits until it is done; apps use the SDK's `gpu`, which does not.
 pub struct Gpu { line: Line, nr: u32, on_device: bool, bytes: u32 }
@@ -160,6 +184,14 @@ impl Gpu {
     /// Pixels into a part of an image (`at` column and row, `size` width and height), and back: what the shared memory has room for.
     pub fn upload(&mut self, i: Image, at: (u32, u32), size: (u32, u32), data: &[u8]) -> Result<(), Error> { self.put(data)?; self.ask(ipc::UPLOAD, [i.0, at.0 | at.1 << 16, size.0 | size.1 << 16, 0], &[]).map(|_| ()) }
     pub fn download(&mut self, i: Image, at: (u32, u32), size: (u32, u32), out: &mut [u8]) -> Result<(), Error> { self.ask(ipc::DOWNLOAD, [i.0, at.0 | at.1 << 16, size.0 | size.1 << 16, 0], &[])?; self.line.take(out); Ok(()) }
+    /// Has the worker take more memory, and an image drawn into that: `width` x `height` pixels from its corner. Returns what the worker calls it.
+    pub fn lend(&mut self, bytes: usize) -> Result<(u32, Memory), Error> {
+        let m = self.line.more(bytes).map_err(|e| if e == Errno::Inval { Error::Wrong } else { Error::Limit })?;
+        Ok((self.lend_as(m.number(), m.bytes() as u32)?, m))
+    }
+    pub fn lend_as(&mut self, nr: u32, bytes: u32) -> Result<u32, Error> { Ok(self.ask(ipc::LEND, [nr, bytes, 0, 0], &[])?.a) }
+    pub fn show(&mut self, i: Image, (width, height): (u32, u32), into: u32) -> Result<(), Error> { self.ask(ipc::SHOW, [i.0, 0, width | height << 16, into], &[]).map(|_| ()) }
+    pub fn take_back(&mut self, lent: u32) -> Result<(), Error> { self.ask(ipc::DROP, [lent, 0, 0, 0], &[]).map(|_| ()) }
     /// Runs a group for as many workgroups as the three words at `at` in a storage buffer say.
     pub fn run_counted(&mut self, g: Group, push: &[u8], counts: Buffer, at: u32) -> Result<(), Error> { self.ask(ipc::RUN_COUNTED, [g.0, counts.0, at, 0], push).map(|_| ()) }
     /// Colours from a part of one image, in one of its sizes, to a place in one of another, which holds the same.

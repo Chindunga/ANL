@@ -32,28 +32,34 @@ static KINDS: [Kind; 2] = [
     // (More: the document, the shared memory, its stack.)
     Kind { program: "pdfd", uid: 913, account: "document", area: "pdf", does: "a document of pid", heap: (96 << 20, 256 << 20, 8), more: pdfipc::FILE_MAX + pdfipc::BYTES as u64 + (16 << 20),
         pages: pdfipc::PAGES, all: 8, person: 6, each: 2 },
-    // (More: the shared memory, its box and window, its stack.)
-    Kind { program: "gpud", uid: gpuport::GPU_UID, account: "gpu", area: "gpu", does: "the work of pid", heap: (64 << 20, 128 << 20, 16), more: gpuipc::BYTES as u64 + gpuport::MAPS + (16 << 20),
+    // (More: the shared memory, that for whole pictures, its box and window, its stack.)
+    Kind { program: "gpud", uid: gpuport::GPU_UID, account: "gpu", area: "gpu", does: "the work of pid", heap: (64 << 20, 128 << 20, 16), more: gpuipc::BYTES as u64 + MORE_ALL + gpuport::MAPS + (16 << 20),
         pages: gpuipc::PAGES, all: 6, person: 4, each: 2 },
 ];
 const GPU: usize = 1;
 /// No worker is started with less memory than this free.
 const FREE_MIN: u64 = 64 << 20;
+/// The most memory for whole pictures that a GPU worker has with its program, of the machine's (this part of it), and in all.
+const MORE_PART: u64 = 16;
+const MORE_ALL: u64 = 64 << 20;
 /// How long a worker may take to notice that its program is gone, before it is ended.
 const LEAVE_MS: u64 = 2000;
 
 /// `gone`: when its program was first seen to be done with it (ms, 0: it is not).
-struct Worker { kind: usize, pid: u32, of: u32, uid: u32, chan: u32, mem: u32, gone: u64 }
+struct Worker { kind: usize, pid: u32, of: u32, uid: u32, chan: u32, mem: u32, gone: u64, more: Vec<More> }
+/// Memory for whole pictures between a worker and its program. `held`: the kernel holds it, for the two do not both have it yet.
+struct More { id: u32, pages: u64, held: bool }
 /// Only the kernel task touches it.
 static WORKERS: crate::klock::Mutex<Vec<Worker>> = crate::klock::Mutex::new(Vec::new());
 
 /// Whether there is a helper of this number.
-pub fn known(kind: u64) -> bool { (sysabi::HELPER_PDF..=sysabi::HELPER_GPU).contains(&kind) }
+pub fn known(kind: u64) -> bool { (sysabi::HELPER_PDF..=sysabi::HELPER_MORE).contains(&kind) }
 
-/// `helper_open(kind)` for the process `of`: its handle, and the number of the shared memory. On the kernel task.
-pub fn open(kind: u64, of: u32, uid: u32) -> Result<(u32, u32), Errno> {
+/// `helper_open(kind, with)` for the process `of`: its handle, and the number of the shared memory. On the kernel task.
+pub fn open(kind: u64, with: u64, of: u32, uid: u32) -> Result<(u32, u32), Errno> {
     tidy();
     if !known(kind) { return Err(Errno::Inval); }
+    if kind == sysabi::HELPER_MORE { return more(with as u32, with >> 32, of, uid).map(|id| (id, 0)); }
     let nr = (kind - sysabi::HELPER_PDF) as usize;
     let k = &KINDS[nr];
     // Of the system's own only the printer daemon has documents to draw.
@@ -76,7 +82,7 @@ pub fn open(kind: u64, of: u32, uid: u32) -> Result<(u32, u32), Errno> {
     let line = if nr == GPU { gpuport::claim(pid) } else { (0, 0) };
     match connect(k, of, uid, pid, heap, line) {
         Ok((h, chan, mem)) => {
-            WORKERS.lock().push(Worker { kind: nr, pid, of, uid, chan, mem, gone: 0 });
+            WORKERS.lock().push(Worker { kind: nr, pid, of, uid, chan, mem, gone: 0, more: Vec::new() });
             proc::release(pid);
             if crate::TEST_SERIAL {
                 let at = if nr != GPU { "" } else if line.0 != 0 { ", with a place on the GPU" } else { ", without a GPU" };
@@ -101,13 +107,45 @@ fn connect(k: &Kind, of: u32, uid: u32, pid: u32, heap: u64, line: (u32, u32)) -
     Ok((mine, id, mem))
 }
 
+/// Memory of so many pages for whole pictures, between the process `of` and the GPU worker at the other end of its handle `h`. Both can map it
+/// by its number; it goes when both have let go of it, or the worker has ended before.
+fn more(h: u32, pages: u64, of: u32, uid: u32) -> Result<u32, Errno> {
+    const { assert!(gpuipc::LENT_BYTES as u64 == sysabi::HELPER_PAGES * 4096 && sysabi::HELPER_PAGES * 4096 <= MORE_ALL) };
+    if pages == 0 || pages > sysabi::HELPER_PAGES { return Err(Errno::Inval); }
+    let chan = chan::chan_of(of, h).ok_or(Errno::Inval)?;
+    let (used, total) = paging::ram_frames();
+    // (As in `tidy`: the list is taken out meanwhile.)
+    let mut all = core::mem::take(&mut *WORKERS.lock());
+    let r = (|| {
+        let w = all.iter_mut().find(|w| w.chan == chan && w.of == of && w.kind == GPU).ok_or(Errno::Inval)?;
+        // (What nobody has mapped by now, because the worker would not take it, say, is not wanted any more.)
+        for m in w.more.iter_mut().filter(|m| m.held && shm::holders(m.id) == 1) { shm::detach(m.id); m.held = false; }
+        handed(&mut w.more);
+        let there: u64 = w.more.iter().map(|m| m.pages).sum();
+        if w.more.len() >= gpuipc::LENT || there + pages > (MORE_ALL / 4096).min(total / MORE_PART / 4096) { return Err(Errno::Again); }
+        if total.saturating_sub(used) < FREE_MIN + pages * 4096 { return Err(Errno::NoMem); }
+        w.more.try_reserve(1).map_err(|_| Errno::NoMem)?;
+        let id = shm::between(uid, of, w.pid, pages)?;
+        w.more.push(More { id, pages, held: true });
+        Ok(id)
+    })();
+    *WORKERS.lock() = all;
+    r
+}
+/// Lets go of memory for pictures that both have mapped, and forgets what is gone. (Whoever has it mapped keeps it.)
+fn handed(more: &mut Vec<More>) {
+    for m in more.iter_mut().filter(|m| m.held && shm::holders(m.id) > 2) { shm::detach(m.id); m.held = false; }
+    more.retain(|m| m.held || shm::there(m.id));
+}
+
 /// Forgets the workers that have ended.
 fn tidy() {
     // (Nothing else is locked under this lock: only the kernel task comes here, so the list is taken out meanwhile.)
     let all = core::mem::take(&mut *WORKERS.lock());
-    let (there, gone): (Vec<Worker>, Vec<Worker>) = all.into_iter().partition(|w| proc::alive(w.pid));
+    let (mut there, gone): (Vec<Worker>, Vec<Worker>) = all.into_iter().partition(|w| proc::alive(w.pid));
+    for w in &mut there { handed(&mut w.more); }
     *WORKERS.lock() = there;
-    for w in gone { shm::detach(w.mem); }
+    for w in gone { shm::detach(w.mem); for m in w.more.iter().filter(|m| m.held) { shm::detach(m.id); } }
     gpuport::tidy();
 }
 

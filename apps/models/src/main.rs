@@ -247,14 +247,12 @@ impl Models {
                 self.pace = Pace::new(if on_gpu { 1 } else { 4 }, false);
                 self.fit();
             }
-            Said::Data(r, b) => {
+            Said::Frame(r, f) => {
                 let Some(s) = self.card.as_mut().and_then(|c| c.shot.take_if(|s| s.comes == r)) else { return };
                 self.lost = 0;
                 let ms = self.now - s.since;
                 if s.fits == self.size && self.model.is_some() {
-                    let px: Vec<u32> = b.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], 0])).collect();
-                    let px = if s.size == self.size { px } else { grown(&px, s.size, self.size) };
-                    ui.fine_image(PICTURE, self.size.0 as usize, self.size.1 as usize, px);
+                    if s.size == self.size { ui.set_frame(PICTURE, f); } else { ui.fine_image(PICTURE, self.size.0 as usize, self.size.1 as usize, grown(&f.pixels(), s.size, self.size)); }
                 }
                 self.pace.drawn(s.detail, ms, s.of == (self.view, self.colors) && s.fits == self.size);
                 match s.detail {
@@ -275,7 +273,7 @@ impl Models {
                 (self.card, self.again, self.lost) = (None, self.now + AGAIN_MS, self.lost + 1);
                 if self.lost >= TRIES { self.stop(ui); }
             }
-            Said::Done(_) => {}
+            _ => {}
         }
     }
     fn stop(&mut self, ui: &mut Ui) {

@@ -22,7 +22,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
-| (the commit with this line) | Small windows, empty pages (claude) | DESIGN.md, "Prism": `chrome::miniature`, `chrome::nothing`, `Canvas::picture`; `NotesState::unread`; `icons::{bell, pulse, windows}`; tests `a_small_picture_leaves_nothing_out`, `what_cannot_be_read_is_not_printed`; previews `words` (`tasks-*`, `words-notices*`) |
+| (the commit with this line) | Whole pictures at once (claude) | AGX.md, "Programs compute and draw on the GPU": `HELPER_MORE` in `kernel/src/helperport.rs`, `LEND` and `SHOW` in `abi/gpuipc.rs`, `Queue::frame` in `appkit/src/gpu.rs`, `Ui::set_frame` in `appkit/src/picture.rs`; `shown` in `gputest`; Models uses it |
+| `e42f21a` | Small windows, empty pages (claude) | DESIGN.md, "Prism": `chrome::miniature`, `chrome::nothing`, `Canvas::picture`; `NotesState::unread`; `icons::{bell, pulse, windows}`; tests `a_small_picture_leaves_nothing_out`, `what_cannot_be_read_is_not_printed`; previews `words` (`tasks-*`, `words-notices*`) |
 | `1234f78` | Copies between images, counts out of a buffer (claude) | AGX.md, "Pipelines, groups and passes": `Worker::copy`, `Draw::counts`, `run_counted` in `gfx/src/agx/compute/draw.rs`; `COPY` and `RUN_COUNTED` in `abi/gpuipc.rs`; `Queue::copy` in the SDK; rules `copies` and `counted`, `handed` in `gputest` |
 | `b75c5a2` | Images of floats (claude) | AGX.md, "Pipelines, groups and passes": `Format::Rgba16F`, `gfx/src/agx/halves.rs`, `Canvas::halves` in `gfx/src/agx/pipeline/draw.rs`, `HOLDS` in `gfx/src/agx/venus/device/draw.rs`, `HALVES` in `abi/gpuipc.rs`; jobs `bright*` and `halves`, rules `floating`, `gputest` |
 | `83ad92c` | Backups in Settings (claude) | KERNEL.md, "Settings > Backups"; `gfx/src/backups.rs` (layout, words), `gfx/src/desktop/backups.rs` (what is done), `backup_state` and `backup_on` in `aush/src/backup.rs`; `wire::Secret`, `wire::wipe` |
@@ -186,8 +187,8 @@ Graphics, in the order in which one thing needs the other:
    Venus (`gfx/src/agx/venus.rs`), no port of Mesa. Programs compute and draw through
    it: `gpud`, one for each program, with the display driver as its way to
    the host ([ADR 0015](adr/0015-programs-and-the-gpu.md), suite `gpu-vulkan`).
-   Two apps do, with the SDK alone: Fractals and Models. Next: pictures that reach
-   the desktop without a copy through the program.
+   Two apps do, with the SDK alone: Fractals and Models. Their pictures come in one piece
+   (`Queue::frame`). Next: the desktop's own drawing through a pipeline.
 3. Connect native surfaces to the desktop through a lifecycle-aware IPC
    protocol. Test resizing, rotation, hotplug, suspend and protected screens.
    Preserve fallback when the backend or device is unavailable.

@@ -762,7 +762,7 @@ What holds:
 - Memory, objects and the length of a message are limited for each `Device`. New buffers are cleared before anybody sees them.
 - Everything a caller holds is counted; the device lets go of it when nobody holds it any more, never while work runs.
 - Images are in memory of the device's own where it has such, and are cleared before anybody sees them; pixels go through a kept
-  buffer of up to 4 MiB. Pipelines that draw pass the checks of `RenderPipeline::new` first, passes those of `Device::pass`: formats, sizes, ranges,
+  buffer of up to 8 MiB (4 MiB where there is no room for that). Pipelines that draw pass the checks of `RenderPipeline::new` first, passes those of `Device::pass`: formats, sizes, ranges,
   and that no image is used in two ways. The device then does a pass as one render pass, or as several with barriers between
   them where a draw reads what one before it wrote, or where the encoding of colours changes.
 - An answer that is missing, garbled or says `VK_ERROR_DEVICE_LOST` makes the device *lost*: every call after that returns
@@ -789,7 +789,8 @@ The way from a program to the device ([ADR 0015](adr/0015-programs-and-the-gpu.m
 ```
  program ── abi/gpuipc.rs ──> gpud (one for each program) ── abi/gpubox.rs ──> virtio-gpu (driver) ──> host: a process for each context
             channel, 1 MiB      checks shaders, holds          box: one message      SUBMIT_3D, blobs,
-            shared memory       buffers, writes Vulkan calls   at a time             contexts; no data
+            shared memory,      buffers, writes Vulkan calls   at a time             contexts; no data
+            more for pictures
                                 └───────────── window: 64 MiB of the device's memory ─────────────────> the GPU
 ```
 
@@ -804,6 +805,14 @@ The way from a program to the device ([ADR 0015](adr/0015-programs-and-the-gpu.m
 | `kernel/src/gpuport.rs` | Gives out the driver's four places; knows of no message. |
 | `userland/src/bin/virtio-gpu/vulkan.rs` | A context for each worker, its device memory in its window, its messages on descriptors apart from the display's. |
 
+A finished picture goes to the program at once. The program has the kernel make more memory between itself and its worker
+(`helper_open(HELPER_MORE)`), lends it to the worker by its number (`LEND`), and the worker writes the picture there (`SHOW`). The app then
+draws from that memory straight into its window: `Queue::frame` gives a `Frame`, `Ui::set_frame` shows it. For 1920 x 1080 that is one request
+and one submission to the GPU instead of eight, and two copies less. `Queue` keeps at most three such pieces and writes into one again when no
+`Frame` looks at it any more. The worker only writes there and depends on nothing in it, so a program that changes it meanwhile harms only its own
+picture. A worker has at most four pieces, of 32 MiB each, 64 MiB together and a sixteenth of the machine's memory; where there is none to be had, the picture comes in
+pieces through the first memory, and the app sees no difference.
+
 Limits: 48 MiB of buffers and 96 MiB of images in a program's worker (3/8 and 1/4 of its heap without a GPU, so 24 and 16 MiB on a small computer), 256 things, 256 KiB a message and so a
 shader, 5 s for one piece of work on a device and 2^30 steps on the processor. Two workers a program, four a person, six in all, four
 of them on the GPU; whoever comes later computes on the processor.
@@ -816,4 +825,4 @@ Where a device differs from the processor: an index beyond the vertices gives a 
 that never ends loses the device, not only the pass; edges and mixed colours may differ in the last bit; and shaders for corners or
 pixels that write need `fragmentStoresAndAtomics` (they are refused as unsupported without it).
 
-Open: pictures that go to the desktop without passing through the program's memory, and the desktop's own drawing through a pipeline.
+Open: pictures that the display takes straight from the device's memory, without the processor, and the desktop's own drawing through a pipeline.

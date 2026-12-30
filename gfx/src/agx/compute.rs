@@ -112,9 +112,13 @@ impl<H: Host> Worker<H> {
 
     fn room(&mut self) -> Result<(), Error> { if self.things.len() >= self.limits.objects { Err(Error::Limit) } else { Ok(()) } }
     fn keep(&mut self, t: Thing) -> Result<u32, Error> {
-        // A number is never given twice.
+        let nr = self.number()?;
+        self.things.insert(nr, t);
+        Ok(nr)
+    }
+    /// A number for something: none is given twice.
+    pub(crate) fn number(&mut self) -> Result<u32, Error> {
         self.last = self.last.checked_add(1).ok_or(Error::Limit)?;
-        self.things.insert(self.last, t);
         Ok(self.last)
     }
     fn a_buffer(&self, id: u32) -> Result<&Buffer, Error> { match self.things.get(&id) { Some(Thing::Buffer(b)) => Ok(b), _ => Err(Error::Unknown) } }

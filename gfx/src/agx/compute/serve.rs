@@ -13,6 +13,12 @@ pub trait Shared {
     /// The first `n` bytes; `n` is within bounds.
     fn take(&self, n: usize) -> Vec<u8>;
     fn give(&mut self, b: &[u8]);
+    /// More memory for whole pictures, `bytes` long: what the kernel calls `nr` is `id` from now on. False: it cannot be had.
+    fn lend(&mut self, _id: u32, _nr: u32, _bytes: usize) -> bool { false }
+    /// That memory, only to write into.
+    fn lent(&mut self, _id: u32) -> Option<&mut [u8]> { None }
+    /// Lets go of it. False: there is none of this number.
+    fn unlend(&mut self, _id: u32) -> bool { false }
 }
 fn taken(m: &impl Shared, n: u32) -> Result<Vec<u8>, Error> { let n = n as usize; if n <= ipc::DATA_BYTES { Ok(m.take(n)) } else { Err(Error::Range) } }
 
@@ -38,7 +44,7 @@ fn done<H: Host>(w: &mut Worker<H>, q: &Ask, more: &[u8], m: &mut impl Shared) -
     match q.op {
         ipc::ABOUT => Ok((if w.device().is_some() { ipc::ON_DEVICE } else { ipc::ON_PROCESSOR }, u32::try_from(if q.a == ipc::OF_IMAGES { w.limits().images } else { w.limits().bytes }).unwrap_or(u32::MAX))),
         ipc::BUFFER => w.buffer(q.a.into(), match q.b { ipc::UNIFORM => Use::Uniform, ipc::STORAGE => Use::Storage, ipc::VERTEX => Use::Vertex, ipc::INDEX => Use::Index, _ => return Err(Error::Unknown) }).map(id),
-        ipc::DROP => w.drop(q.a).map(|()| (0, 0)),
+        ipc::DROP => if m.unlend(q.a) { Ok((0, 0)) } else { w.drop(q.a).map(|()| (0, 0)) },
         ipc::WRITE => { let d = taken(m, q.c)?; w.write(q.a, q.b.into(), &d).map(|()| (0, 0)) }
         ipc::READ => {
             if q.c as usize > ipc::DATA_BYTES { return Err(Error::Range); }
@@ -63,8 +69,18 @@ fn done<H: Host>(w: &mut Worker<H>, q: &Ask, more: &[u8], m: &mut impl Shared) -
             };
             match holds { Holds::Color(f) if q.d > 1 => w.texture(q.a, q.b, f, q.d), _ if q.d > 1 => Err(Error::Unknown), _ => w.image(q.a, q.b, holds) }.map(id)
         }
-        ipc::UPLOAD => { let (part, n) = part(q, w.pixel(q.a)?)?; let d = taken(m, n)?; w.upload_level(q.a, q.d, part, &d).map(|()| (0, 0)) }
-        ipc::DOWNLOAD => { let (part, n) = part(q, w.pixel(q.a)?)?; let mut d = alloc::vec![0; n as usize]; w.download_level(q.a, q.d, part, &mut d)?; m.give(&d); Ok((0, 0)) }
+        ipc::UPLOAD => { let (part, n) = part(q, w.pixel(q.a)?, ipc::DATA_BYTES)?; let d = taken(m, n)?; w.upload_level(q.a, q.d, part, &d).map(|()| (0, 0)) }
+        ipc::DOWNLOAD => { let (part, n) = part(q, w.pixel(q.a)?, ipc::DATA_BYTES)?; let mut d = alloc::vec![0; n as usize]; w.download_level(q.a, q.d, part, &mut d)?; m.give(&d); Ok((0, 0)) }
+        ipc::LEND => {
+            let bytes = Some(q.b as usize).filter(|n| (1..=ipc::LENT_BYTES).contains(n)).ok_or(Error::Range)?;
+            let nr = w.number()?;
+            if m.lend(nr, q.a, bytes) { Ok((nr, 0)) } else { Err(Error::Limit) }
+        }
+        ipc::SHOW => {
+            let (part, n) = part(q, w.pixel(q.a)?, ipc::LENT_BYTES)?;
+            let to = m.lent(q.d).ok_or(Error::Unknown)?.get_mut(..n as usize).ok_or(Error::Range)?;
+            w.download_level(q.a, 0, part, to).map(|()| (0, 0))
+        }
         ipc::RENDER => {
             let (vertex, both) = (q.a as usize, q.a.checked_add(q.b).ok_or(Error::Range)?);
             let d = taken(m, both.checked_add(q.c).ok_or(Error::Range)?)?;
@@ -87,9 +103,9 @@ fn done<H: Host>(w: &mut Worker<H>, q: &Ask, more: &[u8], m: &mut impl Shared) -
         _ => Err(Error::Unknown),
     }
 }
-/// The part of an image a request is about, and its bytes, `pixel` for each: no more than the shared memory has.
-fn part(q: &Ask, pixel: usize) -> Result<(Area, u32), Error> {
+/// The part of an image a request is about, and its bytes, `pixel` for each: no more than `most`.
+fn part(q: &Ask, pixel: usize, most: usize) -> Result<(Area, u32), Error> {
     let (x, y, w, h) = (q.b & 0xFFFF, q.b >> 16, q.c & 0xFFFF, q.c >> 16);
-    let n = (w * h).checked_mul(pixel as u32).filter(|n| *n as usize <= ipc::DATA_BYTES).ok_or(Error::Range)?;
+    let n = (w * h).checked_mul(pixel as u32).filter(|n| *n as usize <= most).ok_or(Error::Range)?;
     Ok((Area::new(x as usize, y as usize, w as usize, h as usize).map_err(|_| Error::Range)?, n))
 }
