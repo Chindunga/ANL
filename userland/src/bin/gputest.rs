@@ -357,10 +357,11 @@ fn handed(g: &mut Gpu) -> Result<bool, Error> {
     let group = g.group(count, &[(0, 0, asked), (0, 1, counts)])?;
     g.run(group, &[], [1, 1, 1])?;
     let area = Area::new(0, 0, WIDE as usize, HIGH as usize).map_err(|_| Error::Wrong)?;
-    let draw = compute::Draw { pipeline: p.0, group: None, push: 1u32.to_le_bytes().into(), vertices: alloc::vec![(b.0, 0)], indices: None, range: 0..0, copies: 0..0, base_vertex: 0, viewport: Viewport::whole(WIDE, HIGH), scissor: None, mark: 0, counts: Some((counts.0, 0)) };
+    let draw = compute::Draw { pipeline: p.0, group: None, push: 1u32.to_le_bytes().into(), vertices: alloc::vec![(b.0, 0)], indices: None, range: 0..0, copies: 0..0, base_vertex: 0, viewport: Viewport::whole(WIDE, HIGH), scissor: None, mark: 0, counts: Some((counts.0, 0, 2)) };
     let mut pass = compute::Pass { target: 0, depth_image: None, area, color: Load::Clear([0.0, 0.0, 0.0, 1.0]), space: ColorSpace::Encoded, others: Vec::new(), depth: Load::Keep, stencil: Load::Keep, draws: alloc::vec![draw] };
     let (first, second, t) = (g.image(WIDE, HIGH, RGBA)?, g.image(WIDE, HIGH, RGBA)?, g.texture(WIDE * 2, HIGH * 2, RGBA, 3)?);
     pass.target = first.0;
+    // (Two draws are asked for: the shader's, and behind it one that has no corners.)
     g.pass(&wire::pass(&pass))?;
     // The same, said here.
     (pass.target, pass.draws[0].range, pass.draws[0].copies, pass.draws[0].counts) = (second.0, 0..6, 0..1, None);
@@ -373,7 +374,7 @@ fn handed(g: &mut Gpu) -> Result<bool, Error> {
     g.download(second, (0, 0), (WIDE, HIGH), &mut all[0])?;
     let mut good = some && all[0] == all[1] && g.copy((t, 2), (0, 0), (WIDE, HIGH), (second, 0), (0, 0)) == Err(Error::Wrong);
     g.write(counts, 0, &words(&[600]))?;
-    pass.draws[0].counts = Some((counts.0, 0));
+    pass.draws[0].counts = Some((counts.0, 0, 1));
     good &= g.pass(&wire::pass(&pass)) == Err(Error::Wrong) && g.run_counted(group, &[], counts, 20).is_ok() && g.run_counted(group, &[], counts, 24) == Err(Error::Wrong);
     for i in [first, second, t] { g.drop_image(i)?; }
     for b in [b, asked, counts] { g.drop_buffer(b)?; }

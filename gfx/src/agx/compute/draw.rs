@@ -21,7 +21,8 @@ pub struct Draw {
     pub viewport: Viewport, pub scissor: Option<Area>, pub mark: u8,
     /// Where `range`, `copies` and `base_vertex` are instead: from this byte of a storage buffer on, in the words that Vulkan has for this. How many
     /// indices, how many copies, the first index, what is added to each, the first copy; without indices how many vertices, copies, the first of each.
-    pub counts: Option<(u32, u32)>,
+    /// Last, for how many draws, one after the other, which are alike in everything else.
+    pub counts: Option<(u32, u32, u32)>,
 }
 impl Draw {
     fn counted(&mut self, w: &[u32]) -> Result<(), Error> {
@@ -266,15 +267,21 @@ impl<H: Host> Worker<H> {
     /// a device is only given what is within the buffers of the draw.
     pub fn pass(&mut self, pass: &Pass) -> Result<(), Error> {
         if pass.draws.iter().all(|d| d.counts.is_none()) { return self.pass_of(pass); }
-        let mut pass = pass.clone();
-        for d in &mut pass.draws {
-            let Some((b, at)) = d.counts.take() else { continue };
+        let mut draws: Vec<Draw> = Vec::new();
+        for d in &pass.draws {
+            let Some((b, at, many)) = d.counts else { draws.push(d.clone()); continue };
+            // (What is refused below anyway is not written down so many times before.)
+            let much = draws.len() + many as usize > pipeline::MAX_DRAWS || d.push.len() > shader::MAX_PUSH as usize || d.vertices.len() > shader::MAX_LOCATIONS as usize;
+            if much { return Err(Error::Range); }
             let words = if d.indices.is_some() { 5 } else { 4 };
-            let mut w = [0; 5];
-            self.counts(b, at, &mut w[..words])?;
-            d.counted(&w[..words])?;
+            let mut all = alloc::vec![0; many as usize * words];
+            self.counts(b, at, &mut all)?;
+            let one = Draw { counts: None, ..d.clone() };
+            // Of no draws one of nothing is left, which is checked like others.
+            if many == 0 { draws.push(Draw { range: 0..0, copies: 0..0, ..one.clone() }); }
+            for w in all.chunks_exact(words) { let mut d = one.clone(); d.counted(w)?; draws.push(d); }
         }
-        self.pass_of(&pass)
+        self.pass_of(&Pass { draws, ..pass.clone() })
     }
     fn pass_of(&mut self, pass: &Pass) -> Result<(), Error> {
         let (target, depth) = (self.an_image(pass.target)?.clone(), pass.depth_image.map(|d| self.an_image(d).cloned()).transpose()?);

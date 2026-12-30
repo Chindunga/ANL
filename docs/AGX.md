@@ -690,6 +690,8 @@ says) and every invocation 2^22 of them.
   has for it (`VkDrawIndirectCommand` and the others). They are read before the pass begins, checked like any other numbers and then said in the draw. A
   device never takes them from the buffer itself: with `vkCmdDrawIndirect` a wrong number could name an index beyond its buffer, which Vulkan does not
   define unless `robustBufferAccess2` is there. It costs reading twenty bytes, and what a shader writes there during the pass counts for the next one.
+  One draw may stand for many (what Vulkan calls `multiDrawIndirect`): their words follow each other, at most 4096 draws in a pass, and one without
+  corners or copies draws nothing. So a shader that looks which of many things are in sight writes a zero for the others.
 - **Slopes** say how a value changes from one pixel to the next: a line can be as wide far away as it is near. The pixels of such a shader
   are drawn four at a time, two next to two from an even place on, as Vulkan has it; those of the four that are not drawn run for the others to
   compare with, and neither write to memory nor count. All slopes are the finest there are: from the pixel beside, and from the one above or below.
@@ -737,7 +739,7 @@ and the fuzz target `spirv` change words of these shaders and run what still pas
 
 ### What is open here
 
-- Samples that a shader reads, or that are kept between passes. A pass that takes many draws from one buffer (`multiDrawIndirect`).
+- Samples that a shader reads, or that are kept between passes.
 - Speed. The interpreter is for comparing and for small pictures; the desktop's own drawing does not go through it.
 
 ## A Vulkan device behind messages (Venus) · 2026-12-29
@@ -808,7 +810,7 @@ The way from a program to the device ([ADR 0015](adr/0015-programs-and-the-gpu.m
 A finished picture goes to the program at once. The program has the kernel make more memory between itself and its worker
 (`helper_open(HELPER_MORE)`), lends it to the worker by its number (`LEND`), and the worker writes the picture there (`SHOW`). The app then
 draws from that memory straight into its window: `Queue::frame` gives a `Frame`, `Ui::set_frame` shows it. For 1920 x 1080 that is one request
-and one submission to the GPU instead of eight, and two copies less. `Queue` keeps at most three such pieces and writes into one again when no
+and one submission to the GPU instead of eight, and two copies less: `gputest` measured 30 ms at once and 110 ms in pieces (once, in QEMU with lavapipe on the host). `Queue` keeps at most three such pieces and writes into one again when no
 `Frame` looks at it any more. The worker only writes there and depends on nothing in it, so a program that changes it meanwhile harms only its own
 picture. A worker has at most four pieces, of 32 MiB each, 64 MiB together and a sixteenth of the machine's memory; where there is none to be had, the picture comes in
 pieces through the first memory, and the app sees no difference.

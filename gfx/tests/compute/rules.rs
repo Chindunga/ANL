@@ -501,7 +501,8 @@ fn counted<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
     let t = w.image(SIZE.0, SIZE.1, RGBA)?;
     let p = pipeline(w, "plain.frag.o", drawing(None, Format::Rgba8, ColorSpace::Encoded))?;
     // (What is said in the draw itself does not count then.)
-    let of = |counts, indices| Draw { counts: Some(counts), indices, range: 3..99, copies: 7..9, base_vertex: -5, ..draw(p, None, words(&[1]), corners) };
+    let many = |(b, at): (u32, u32), draws, indices| Draw { counts: Some((b, at, draws)), indices, range: 3..99, copies: 7..9, base_vertex: -5, ..draw(p, None, words(&[1]), corners) };
+    let of = |counts, indices| many(counts, 1, indices);
     let seen = |w: &mut Worker<H>, draws: Vec<Draw>| -> Result<[[u8; 4]; 3], Error> {
         w.pass(&pass(t, None, BLACK, draws))?;
         let got = pixels(w, t, SIZE)?;
@@ -524,6 +525,17 @@ fn counted<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
     let indexed = Some((order, 0, aurora_gfx::agx::pipeline::IndexFormat::U16));
     s.is("the third by its indices", seen(w, vec![of((some, 4), indexed)])?, [none, none, blue]);
     s.is("the second, and the first as always", seen(w, vec![of((some, 24), indexed), draw(p, None, words(&[1]), corners)])?, [red, green, none]);
+    // Several draws, one after the other: what comes later is above, and one of nothing is none.
+    let several = filled(w, &words(&[6, 1, 0, 0, 6, 1, 12, 0, 0, 1, 0, 0, 6, 0, 6, 0, 6, 1, 6, 0]), Use::Storage)?;
+    s.is("two of the draws", seen(w, vec![many((several, 0), 2, None)])?, [red, none, blue]);
+    s.is("all but the last", seen(w, vec![many((several, 0), 4, None)])?, [red, none, blue]);
+    s.is("all, and others around them", seen(w, vec![many((several, 64), 1, None), many((several, 0), 3, None)])?, [red, green, blue]);
+    s.is("none", seen(w, vec![many((several, 0), 0, None)])?, [none; 3]);
+    let threes = filled(w, &words(&[6, 1, 6, 0, 0, 6, 1, 0, 6, 0, 6, 1, 0, 12, 0]), Use::Storage)?;
+    s.is("by indices", (seen(w, vec![many((threes, 0), 2, indexed)])?, seen(w, vec![many((threes, 20), 2, indexed)])?), ([none, green, none], [none, green, blue]));
+    s.is("more than the buffer has", [6, 1 << 12, 1 << 30, u32::MAX].map(|n| seen(w, vec![many((several, 0), n, None)])), [Err(Error::Range); 4]);
+    s.is("more than a pass takes", { let one = draw(p, None, words(&[1]), corners); let mut all = vec![one; 4095]; all.push(many((several, 0), 2, None)); seen(w, all) }, Err(Error::Range));
+    s.is("none, of a pipeline that is none", seen(w, vec![Draw { pipeline: corners, ..many((several, 0), 0, None) }]), Err(Error::Unknown));
     s.is("no copy of it", seen(w, vec![of((some, 44), None)])?, [none; 3]);
     w.write(some, 0, &words(&[u32::MAX, 1, 2, 0, 6, u32::MAX, 0, 0, 0, 1 << 20, 1 << 20, 1 << 20]))?;
     for (what, counts, indices, want) in [

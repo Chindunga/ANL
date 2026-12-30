@@ -111,7 +111,7 @@ fn asked(mut f: From) {
                 let of = |b: u8| given.iter().rev().nth(b as usize % 16).copied().unwrap_or(b.into());
                 let draw = |f: &mut From| compute::Draw {
                     pipeline: of(f.byte()), group: Some(f.byte()).filter(|b| *b < 160).map(of), push: vec![f.byte(); [4, 16, 8, 0][f.byte() as usize % 4]], vertices: vec![(of(f.byte()), u32::from(f.byte()) & !3)],
-                    indices: Some(f.byte()).filter(|b| *b < 60).map(|b| (of(b), 0, IndexFormat::U16)), range: 0..f.byte().into(), copies: 0..1 + u32::from(f.byte() > 250), base_vertex: 0, viewport: viewport(f), scissor: None, mark: f.byte(), counts: Some(f.byte()).filter(|b| *b < 60).map(|b| (of(b), u32::from(b & 12))),
+                    indices: Some(f.byte()).filter(|b| *b < 60).map(|b| (of(b), 0, IndexFormat::U16)), range: 0..f.byte().into(), copies: 0..1 + u32::from(f.byte() > 250), base_vertex: 0, viewport: viewport(f), scissor: None, mark: f.byte(), counts: Some(f.byte()).filter(|b| *b < 60).map(|b| (of(b), u32::from(b & 12), [1, 1, 3, u32::MAX][b as usize / 15])),
                 };
                 let (target, depth_image) = (of(f.byte()), Some(f.byte()).filter(|b| *b > 100).map(of));
                 let area = Area::new(0, 0, 1 + f.byte() as usize % 32, 1 + f.byte() as usize % 32).unwrap();

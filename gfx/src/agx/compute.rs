@@ -213,9 +213,8 @@ impl<H: Host> Worker<H> {
     fn counts(&mut self, b: u32, at: u32, out: &mut [u32]) -> Result<(), Error> {
         let what = match self.a_buffer(b)? { Buffer::There(b) => b.what(), Buffer::Here(b) => b.what };
         if what != Use::Storage || !at.is_multiple_of(4) { return Err(Error::Range); }
-        let mut bytes = [0; 20];
-        let bytes = bytes.get_mut(..out.len() * 4).ok_or(Error::Range)?;
-        self.read(b, at.into(), bytes)?;
+        let mut bytes = alloc::vec![0; out.len() * 4];
+        self.read(b, at.into(), &mut bytes)?;
         for (w, b) in out.iter_mut().zip(bytes.as_chunks::<4>().0) { *w = u32::from_le_bytes(*b); }
         Ok(())
     }

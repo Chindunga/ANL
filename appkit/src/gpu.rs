@@ -92,8 +92,10 @@ pub struct Draw {
     pub mark: u8,
     /// How much to draw, if a shader says that: a [`Kind::Storage`] buffer and the byte from which on it says so, instead of `range`, `copies` and
     /// `base_vertex`. In words: how many corners, how many copies, the first corner, the first copy. With `indices`: how many of them, how many copies,
-    /// the first, what is added to each, the first copy. It counts what is there before the pass begins; what is beyond a buffer is [`Error::Wrong`].
-    pub counts: Option<(Buffer, u32)>,
+    /// the first, what is added to each, the first copy. The last number says for how many draws there are such words, one after the other: all are
+    /// drawn, alike in everything else, and one with no corners or no copies draws nothing. It counts what is there before the pass begins; what is
+    /// beyond a buffer, and more than 4096 draws in a pass, is [`Error::Wrong`].
+    pub counts: Option<(Buffer, u32, u32)>,
 }
 impl Draw {
     pub fn new(pipeline: Pipeline, viewport: Viewport, range: Range<u32>) -> Self {
@@ -585,7 +587,7 @@ fn known(p: &Pass, there: impl Fn(u32) -> Option<u32>) -> Option<compute::Pass> 
     let maybe = |n: Option<u32>| match n { None => Some(None), Some(n) => there(n).map(Some) };
     let draws = p.draws.iter().map(|d| Some(compute::Draw {
         pipeline: there(d.pipeline.0)?, group: maybe(d.group.map(|g| g.0))?, push: d.push.clone(), vertices: d.vertices.iter().map(|v| Some((there(v.0.0)?, v.1))).collect::<Option<_>>()?,
-        indices: match d.indices { None => None, Some((b, at, f)) => Some((there(b.0)?, at, f)) }, range: d.range.clone(), copies: d.copies.clone(), base_vertex: d.base_vertex, viewport: d.viewport, scissor: d.scissor, mark: d.mark, counts: match d.counts { None => None, Some((b, at)) => Some((there(b.0)?, at)) },
+        indices: match d.indices { None => None, Some((b, at, f)) => Some((there(b.0)?, at, f)) }, range: d.range.clone(), copies: d.copies.clone(), base_vertex: d.base_vertex, viewport: d.viewport, scissor: d.scissor, mark: d.mark, counts: match d.counts { None => None, Some((b, at, many)) => Some((there(b.0)?, at, many)) },
     })).collect::<Option<_>>()?;
     let others = p.others.iter().map(|o| Some(Other { image: there(o.image.0)?, color: o.color, space: o.space })).collect::<Option<_>>()?;
     Some(compute::Pass { target: there(p.target.0)?, depth_image: maybe(p.depth_image.map(|i| i.0))?, area: p.area, color: p.color, space: p.space, others, depth: p.depth, stencil: p.stencil, draws })

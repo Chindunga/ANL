@@ -122,7 +122,7 @@ pub fn pass(p: &Pass) -> Vec<u8> {
             match t.color { Load::Keep => o.u(0), Load::Clear(c) => { o.u(1); for v in c { o.f(v); } } }
         }
     }
-    if counted { for d in &p.draws { let (b, at) = d.counts.unwrap_or((0, 0)); o.u(b); o.u(at); } }
+    if counted { for d in &p.draws { let (b, at, many) = d.counts.unwrap_or((0, 0, 0)); o.u(b); o.u(at); o.u(many); } }
     o.0
 }
 /// (0 is the number of nothing.)
@@ -151,7 +151,7 @@ pub fn read_pass(b: &[u8]) -> Option<Pass> {
         for d in &mut draws { d.mark = i.byte()?; }
     }
     let others = if i.0.is_empty() { Vec::new() } else { i.list(3, |i| Some(Other { image: i.u()?, space: at(SPACES, i.u()?)?, color: color(i)? }))? };
-    if !i.0.is_empty() { for d in &mut draws { let (b, at) = (some(i.u()?), i.u()?); d.counts = b.map(|b| (b, at)); } }
+    if !i.0.is_empty() { for d in &mut draws { let (b, at, many) = (some(i.u()?), i.u()?, i.u()?); d.counts = b.map(|b| (b, at, many)); } }
     i.end(Pass { target, depth_image, area, color: first, space, others, depth, stencil, draws })
 }
 

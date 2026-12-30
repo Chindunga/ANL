@@ -35,7 +35,7 @@ fn pass(r: &mut Rng) -> Pass {
     let marks = if r.yes() { 255 } else { 0 };
     let draw = move |r: &mut Rng| Draw {
         pipeline: r.id(), group: r.maybe(Rng::id), push: r.list(40, |r| r.next() as u8), vertices: r.list(3, |r| (r.id(), r.next())), indices: r.maybe(|r| (r.id(), r.next(), r.of(&[IndexFormat::U16, IndexFormat::U32]))),
-        range: r.next()..r.next(), copies: r.next()..r.next(), base_vertex: r.next() as i32, viewport: Viewport { x: r.f(), y: r.f(), width: r.f(), height: r.f(), near: r.f(), far: r.f() }, scissor: r.maybe(Rng::area), mark: r.next() as u8 & marks, counts: if marks > 0 && r.next().is_multiple_of(4) { Some((r.id(), r.next())) } else { None },
+        range: r.next()..r.next(), copies: r.next()..r.next(), base_vertex: r.next() as i32, viewport: Viewport { x: r.f(), y: r.f(), width: r.f(), height: r.f(), near: r.f(), far: r.f() }, scissor: r.maybe(Rng::area), mark: r.next() as u8 & marks, counts: if marks > 0 && r.next().is_multiple_of(4) { Some((r.id(), r.next(), r.next())) } else { None },
     };
     let color = |r: &mut Rng| if r.yes() { Load::Clear([r.f(), r.f(), r.f(), r.f()]) } else { Load::Keep };
     let others = if r.yes() { r.list(4, |r| Other { image: r.id(), color: color(r), space: r.space() }) } else { vec![] };
