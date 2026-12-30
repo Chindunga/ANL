@@ -344,7 +344,7 @@ may add fields to these three, and an app written like that goes on compiling.
 The results are the same on a graphics card and on the processor but for the last bit at edges and in mixed colours. An index beyond the
 corners of its buffer refuses the pass on the processor; a graphics card takes zeros for that corner instead. The processor needs
 milliseconds where a card needs microseconds, so an app that has none (`Said::Ready`) draws small while something moves.
-[Models](../apps/models) shows how: `scene.rs` has the shaders and images, and `logic/src/pace.rs` chooses how finely to draw by how
+[Models](../apps/models) shows how: `scene.rs` has the shaders and images (the lines of its grid are as wide far away as near, by `fwidth`), and `logic/src/pace.rs` chooses how finely to draw by how
 long the last picture took.
 
 ## Drag and drop

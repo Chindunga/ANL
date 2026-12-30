@@ -14,6 +14,7 @@ use aurora_sdk::appkit::ui::{Action, Rect, Ui};
 use aurora_sdk::appkit::words::Words;
 use aurora_sdk::gpu::{self, Buffer, Gpu, Reading, Said, What};
 use aurora_sdk::{fs, log::Line, time, App, Cx};
+use models_logic::grid::Grid;
 use models_logic::pace::{grown, room, Detail, Pace};
 use models_logic::read::{known, size_text, Model, Reader, Why, TRIANGLE};
 use models_logic::view::{Side, View};
@@ -57,7 +58,9 @@ static TEXTS: Words = Words { languages: &["de", "fr", "ar", "he"], rows: &[
     &["Right side", "Rechts", "Côté droit", "الجانب الأيمن", "מימין"],
     &["Top", "Oben", "Dessus", "الأعلى", "מלמעלה"],
     &["Lay it down or stand it up", "Hinlegen oder aufstellen", "Coucher ou redresser", "وضعه أفقيًا أو رأسيًا", "להשכיב או להעמיד"],
-    &["{} triangles, {}", "{} Dreiecke, {}", "{} triangles, {}", "{} مثلثًا، {}", "{} משולשים, {}"],
+    &["Show or hide the grid", "Raster ein- oder ausblenden", "Afficher ou masquer la grille", "إظهار الشبكة أو إخفاؤها", "להציג או להסתיר את הרשת"],
+    &["{}, {} triangles", "{}, {} Dreiecke", "{}, {} triangles", "{}، {} مثلثًا", "{}, {} משולשים"],
+    &["{}, grid {}, {} triangles", "{}, Raster {}, {} Dreiecke", "{}, grille {}, {} triangles", "{}، شبكة {}، {} مثلثًا", "{}, רשת {}, {} משולשים"],
     &["Model {}", "Modell {}", "Modèle {}", "المجسم {}", "המודל {}"],
     &["Opening… {} %", "Wird geöffnet … {} %", "Ouverture… {} %", "جارٍ الفتح… {} ٪", "פתיחה… {} %"],
     &["{} cannot be opened: {}", "{} lässt sich nicht öffnen: {}", "Impossible d’ouvrir {} : {}", "تعذر فتح {}: {}", "לא ניתן לפתוח את {}: {}"],
@@ -88,8 +91,8 @@ struct Models {
     card: Option<Card>, again: u64, lost: u32,
     loading: Option<Loading>, model: Option<Model>, path: String,
     view: View, pace: Pace, colors: Colors,
-    /// Pixels of the picture on the screen.
-    size: (u32, u32),
+    /// Pixels of the picture on the screen, and how many of them a point is wide.
+    size: (u32, u32), scale: f32,
     moves: bool, held: Option<(i32, i32)>, now: u64, top: i32, piece: Vec<u8>, said: bool, moving: bool,
 }
 
@@ -140,7 +143,7 @@ impl Models {
                 say(&format!("a model of {} triangles read in {} ms", m.triangles(), self.now - l.since));
                 let _ = cx.set_title(base(&l.path));
                 let _ = cx.set_document(&l.path);
-                self.view = View::whole(m.z_up);
+                self.view = View { grid: self.view.grid, ..View::whole(m.z_up) };
                 self.path = l.path;
                 self.show(cx.ui, m);
             }
@@ -169,16 +172,25 @@ impl Models {
         self.refuse(ui, &path, "too large");
     }
     fn show(&mut self, ui: &mut Ui, m: Model) {
-        let l = ui.language();
-        let t = ui.tf("{} triangles, {}", &[&l.int(m.triangles() as i64), &size_text(m.size, |v, places| l.fixed(v, places))]);
-        ui.set_text(NOTE, &t);
         let about = ui.tf("Model {}", &[&base(&self.path)]);
         ui.set_about(PICTURE, &about);
         self.model = Some(m);
+        self.note(ui);
         self.said = false;
         if let Some(c) = &mut self.card { c.sent = None; }
         self.pace.change(self.now, false);
         self.enable(ui);
+    }
+    /// How large the model is, how wide the squares of the grid are, and of how many triangles it is.
+    fn note(&self, ui: &mut Ui) {
+        let Some(m) = &self.model else { return };
+        let l = ui.language();
+        let (size, count) = (size_text(m.size, |v, places| l.fixed(v, places)), l.int(m.triangles() as i64));
+        let t = match Grid::below(m, self.view.z_up).side.filter(|_| self.view.grid) {
+            Some((v, places)) => ui.tf("{}, grid {}, {} triangles", &[&size, &l.fixed(v, places), &count]),
+            None => ui.tf("{}, {} triangles", &[&size, &count]),
+        };
+        ui.set_text(NOTE, &t);
     }
     fn enable(&self, ui: &mut Ui) { for id in [HAND, SMALLER, LARGER, WHOLE] { ui.set_enabled(id, self.model.is_some()); } }
 
@@ -193,6 +205,7 @@ impl Models {
         let Some(c) = self.card.as_mut().filter(|c| c.on_card.is_some()) else { return };
         let (n, smooth) = room(self.size, c.gpu.images());
         c.scene.fit(&mut c.gpu, models_logic::pace::coarse(self.size, n));
+        c.scene.point = c.scene.finest.0 as f32 / self.size.0.max(1) as f32 * self.scale;
         self.pace.smooth = smooth;
         self.pace.change(self.now, false);
     }
@@ -220,7 +233,8 @@ impl Models {
             *sent += n;
         }
         let Some(detail) = self.pace.next(self.now) else { return };
-        if let Some((comes, size)) = c.scene.draw(&mut c.gpu, &self.view, detail, &self.colors) {
+        let grid = self.view.grid.then(|| Grid::below(m, self.view.z_up));
+        if let Some((comes, size)) = c.scene.draw(&mut c.gpu, &self.view, detail, &self.colors, grid.as_ref()) {
             c.shot = Some(Shot { comes, detail, size, of: (self.view, self.colors), fits: self.size, since: self.now });
         }
     }
@@ -294,7 +308,8 @@ impl Models {
             (1, 3) => self.from(cx.ui, Side::Corner),
             (1, 5) => self.zoom(cx.ui, PRESS, self.middle()),
             (1, 6) => self.zoom(cx.ui, 1.0 / PRESS, self.middle()),
-            (1, 8) => { let v = View { z_up: !self.view.z_up, ..self.view }; self.look(cx.ui, v); }
+            (1, 8) => { let v = View { z_up: !self.view.z_up, ..self.view }; self.look(cx.ui, v); self.note(cx.ui); }
+            (1, 9) => { let v = View { grid: !self.view.grid, ..self.view }; self.look(cx.ui, v); self.note(cx.ui); }
             _ => {}
         }
     }
@@ -309,7 +324,7 @@ impl App for Models {
     fn build(&mut self, ui: &mut Ui) {
         self.top = ui.app_menus(MENUS, Vec::from([
             ui.menu("File", &["Open...\tCtrl+O", "-", "Close\tCtrl+W"]),
-            ui.menu("View", &["Front\t1", "Right side\t2", "Top\t3", "All of it\t0", "-", "Larger\t+", "Smaller\t-", "-", "Lay it down or stand it up\tU"])]));
+            ui.menu("View", &["Front\t1", "Right side\t2", "Top\t3", "All of it\t0", "-", "Larger\t+", "Smaller\t-", "-", "Lay it down or stand it up\tU", "Show or hide the grid\tG"])]));
         let (w, h) = ui.size();
         for (id, r) in places(w as i32, h as i32, self.top) {
             match id {
@@ -358,6 +373,7 @@ impl App for Models {
                 Key::Char('2') => self.menu(cx, 1, 1),
                 Key::Char('3') => self.menu(cx, 1, 2),
                 Key::Char('u' | 'U') => self.menu(cx, 1, 8),
+                Key::Char('g' | 'G') => self.menu(cx, 1, 9),
                 Key::Ctrl('o') => self.menu(cx, 0, 0),
                 Key::Left if arrows => self.drag(ui, -STEP, 0.0, self.moves),
                 Key::Right if arrows => self.drag(ui, STEP, 0.0, self.moves),
@@ -424,6 +440,7 @@ impl Models {
         let (w, h) = ui.size();
         let r = picture_at(w as i32, h as i32, self.top);
         let size = (ui.pixels(r.w.max(1) as u32).max(1), ui.pixels(r.h.max(1) as u32).max(1));
+        self.scale = ui.scale() as f32 / 100.0;
         size != core::mem::replace(&mut self.size, size)
     }
 }
@@ -435,6 +452,6 @@ fn main() -> i32 {
     let first = aurora_sdk::args().into_iter().next().map_or(String::new(), |p| if p.starts_with('/') { p } else { format!("{}/{}", aurora_sdk::started_in().trim_end_matches('/'), p) });
     aurora_sdk::run(&mut Models {
         first, card: None, again: 0, lost: 0, loading: None, model: None, path: String::new(), view: View::whole(true), pace: Pace::new(1, false), colors: scene::LIGHT,
-        size: (1, 1), moves: false, held: None, now: 0, top: 0, piece: Vec::new(), said: false, moving: false,
+        size: (1, 1), scale: 1.0, moves: false, held: None, now: 0, top: 0, piece: Vec::new(), said: false, moving: false,
     })
 }

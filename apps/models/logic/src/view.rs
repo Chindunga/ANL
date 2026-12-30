@@ -1,10 +1,12 @@
 //! Where a model is looked at from. It turns around its middle; the eye stays where it is.
 
+use crate::grid::{Grid, REACH};
+
 /// How far the eye is from the middle of the model, which reaches 1 in every direction.
 const EYE: f32 = 4.2;
-/// Depths are between these distances from the eye.
-const NEAR: f32 = EYE - 1.02;
-const FAR: f32 = EYE + 1.02;
+/// Depths are between these distances from the eye: the floor reaches further than the model.
+const NEAR: f32 = EYE - 2.2;
+const FAR: f32 = EYE + 2.2;
 /// Largest and smallest, 1 being all of the model in the window.
 const MOST: f32 = 60.0;
 const LEAST: f32 = 0.4;
@@ -17,6 +19,8 @@ pub struct View {
     /// Where the middle of the model is in the picture: from -1 to 1 across its shorter side, x to the right and y upwards.
     pub at: (f32, f32),
     pub z_up: bool,
+    /// Whether the grid is shown.
+    pub grid: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +29,7 @@ pub enum Side { Corner, Front, Right, Top }
 const QUARTER: f32 = core::f32::consts::FRAC_PI_2;
 
 impl View {
-    pub fn whole(z_up: bool) -> View { View { turn: 0.0, tilt: 0.0, large: 1.0, at: (0.0, 0.0), z_up }.from(Side::Corner) }
+    pub fn whole(z_up: bool) -> View { View { turn: 0.0, tilt: 0.0, large: 1.0, at: (0.0, 0.0), z_up, grid: true }.from(Side::Corner) }
     /// All of it, from one side.
     #[must_use]
     pub fn from(self, s: Side) -> View {
@@ -64,9 +68,27 @@ impl View {
         if self.z_up { rows.map(|[x, y, z]| [x, -z, y]) } else { rows }
     }
 
-    /// What the shaders take: the matrix that puts a corner into a picture of this size, then the three axes, with the distance of the eye
-    /// beside the last, then a colour.
+    /// What the model's shaders take: the matrix, then the three axes, with the distance of the eye beside the last, then a colour.
     pub fn constants(&self, size: (u32, u32), color: [f32; 4]) -> [u8; 128] {
+        let mut all = [0.0; 32];
+        all[..16].copy_from_slice(&self.matrix(size));
+        for (n, axis) in self.axes().iter().enumerate() { all[16 + n * 4..19 + n * 4].copy_from_slice(axis); }
+        all[27] = EYE;
+        all[28..].copy_from_slice(&color);
+        bytes(&all)
+    }
+    /// What the grid's shaders take: the matrix, the colour of the lines and how much of it is seen; squares for 1, where the middle is in them,
+    /// one bright line in so many; how high the floor is, how far it reaches, whether the third axis is up, and how many pixels a line is wide.
+    pub fn floor(&self, size: (u32, u32), g: &Grid, color: [f32; 4], wide: f32) -> [u8; 112] {
+        let mut all = [0.0; 28];
+        all[..16].copy_from_slice(&self.matrix(size));
+        all[16..20].copy_from_slice(&color);
+        all[20..].copy_from_slice(&[g.squares, g.from[0], g.from[1], g.bright, g.height, REACH, self.z_up as u8 as f32, wide]);
+        bytes(&all)
+    }
+
+    /// Puts a place into a picture of this size.
+    fn matrix(&self, size: (u32, u32)) -> [f32; 16] {
         let [right, up, front] = self.axes();
         let shorter = size.0.min(size.1).max(1) as f32;
         let (w, h) = (shorter / size.0.max(1) as f32, shorter / size.1.max(1) as f32);
@@ -77,16 +99,14 @@ impl View {
         let away = [-front[0], -front[1], -front[2], EYE];
         let one = |axis: [f32; 3], k: f32, at: f32| -> [f32; 4] { core::array::from_fn(|i| if i < 3 { axis[i] * k + away[i] * at } else { EYE * at }) };
         let rows = [one(right, fits * w, self.at.0 * w), one(up, -fits * h, -self.at.1 * h), core::array::from_fn(|i| deep * (away[i] - if i == 3 { NEAR } else { 0.0 })), away];
-        let mut all = [0.0f32; 32];
         // A matrix goes column by column.
-        for (r, row) in rows.iter().enumerate() { for (c, v) in row.iter().enumerate() { all[c * 4 + r] = *v; } }
-        for (n, axis) in [right, up, front].iter().enumerate() { all[16 + n * 4..19 + n * 4].copy_from_slice(axis); }
-        all[27] = EYE;
-        all[28..].copy_from_slice(&color);
-        let mut b = [0; 128];
-        for (to, v) in b.chunks_exact_mut(4).zip(all) { to.copy_from_slice(&v.to_le_bytes()); }
-        b
+        core::array::from_fn(|i| rows[i % 4][i / 4])
     }
+}
+fn bytes<const N: usize>(all: &[f32]) -> [u8; N] {
+    let mut b = [0; N];
+    for (to, v) in b.chunks_exact_mut(4).zip(all) { to.copy_from_slice(&v.to_le_bytes()); }
+    b
 }
 
 /// A colour of the screen, 0xRRGGBB, as light: what the shaders count with.

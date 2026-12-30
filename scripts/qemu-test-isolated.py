@@ -6931,7 +6931,7 @@ if os.environ.get("ONLY") == "nic-vendors":
     nic_vendor_smoke("virtio-net-pci", r"virtio-net-10(?:00|41)")
     print("NIC VENDORS SMOKE " + ("FAILED: " + str(failures) if failures else "PASSED"))
     sys.exit(1 if failures else 0)
-GPUTEST = ["a shader leaves what the interpreter makes of it", "it draws what the interpreter draws", "large buffers go there and come back", "what is not there or does not fit is refused", "broken shaders are refused",
+GPUTEST = ["a shader leaves what the interpreter makes of it", "it draws what the interpreter draws", "a texture is seen in the size that fits", "large buffers go there and come back", "what is not there or does not fit is refused", "broken shaders are refused",
            "nobody gets more than the limits", "two workers do not see each other", "work without an end is given up"]
 
 def gpu_worker_checks(q, n, where, limit):
@@ -7012,7 +7012,9 @@ def models_app(q):
     q.drag(x + 200, y + 150, x + 330, y + 190); time.sleep(1.5); q.shot("models-turned")
     if open("target/shots/models-turned.ppm", "rb").read() == before: failures.append("models: it does not follow the hand")
     for _ in range(3): q.mon("sendkey equal", 0.3)
-    time.sleep(1.5); q.shot("models-larger")
+    time.sleep(1.5); q.shot("models-larger"); before = open("target/shots/models-larger.ppm", "rb").read()
+    q.mon("sendkey g", 0.3); time.sleep(1.5); q.shot("models-no-grid")
+    if open("target/shots/models-no-grid.ppm", "rb").read() == before: failures.append("models: the grid stays")
     print(f"host: models: read in {read.group(1)} ms, all pixels in {whole.group(1)} ms, smooth in {smooth.group(1)} ms")
     if re.search(r"proc: models: (?:refused|the graphics card is gone|cannot)", log()[n:]): failures.append("models: it lost its worker")
     if re.search(r"proc: models: [^\n]*(?:knot|gear)", log()): failures.append("models: a file's name is in the log")

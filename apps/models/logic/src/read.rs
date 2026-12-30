@@ -34,6 +34,8 @@ pub struct Model {
     pub corners: Vec<u8>,
     /// How wide, deep and high it is by its file's own axes, in the file's own measure.
     pub size: [f32; 3],
+    /// Where its middle is by them, and how long 1 is.
+    pub middle: [f64; 3], pub far: f64,
     /// Which axis is up, as programs that write such files mostly have it: z in STL, y in OBJ.
     pub z_up: bool,
 }
@@ -142,7 +144,7 @@ impl Made {
             for (i, v) in p.iter().enumerate() { c[i * 4..i * 4 + 4].copy_from_slice(&((v / far) as f32).to_le_bytes()); }
         }
         soften(&mut self.corners);
-        Ok(Model { corners: self.corners, size: core::array::from_fn(|i| (half[i] * 2.0).min(f32::MAX as f64) as f32), z_up })
+        Ok(Model { corners: self.corners, middle, far, size: core::array::from_fn(|i| (half[i] * 2.0).min(f32::MAX as f64) as f32), z_up })
     }
 }
 

@@ -126,6 +126,46 @@ fn all_of_it_is_in_the_picture_from_everywhere() {
     }
 }
 
+/// A model of this size, from there on by its file's axes.
+fn box_at(from: Point, size: Point) -> Model {
+    read("a.stl", &bytes(&cube(size, from), b"box"), 4096).unwrap()
+}
+
+#[test]
+fn the_grid_has_round_squares_and_lies_below_the_model() {
+    use models_logic::grid::{Grid, REACH};
+    // From tiny to huge: two to six squares from the middle to the end, and one line in 2, 5 or 10 is at a ten.
+    for (n, (long, side)) in [(1.0, Some((2, 1))), (2.0, Some((5, 1))), (3.0, Some((5, 1))), (7.0, Some((2, 0))), (20.0, Some((5, 0))), (90.0, Some((20, 0))), (0.004, Some((1, 3))), (1.0e8, Some((20_000_000, 0))), (1.0e-6, None), (1.0e30, None)].into_iter().enumerate() {
+        let m = box_at([0.0; 3], [long; 3]);
+        let g = Grid::below(&m, true);
+        assert!(g.squares >= 2.39 && g.squares <= 6.01 && [2.0, 5.0, 10.0].contains(&g.bright), "{n}: {g:?}");
+        assert_eq!(g.side, side, "{long}");
+        assert!((g.height + long / 2.0 / m.far as f32).abs() < 0.005 && g.height < -long / 2.0 / m.far as f32);
+    }
+    // The lines go through the file's 0, whichever axis is up: 7 from it with squares of 5 is 1.4 squares after a bright line, also far away.
+    let m = box_at([-3.0, 2.0, 9.0], [20.0, 20.0, 20.0]);
+    let near = |a: [f32; 2], b: [f32; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+    assert_eq!(Grid::below(&m, true).side, Some((5, 0)));
+    assert!(near(Grid::below(&m, true).from, [1.4, 0.4]) && near(Grid::below(&m, false).from, [1.4, 1.8]), "{:?}", Grid::below(&m, true));
+    let far = box_at([-100_003.0, 100_002.0, 9.0], [20.0, 20.0, 20.0]);
+    assert!(near(Grid::below(&far, true).from, [1.4, 0.4]), "{:?}", Grid::below(&far, true));
+    // All of the floor is between the nearest and the farthest that is drawn, from everywhere; the model stands on it.
+    for k in 0..200 {
+        let mut v = View::whole(k % 2 == 0).turned(k as f32 * 13.7, 0.0);
+        v.tilt = (k as f32 * 0.7).sin() * 1.57;
+        let g = Grid::below(&box_at([0.0; 3], if k % 3 == 0 { [1.0, 1.0, 100.0] } else { [1.0, 100.0, 1.0] }), v.z_up);
+        let b = v.floor((300, 200), &g, [0.1, 0.2, 0.3, 0.4], 1.5);
+        let f = |n: usize| f32::from_le_bytes(b[n * 4..n * 4 + 4].try_into().unwrap());
+        assert_eq!([f(16), f(19), f(20), f(23), f(24), f(25), f(26), f(27)], [0.1, 0.4, g.squares, g.bright, g.height, REACH, v.z_up as u8 as f32, 1.5]);
+        assert!((0..16).all(|n| f(n).to_bits() == u32::from_le_bytes(v.constants((300, 200), [0.0; 4])[n * 4..n * 4 + 4].try_into().unwrap())));
+        // (The triangles reach a little over the circle.)
+        let (a, r) = (k as f32 * 0.37, REACH * 1.01);
+        let p = if v.z_up { [a.cos() * r, a.sin() * r, g.height] } else { [a.cos() * r, g.height, a.sin() * r] };
+        let (_, _, z, w) = seen(&v, p, (300, 200));
+        assert!(z > 0.0 && z < 1.0 && w > 1.0, "{z} {w}");
+    }
+}
+
 #[test]
 fn the_model_follows_the_hand() {
     let size = (300, 200);
