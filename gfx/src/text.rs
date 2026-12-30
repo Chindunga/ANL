@@ -550,12 +550,13 @@ impl Fonts {
         r
     }
 
-    /// The words on a button that is from `x` on `w` wide, in its middle. Enlarged letters are only so large that they stay on it.
+    /// The words on a button that is from `x` on `w` wide, in its middle. Letters are only so large that they stay on it: enlarged ones
+    /// less so, and those of a language with long words down to three quarters of what they are made in.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_in(&mut self, cv: &mut Canvas, f: Face, size: f32, (x, w): (f32, f32), baseline: f32, s: &str, c: Color, a: f32) {
         let was = self.scale;
         let wide = self.measure(f, size, s, 0.0);
-        if wide > w - 8.0 { self.scale = (was * (w - 8.0) / wide).clamp(1.0, was); }
+        if wide > w - 8.0 { self.scale = (was * (w - 8.0) / wide).clamp(was.min(0.75), was); }
         self.draw_centered(cv, f, size, x + w * 0.5, baseline, s, c, a);
         self.scale = was;
     }
@@ -841,9 +842,9 @@ mod tests {
         let mut cv = Canvas::new(200, 40, 0);
         let own = f.measure(Face::Semibold, 14.0, "Restart", 0.0);
         f.set_scale(1.5);
-        for w in [200.0, own * 1.2 + 8.0, own - 10.0] { f.draw_in(&mut cv, Face::Semibold, 14.0, (0.0, w), 25.0, "Restart", 0xFFFFFF, 1.0); }
+        for w in [200.0, own * 1.2 + 8.0, own * 0.9 + 8.0, own * 0.5] { f.draw_in(&mut cv, Face::Semibold, 14.0, (0.0, w), 25.0, "Restart", 0xFFFFFF, 1.0); }
         let wide: Vec<f32> = f.written.take().unwrap().iter().map(|w| w.at.2 - w.at.0).collect();
-        assert!((wide[0] - own * 1.5).abs() < 2.0 && (wide[1] - own * 1.2).abs() < 2.0 && (wide[2] - own).abs() < 1.0, "{own}: {wide:?}");
+        assert!((wide[0] - own * 1.5).abs() < 2.0 && (wide[1] - own * 1.2).abs() < 2.0 && (wide[2] - own * 0.9).abs() < 2.0 && (wide[3] - own * 0.75).abs() < 2.0, "{own}: {wide:?}");
         assert_eq!(f.scale, 1.5);
     }
 

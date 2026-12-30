@@ -176,10 +176,10 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
         let label = if i == 0 { tr("default") } else { "" };
         let used = f.measure(Face::Regular, T_SMALL, label, 0.0);
         let name = f.fit(Face::Semibold, T_BODY, &r.name, b.w - 40.0 - used, "\u{2026}");
-        f.draw(cv, Face::Semibold, T_BODY, b.x + 14.0, b.y + 18.0, &name, pal.ink, 1.0, 0.0);
-        f.draw_right(cv, Face::Regular, T_SMALL, b.x + b.w - 14.0, b.y + 18.0, label, pal.ink2, 1.0);
+        f.draw(cv, Face::Semibold, T_BODY, b.x + 14.0, b.y + 18.0 - f.apart() * 0.6, &name, pal.ink, 1.0, 0.0);
+        f.draw_right(cv, Face::Regular, T_SMALL, b.x + b.w - 14.0, b.y + 18.0 - f.apart() * 0.6, label, pal.ink2, 1.0);
         let t = f.fit(Face::Regular, T_SMALL, &state(r), b.w - 28.0, "\u{2026}");
-        f.draw(cv, Face::Regular, T_SMALL, b.x + 14.0, b.y + 35.0, &t, pal.ink2, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_SMALL, b.x + 14.0, b.y + 35.0 + f.apart() * 0.4, &t, pal.ink2, 1.0, 0.0);
     }
     if let Some(r) = s.chosen() {
         let c = card_rect(w, h);
@@ -199,8 +199,7 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
     }
 
     let x = right(w);
-    let t = f.fit(Face::Semibold, T_SECTION, tr(NEAR), find_rect(w).x - x - 16.0, "\u{2026}");
-    f.draw(cv, Face::Semibold, T_SECTION, x + 8.0, TOP + 12.0, &t, pal.ink, 1.0, 0.0);
+    f.largest(|f| f.measure(Face::Semibold, T_SECTION, tr(NEAR), 0.0) <= find_rect(w).x - x - 16.0, |f| f.draw(cv, Face::Semibold, T_SECTION, x + 8.0, TOP + 12.0, tr(NEAR), pal.ink, 1.0, 0.0));
     button(cv, f, find_rect(w), if s.search.looking { tr("Looking\u{2026}") } else { tr("Find") }, !s.search.looking);
     if s.search.found.is_empty() {
         let t = if s.search.looking { tr("Looking for printers\u{2026}") } else if s.search.made { tr("No printers were found.") } else { tr("Find looks for those on the network.") };
@@ -213,9 +212,9 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
         let word = if s.known(uri) { tr("added") } else if admin { tr("Add") } else { "" };
         let used = f.measure(Face::Semibold, T_BODY, word, 0.0);
         let t = f.fit(Face::Semibold, T_BODY, name, b.w - 48.0 - used, "\u{2026}");
-        f.draw(cv, Face::Semibold, T_BODY, b.x + 14.0, b.y + 18.0, &t, pal.ink, 1.0, 0.0);
+        f.draw(cv, Face::Semibold, T_BODY, b.x + 14.0, b.y + 18.0 - f.apart() * 0.6, &t, pal.ink, 1.0, 0.0);
         let t = f.fit(Face::Regular, T_SMALL, &found_note(model, uri), b.w - 48.0 - used, "\u{2026}");
-        f.draw(cv, Face::Regular, T_SMALL, b.x + 14.0, b.y + 35.0, &t, pal.ink2, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_SMALL, b.x + 14.0, b.y + 35.0 + f.apart() * 0.4, &t, pal.ink2, 1.0, 0.0);
         let (face, ink) = if s.known(uri) { (Face::Regular, pal.ink3) } else { (Face::Semibold, if pal.dark { mix(acc, WHITE, 0.35) } else { mix(acc, BLACK, 0.45) }) };
         f.draw_right(cv, face, T_BODY, b.x + b.w - 16.0, b.y + 26.0, word, ink, 1.0);
     }

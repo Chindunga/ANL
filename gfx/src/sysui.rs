@@ -88,7 +88,10 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, page: usize, acc: Color, pal: &P
     let (hy, wide) = (TITLE_H * 0.5, side >= RAIL_W);
     icons::app(cv, AppIcon::Settings, 28.0, hy, 25.0);
     cv.title_sign(28.0, hy, 25.0, pal.rail);
-    if wide { f.draw(cv, Face::Semibold, T_TITLE, 49.0, hy + 5.5, tr("Settings"), cv.title_ink(pal.ink, pal.ink3), 1.0, 0.0); }
+    if wide {
+        let ink = cv.title_ink(pal.ink, pal.ink3);
+        f.largest(|f| f.measure(Face::Semibold, T_TITLE, tr("Settings"), 0.0) <= side - 61.0, |f| f.draw(cv, Face::Semibold, T_TITLE, 49.0, hy + 5.5, tr("Settings"), ink, 1.0, 0.0));
+    }
     let name = f.fit(Face::Semibold, T_TITLE, page_name(page), w - side - 130.0, "...");
     f.draw(cv, Face::Semibold, T_TITLE, side + 20.0, hy + 5.5, &name, cv.title_ink(pal.ink, pal.ink3), 1.0, 0.0);
     controls(cv, w - 8.0, hy, pal.dark);
@@ -194,8 +197,9 @@ pub fn wifi(cv: &mut Canvas, f: &mut Fonts, s: &WifiPage, connected: bool, acc: 
     cv.card(16.0, top, w - 32.0, 60.0, 14.0, pal);
     crate::icons::wifi_expressive(cv, 29.0, top + 20.0, 19.0, if connected { 3.0 } else { 0.0 }, pal.ink, 1.0);
     let t = f.fit(Face::Semibold, T_BODY, &crate::theme::told(&s.status), w - 100.0, "\u{2026}");
-    f.draw(cv, Face::Semibold, T_BODY, 60.0, top + 26.0, &t, pal.ink, 1.0, 0.0);
-    f.draw(cv, Face::Regular, T_SMALL, 60.0, top + 45.0, tr("Join a network from the signal icon on the bar."), pal.ink3, 1.0, 0.0);
+    f.draw(cv, Face::Semibold, T_BODY, 60.0, top + 26.0 - f.apart(), &t, pal.ink, 1.0, 0.0);
+    let how = tr("Join a network from the signal icon on the bar.");
+    f.largest(|f| f.measure(Face::Regular, T_SMALL, how, 0.0) <= w - 88.0, |f| f.draw(cv, Face::Regular, T_SMALL, 60.0, top + 45.0, how, pal.ink3, 1.0, 0.0));
     let (disc, forget) = wifi_buttons(w);
     let can_forget = !s.known.is_empty();
     for (r, label, on) in [(disc, tr("Disconnect"), connected), (forget, tr("Forget selected network"), can_forget)] {
@@ -292,9 +296,9 @@ pub fn permissions(cv: &mut Canvas, f: &mut Fonts, s: &PermsState, admin: bool, 
             PermGroup::Process => { cv.fill_circle(cx, cy, 11.0, pal.ink3, 0.28); cv.fill_circle(cx, cy, 3.5, pal.ink2, 0.9); }
         }
         let t = f.fit(Face::Semibold, T_BODY, said(&r.title), rr.w - 62.0, "\u{2026}");
-        f.draw(cv, Face::Semibold, T_BODY, rr.x + 40.0, cy - 2.0, &t, pal.ink, 1.0, 0.0);
+        f.draw(cv, Face::Semibold, T_BODY, rr.x + 40.0, cy - 2.0 - f.apart(), &t, pal.ink, 1.0, 0.0);
         let sub = perm_kind(r);
-        f.draw(cv, Face::Regular, T_LABEL, rr.x + 40.0, cy + 12.0, &sub, if i == s.sel { pal.ink2 } else { pal.ink3 }, 1.0, 0.0);
+        f.draw(cv, Face::Regular, T_LABEL, rr.x + 40.0, cy + 12.0 + f.apart() * 0.4, &sub, if i == s.sel { pal.ink2 } else { pal.ink3 }, 1.0, 0.0);
         if r.running > 0 && r.group != PermGroup::Process { cv.fill_circle(rr.x + rr.w - 12.0, cy, 4.0, GREEN, 1.0); }
     }
     if s.top > 0 { f.draw_right(cv, Face::Regular, T_LABEL, list.x + list.w - 12.0, list.y + 3.0, tr("more above"), pal.ink3, 1.0); }
@@ -594,8 +598,9 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
             cv.card(card.x, y, card.w, card.h, 10.0, pal);
             let (head, ok) = history_line(e);
             cv.fill_circle(30.0, y + 19.0, 4.0, if ok { GREEN } else { ROSE }, 1.0);
+            let when = f.draw_right(cv, Face::Regular, T_SMALL, w - 28.0, y + 17.0, &format!("{}  ·  {}", e[0], e[1]), pal.ink3, 1.0);
+            let head = f.fit(Face::Semibold, T_BODY, &head, w - 28.0 - when - 12.0 - 44.0, "\u{2026}");
             f.draw(cv, Face::Semibold, T_BODY, 44.0, y + 17.0, &head, pal.ink, 1.0, 0.0);
-            f.draw_right(cv, Face::Regular, T_SMALL, w - 28.0, y + 17.0, &format!("{}  ·  {}", e[0], e[1]), pal.ink3, 1.0);
             if !ok {
                 let mut why = String::from(e[4].trim_start_matches("failed: "));
                 while f.measure(Face::Regular, T_SMALL, &why, 0.0) > w - 80.0 && why.len() > 4 { why.pop(); }
@@ -975,8 +980,8 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
     cv.stroke_rrect(ring.x - gap, ring.y - gap, ring.w + 2.0 * gap, ring.h + 2.0 * gap, 14.0 + gap, 2.0, pal.ink, 0.9);
     let name = match look.accent { Some(a) => PRISM[a].0, None => tr("Auto (from wallpaper)") };
     let x = 16.0 + 9.0 * 44.0 + 6.0;
-    let name = f.fit(Face::Regular, T_BODY, name, cv.w as f32 - x - 12.0, "\u{2026}");
-    f.draw(cv, Face::Regular, T_BODY, x, swatch_rect(0).y + 22.0, &name, pal.ink2, 1.0, 0.0);
+    let room = cv.w as f32 - x - 12.0;
+    f.largest(|f| f.measure(Face::Regular, T_BODY, name, 0.0) <= room, |f| f.draw(cv, Face::Regular, T_BODY, x, swatch_rect(0).y + 22.0, name, pal.ink2, 1.0, 0.0));
 
     // Live preview in the chosen accent.
     let y = t + 322.0;
@@ -984,9 +989,10 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
     let ink = cv.accented(32.0, y + 18.0, 108.0, 34.0, 11.0, acc, 0.38);
     f.draw_centered(cv, Face::Semibold, T_BODY, 86.0, y + 40.0, tr("Preview"), ink, 1.0);
     toggle(cv, Rect::new(158.0, y + 23.0, 46.0, 24.0), true, false, acc, pal);
-    pill(cv, f, 224.0, y + 25.0, tr("Selected"), acc, pal);
-    if cv.strong { cv.stroke_rrect(316.0, y + 31.0, cv.w as f32 - 316.0 - 40.0, 8.0, 4.0, 1.0, WHITE, 1.0); } else { cv.fill_rrect(316.0, y + 31.0, cv.w as f32 - 316.0 - 40.0, 8.0, 4.0, pal.hairline, 1.0); }
-    cv.fill_rrect(316.0, y + 31.0, (cv.w as f32 - 316.0 - 40.0) * 0.62, 8.0, 4.0, acc, 1.0);
+    let x = (224.0 + pill(cv, f, 224.0, y + 25.0, tr("Selected"), acc, pal) + 16.0).max(316.0);
+    let long = cv.w as f32 - x - 40.0;
+    if cv.strong { cv.stroke_rrect(x, y + 31.0, long, 8.0, 4.0, 1.0, WHITE, 1.0); } else { cv.fill_rrect(x, y + 31.0, long, 8.0, 4.0, pal.hairline, 1.0); }
+    cv.fill_rrect(x, y + 31.0, long * 0.62, 8.0, 4.0, acc, 1.0);
 
     let r = again_rect(cv.w as f32);
     cv.card(r.x, r.y, r.w, r.h, 14.0, pal);

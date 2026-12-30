@@ -237,7 +237,9 @@ pub fn places(f: &mut Fonts, app: &str, clock: &str, which: Vec<(usize, String)>
     let widths: Vec<f32> = which.iter().map(|t| f.measure(Face::Regular, T_BODY, &t.1, 0.0)).collect();
     let total = |gap: f32| widths.iter().map(|w| w + gap).sum::<f32>();
     let name = f.measure(Face::Semibold, T_BODY, app, 0.0).min(180.0);
-    let gap = [18.0, 14.0].into_iter().find(|&g| x0 + name.min(70.0) + total(g) <= end).unwrap_or(10.0);
+    // The menus move together before the name is shortened, and the name is shortened before a menu is left out.
+    let fits = |name: f32, gaps: &[f32]| gaps.iter().copied().find(|&g| x0 + name + total(g) <= end);
+    let gap = fits(name, &[18.0, 14.0, 10.0]).or_else(|| fits(name.min(70.0), &[18.0, 14.0])).unwrap_or(10.0);
     let app = f.fit(Face::Semibold, T_BODY, app, (end - x0 - total(gap)).clamp(40.0, 180.0), "\u{2026}");
     let mut x = x0 + f.measure(Face::Semibold, T_BODY, &app, 0.0) + gap;
     let mut out = Vec::new();

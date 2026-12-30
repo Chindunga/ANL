@@ -22,7 +22,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
-| (the commit with this line) | Player (claude) | DESIGN.md, "Player": `player_picture`, `player_controls`, `player_skip` in `gfx/src/apps.rs`; `icons::{note, skip}`; test `the_player_goes_where_it_is_taken`; `aurora-preview player` draws it |
+| (the commit with this line) | Long words, large letters (claude) | DESIGN.md, "Prism": test `gfx/tests/wordy.rs` draws every scene and window in German, French, Arabic and Hebrew with letters of four sizes; what fits is decided with `Fonts::{largest, fit, alike, apart, draw_in}`, not by hand |
+| `0167867` | Player (claude) | DESIGN.md, "Player": `player_picture`, `player_controls`, `player_skip` in `gfx/src/apps.rs`; `icons::{note, skip}`; test `the_player_goes_where_it_is_taken`; `aurora-preview player` draws it |
 | `b8db679` | Whole pictures at once (claude) | AGX.md, "Programs compute and draw on the GPU": `HELPER_MORE` in `kernel/src/helperport.rs`, `LEND` and `SHOW` in `abi/gpuipc.rs`, `Queue::frame` in `appkit/src/gpu.rs`, `Ui::set_frame` in `appkit/src/picture.rs`; `shown` in `gputest`; Models uses it |
 | `e42f21a` | Small windows, empty pages (claude) | DESIGN.md, "Prism": `chrome::miniature`, `chrome::nothing`, `Canvas::picture`; `NotesState::unread`; `icons::{bell, pulse, windows}`; tests `a_small_picture_leaves_nothing_out`, `what_cannot_be_read_is_not_printed`; previews `words` (`tasks-*`, `words-notices*`) |
 | `1234f78` | Copies between images, counts out of a buffer (claude) | AGX.md, "Pipelines, groups and passes": `Worker::copy`, `Draw::counts`, `run_counted` in `gfx/src/agx/compute/draw.rs`; `COPY` and `RUN_COUNTED` in `abi/gpuipc.rs`; `Queue::copy` in the SDK; rules `copies` and `counted`, `handed` in `gputest` |

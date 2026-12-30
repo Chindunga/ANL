@@ -257,7 +257,9 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
         else { (help, ON_GLASS_DIM) };
     f.draw_centered(cv, Face::Regular, T_SMALL + 0.5, cx, py + ph + 28.0, msg, col, 1.0);
 
-    // Power buttons.
+    // Power buttons, with their names side by side below them.
+    let far = g.power.windows(2).map(|p| (p[1].0 - p[0].0).abs()).fold(f32::MAX, f32::min);
+    let size = f.alike(Face::Regular, T_SMALL, g.power.iter().map(|p| (power_name(p.2), far)));
     for (i, (bx, by, a)) in g.power.iter().enumerate() {
         cv.fill_circle(*bx, *by, 24.0, WHITE, 0.12);
         cv.stroke_circle(*bx, *by, 23.5, 1.0, WHITE, 0.22);
@@ -267,7 +269,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, bg: &Canvas, l: &LockState, clock:
             Power::ShutDown => icons::power(cv, *bx, *by, 22.0, ON_GLASS, 1.0),
         }
         if l.button == Some(i) { cv.stroke_circle(*bx, *by, 28.0, 2.5, WHITE, 1.0); }
-        f.draw_centered(cv, Face::Regular, T_SMALL, *bx, by + 46.0, power_name(*a), ON_GLASS, 0.85);
+        f.draw_centered(cv, Face::Regular, size, *bx, by + 46.0, power_name(*a), ON_GLASS, 0.85);
     }
 }
 

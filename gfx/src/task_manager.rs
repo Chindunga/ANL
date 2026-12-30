@@ -219,6 +219,11 @@ fn text(f: &mut Fonts, cv: &mut Canvas, x: f32, y: f32, s: &str, color: Color) {
     f.draw(cv, Face::Regular, T_SMALL, x, y, s, color, 1.0, 0.0);
 }
 
+/// The same with letters only so large that all of it is no wider than `w`.
+fn whole(f: &mut Fonts, cv: &mut Canvas, x: f32, y: f32, w: f32, s: &str, color: Color) {
+    f.largest(|f| f.measure(Face::Regular, T_SMALL, s, 0.0) <= w, |f| text(f, cv, x, y, s, color));
+}
+
 fn chip(cv: &mut Canvas, f: &mut Fonts, r: Rect, label: &str, bg: Color, fg: Color) {
     cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, bg, 1.0);
     f.draw_in(cv, Face::Semibold, T_SMALL, (r.x, r.w), r.y + r.h * 0.5 + 4.0, label, fg, 1.0);
@@ -248,7 +253,7 @@ fn activity(cv: &mut Canvas, f: &mut Fonts, layout: &Layout, s: &State, pal: &Pa
         f.draw(cv, Face::Semibold, T_BODY, x + 10.0, 89.0, &value, pal.ink, 1.0, 0.0);
     }
     text(f, cv, PAD + 3.0, 118.0, tr("System CPU history · all online cores"), pal.ink2);
-    let (x0, x1, y0, y1) = (PAD + 3.0, w - PAD - 34.0, 127.0, 168.0);
+    let (x0, x1, y0, y1) = (PAD + 3.0, w - PAD - (f.measure(Face::Regular, T_SMALL, "100%", 0.0) + 5.0).max(34.0), 127.0, 168.0);
     for (label, y) in [("100%", y0), ("50%", (y0+y1)*0.5), ("0%", y1)] {
         cv.line(x0, y, x1, y, 1.0, pal.hairline, 1.0);
         text(f, cv, x1 + 5.0, y + 4.0, label, pal.ink2);
@@ -332,7 +337,9 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
         cv.card(x, y, cw, ch, 12.0, pal);
         cv.stroke_rrect(x, y, cw, ch, 12.0, 1.0, pal.hairline, 1.0);
         cv.fill_circle(x + 14.0, y + 16.0, 3.2, ink, 1.0);
-        let wide = f.draw_right(cv, Face::Semibold, T_BODY, x + cw - 12.0, y + 20.0, &value, if available { ink } else { pal.ink2 }, 1.0);
+        // (Why there is none is said below. The name of the tile has the room.)
+        let value = if available || value.is_empty() { value.as_str() } else { "\u{2013}" };
+        let wide = f.draw_right(cv, Face::Semibold, T_BODY, x + cw - 12.0, y + 20.0, value, if available { ink } else { pal.ink2 }, 1.0);
         let label = f.fit(Face::Semibold, T_BODY, label, cw - 42.0 - wide, "\u{2026}");
         f.draw(cv, Face::Semibold, T_BODY, x + 24.0, y + 20.0, &label, pal.ink, 1.0, 0.0);
         if i == 6 {
@@ -357,7 +364,7 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
                 f.draw_right(cv, Face::Regular, T_SMALL, x+cw-12.0, y+38.0, &tf("Write {}", &[&rate_label(write)]), write_ink, 1.0);
             }
         } else if tall && cw >= 205.0 {
-            text(f, cv, x+12.0, y+39.0, if i == 3 && available { tr("GPU-engine busy time") } else { detail }, pal.ink2);
+            whole(f, cv, x+12.0, y+39.0, cw - 24.0, if i == 3 && available { tr("GPU-engine busy time") } else { detail }, pal.ink2);
         }
         if !available && !s.history.iter().any(|p| p.values[i].is_some()) {
             let reason = match i { 0 => tr("Waiting for sample"), 3 => tr("No engine telemetry"), 4 => tr("No physical storage data"), _ => tr("No data") };
@@ -391,7 +398,7 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
             f.draw_right(cv, Face::Regular, T_SMALL, area.x + area.w, axis, tr("Now"), pal.ink2, 1.0);
         }
     }
-    text(f, cv, PAD, l.h - 19.0, if l.w >= 640.0 {
+    whole(f, cv, PAD, l.h - 19.0, l.w - PAD * 2.0, if l.w >= 640.0 {
         tr("Throughput counts completed transfers. Unavailable counters are never plotted as zero.")
     } else { tr("Graphs cover the last 60 seconds.") }, pal.ink2);
 }
@@ -438,13 +445,14 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
             else { [Some(0.0), Some(0.37), None, Some(0.54), Some(0.77), None, None, None] };
         // Numbers end below each other, before the next column that shows.
         let ends = |i: usize| (matches!(i, 1 | 4..)).then(|| cols[i + 1..].iter().flatten().next().map_or(l.w - PAD - 9.0, |at| PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * at - 18.0));
-        for (i, label) in ["PROCESS", "PID", "OWNER", "STATE", "CPU MS", "PAGES", "FILES", "NETWORK"].into_iter().enumerate() {
-            let Some(at) = cols[i] else { continue };
-            match ends(i) {
-                Some(end) => { f.draw_right(cv, Face::Regular, T_SMALL, end, l.start + 15.0, tr(label), pal.ink2, 1.0); }
-                None => text(f, cv, PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * at, l.start + 15.0, tr(label), pal.ink2),
-            }
-        }
+        // Their names, and where each begins and ends: only so large that none comes near the next.
+        let names = |f: &mut Fonts| -> Vec<(&'static str, f32, f32)> {
+            ["PROCESS", "PID", "OWNER", "STATE", "CPU MS", "PAGES", "FILES", "NETWORK"].into_iter().map(tr).enumerate().filter_map(|(i, name)| {
+                let (from, wide) = (PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * cols[i]?, f.measure(Face::Regular, T_SMALL, name, 0.0));
+                Some(ends(i).map_or((name, from, from + wide), |end| (name, end - wide, end)))
+            }).collect()
+        };
+        f.largest(|f| names(f).windows(2).all(|p| p[0].2 + 6.0 <= p[1].1), |f| for (name, x, _) in names(f) { text(f, cv, x, l.start + 15.0, name, pal.ink2) });
         for (i, p) in s.snapshot.processes.iter().skip(start).take(l.capacity).enumerate() {
             let r = l.row(i);
             let selected = s.selected == Some(p.pid);

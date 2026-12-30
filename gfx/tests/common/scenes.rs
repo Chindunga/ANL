@@ -9,6 +9,8 @@ use crate::common::fonts;
 use crate::full::Full;
 
 pub const W: f32 = 1280.0;
+/// The language of all desktops here, if not English: the words of a process are those of one language at a time.
+pub static LANGUAGE: std::sync::RwLock<Option<&str>> = std::sync::RwLock::new(None);
 
 /// `words`: all that was written, for every time the screen was drawn.
 pub struct One { pub d: Desktop, pub p: Full, pub words: Vec<Vec<Written>> }
@@ -24,7 +26,7 @@ impl One {
         d.fonts.written = Some(Vec::new());
         if look == "contrast" { d.access_command("contrast", "on"); } else { d.set_theme(look == "dark"); }
         if text != 100 { d.access_command("text", &text.to_string()); }
-        d.locale.rtl = right;
+        if let Some(l) = *LANGUAGE.read().unwrap() { d.access_command("locale", l); } else { d.locale.rtl = right; }
         d.set_machine(Machine { volume: Some((30, false)), battery: Some((60, false)), ..Machine::default() });
         d.tick(1000, &mut p);
         let mut one = One { d, p, words: Vec::new() };
@@ -88,8 +90,9 @@ pub const SCENES: [(&str, Scene); 14] = [
     ("windows in turn", |o| { o.key(Key::CycleWindow(false)); }),
 ];
 
-/// The middle of what has that name.
-pub fn at(o: &One, name: &str) -> (f32, f32) {
+/// The middle of what has that name, in English.
+pub fn at(o: &One, name: &'static str) -> (f32, f32) {
+    let name = aurora_gfx::theme::tr(name);
     let v = o.over();
     let n = v.iter().find(|n| n.name == name).unwrap_or_else(|| panic!("no {name}: {v:#?}"));
     (n.bounds.x + n.bounds.w * 0.5, n.bounds.y + n.bounds.h * 0.5)

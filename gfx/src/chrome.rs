@@ -775,12 +775,16 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &Blurr
     icons::magnifier(cv, px + 30.0, py + 30.0, 22.0, ON_GLASS, 1.0);
     let qx = px + 56.0;
     let keys = ["Space", "Super"].map(|k| (k, f.measure(Face::Semibold, 11.0, k, 0.0) + 16.0));
+    // The keys that open this show where there is room for them beside what it is for.
+    let (hint, all) = (tr("Find files, apps and settings"), pw - 56.0 - 28.0);
+    let beside = all - keys.iter().map(|k| k.1 + 6.0).sum::<f32>();
+    let with_keys = f.measure(Face::Regular, T_FIND, hint, 0.0) <= beside;
     // (Of a long one its end shows, where the caret is.)
-    let room = pw - 56.0 - 28.0 - keys.iter().map(|k| k.1 + 6.0).sum::<f32>();
+    let room = if with_keys { beside } else { all };
     let mut query = v.query;
     while f.measure(Face::Regular, T_FIND, query, 0.0) > room { query = query.char_indices().nth(1).map_or("", |c| &query[c.0..]); }
     let caret = if query.is_empty() {
-        f.draw(cv, Face::Regular, T_FIND, qx, py + 37.0, tr("Find files, apps and settings"), ON_GLASS_DIM, 1.0, 0.0);
+        f.largest(|f| f.measure(Face::Regular, T_FIND, hint, 0.0) <= room, |f| f.draw(cv, Face::Regular, T_FIND, qx, py + 37.0, hint, ON_GLASS_DIM, 1.0, 0.0));
         qx + 2.0
     } else {
         f.draw(cv, Face::Regular, T_FIND, qx, py + 37.0, query, WHITE, 1.0, 0.0);
@@ -788,7 +792,7 @@ pub fn find_panel(cv: &mut Canvas, f: &mut Fonts, v: &FindView, backdrop: &Blurr
     };
     cv.fill_rrect(caret, py + 18.0, 2.0, 24.0, 1.0, acc, 1.0);
     let mut kx = px + pw - 20.0;
-    for (k, kw) in keys {
+    for (k, kw) in keys.into_iter().filter(|_| with_keys) {
         kx -= kw;
         cv.stroke_rrect(kx, py + 19.0, kw, 22.0, 7.0, 1.0, WHITE, 0.22);
         f.draw(cv, Face::Semibold, 11.0, kx + 8.0, py + 34.0, k, ON_GLASS_DIM, 1.0, 0.0);
