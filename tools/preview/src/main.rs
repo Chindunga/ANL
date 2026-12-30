@@ -1177,7 +1177,7 @@ fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     if evs != vec![(7, aurora_gfx::sysabi::SURF_EV_CLOSED, 0, 0)] { surf_bad += 1; println!("FAIL: surface close gave {evs:?}"); }
     // Animation scheduling: a toast slides in, and the desktop asks for a frame every FRAME_MS while it moves,
     // then for nothing until it starts to slide out; with animations off it appears and goes at once.
-    use aurora_gfx::desktop::{ANIM_MS, FRAME_MS, NEVER};
+    use aurora_gfx::desktop::{TOAST_SPRING_MS, FRAME_MS, NEVER};
     use aurora_gfx::lock::TOAST_MS;
     let mut sched_bad = 0u64;
     let mut check = |ok: bool, what: String| if !ok { sched_bad += 1; println!("FAIL: {what}"); };
@@ -1187,13 +1187,13 @@ fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     let r = d.tick(t, s); step(d, "toast in", r);
     let mut slide = 0;
     while d.next_wake() <= t + FRAME_MS && slide < 60 { t += FRAME_MS; let r = d.tick(t, s); step(d, "toast slide", r); slide += 1; }
-    check((ANIM_MS / FRAME_MS..=ANIM_MS / FRAME_MS + 1).contains(&slide), format!("the toast slid in over {slide} frames"));
+    check((TOAST_SPRING_MS / FRAME_MS..=TOAST_SPRING_MS / FRAME_MS + 1).contains(&slide), format!("the toast slid in over {slide} frames"));
     let wake = d.next_wake();
-    check(wake == 100_000 + TOAST_MS - ANIM_MS, format!("after sliding in, the next tick is when it starts to go (asked {wake})"));
+    check(wake == 100_000 + TOAST_MS - TOAST_SPRING_MS, format!("after sliding in, the next tick is when it starts to go (asked {wake})"));
     t = wake;
     let mut out = 0;
     while d.toast.is_some() && out < 60 { let r = d.tick(t, s); step(d, "toast out", r); t += FRAME_MS; out += 1; }
-    check(d.toast.is_none() && (ANIM_MS / FRAME_MS..=ANIM_MS / FRAME_MS + 2).contains(&out), format!("the toast slid out over {out} frames"));
+    check(d.toast.is_none() && (TOAST_SPRING_MS / FRAME_MS..=TOAST_SPRING_MS / FRAME_MS + 2).contains(&out), format!("the toast slid out over {out} frames"));
     println!("animation: toast in over {slide} frames, out over {out}; next tick {}", if d.next_wake() == NEVER { String::from("none") } else { format!("at {}", d.next_wake()) });
     // Effects off, one by one: each frame is still checked against a full composition.
     d.set_effect("animations", false); step(d, "animations off", Redraw::Full);

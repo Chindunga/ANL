@@ -578,6 +578,8 @@ pub struct Desktop {
     sprite: Sprite,
     saved: Vec<u32>,
     saved_at: Option<(i32, i32)>,
+    /// The picture for the screen is the desktop layer and the pointer, nothing else.
+    bare: bool,
     drag: Option<(App, f32, f32)>,
     /// GPU layers: the display driver can compose a lifted window over the desktop (the kernel says so).
     pub layers_ok: bool,
@@ -692,8 +694,7 @@ impl Fx {
 }
 
 /// How long a toast takes to slide in (and out).
-pub const ANIM_MS: u64 = 200;
-const TOAST_SPRING_MS: u64 = 520;
+pub const TOAST_SPRING_MS: u64 = 520;
 /// Animation frames are asked for this often (the kernel paces presentation to the display).
 pub const FRAME_MS: u64 = 16;
 /// `next_wake` when nothing is scheduled.
@@ -736,7 +737,7 @@ impl Desktop {
             player: PlayerState::default(), tasks: task_manager::State::default(), media_requests: Vec::new(),
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
             user: p.user_name(), admin: p.is_admin(), home,
-            cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, zoom_unsaved: false, keys_lead: false, view_at: None, sprite, saved, saved_at: None, drag: None, layers_ok: false, lift: None, lift_seq: 0, resize: None, button: false,
+            cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, zoom_unsaved: false, keys_lead: false, view_at: None, sprite, saved, saved_at: None, bare: false, drag: None, layers_ok: false, lift: None, lift_seq: 0, resize: None, button: false,
             backdrop: None, trace: Vec::new(), shelf_focus: None, shelf_over: None, shelf: Default::default(), hit_signs: Vec::new(), keyboard_window: false,
             locked: None, lock_bg: None, toast: None, toast_at: 0.0, noted: 0, shelf_drawn: None, outline_drawn: None, caption_drawn: String::new(), asked_quietly: Vec::new(), own_asked: None, own_shown: String::new(), again: Default::default(), dark: false, now: 0, input_ms: 0, pressed: (0, 0, 0, 0), term_drag: None, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
             access: Access::default(), locale: intl::find("en-GB").unwrap_or(intl::DEFAULT), typing: typing::Typing::default(), announced: String::new(), announced_way: Vec::new(), announced_said: Vec::new(), ring: None, caption: String::new(), announced_note: String::new(), ime: None, ime_caption: String::new(),
@@ -4825,7 +4826,8 @@ impl Desktop {
         let sy = chrome::shelf_top(hf);
         let (lifted, coming) = (self.lift.as_ref().map(|l| l.app), self.motion.coming());
         let windows = self.wins.iter().filter(|w| !w.min && Some(w.app) != lifted && Some(w.app) != coming).filter_map(motion::layer_of).collect();
-        let scene = Scene { wallpaper: self.wall_full.as_ref().unwrap_or(&self.wall), windows, glass_from_y: (sy as usize).saturating_sub(48) };
+        let glass = (sy as usize).saturating_sub(48);
+        let scene = Scene { wallpaper: self.wall_full.as_ref().unwrap_or(&self.wall), windows, glass_from_y: glass };
         // What the chrome shows, worked out before composing (the closure may run twice when checking).
         let outline = self.outline();
         self.outline_drawn = outline;
@@ -4858,7 +4860,8 @@ impl Desktop {
             }
             motion.draw(cv);
             cv.turn(over);
-            now.draw(cv, fonts, &signs, accent, wf);
+            // (Its glass blurs what is under all of it, so `Compositor::clips` takes all of it or nothing.)
+            if cv.clip().3 > glass { now.draw(cv, fonts, &signs, accent, wf); }
             let info = BarInfo { app: &app, clock, find_open, accent, user, admin, unread, net, battery, volume, menus, desks, keys };
             chrome::bar_animated(cv, fonts, &info, wf, net_visual);
             cv.turn(0);
@@ -5143,14 +5146,15 @@ impl Desktop {
             self.draw_toast();
             self.draw_caption();
             self.comp.back.turn(0);
-            self.saved_at = None;
+            (self.saved_at, self.bare) = (None, false);
             self.draw_cursor();
             return;
         }
         let t0 = tsc();
         if self.comp.needs_compose() { self.compose_under(); }
         let t1 = tsc();
-        self.comp.back.blit_from(&self.comp.under);
+        self.restore_cursor();
+        self.comp.refresh(self.bare);
         let t2 = tsc();
         self.prof[1] = t1 - t0; self.prof[2] = t2 - t1;
         self.render_overlays();
@@ -5166,7 +5170,11 @@ impl Desktop {
         self.draw_overlays();
         self.comp.back.turn(0);
         self.comp.back.set_clip(None);
+        let covered = self.covered() || self.toast.is_some() || self.fades.on() || self.shelf.held.as_ref().is_some_and(|h| h.moved);
+        self.bare = !covered && self.comp.check_bare();
         self.keep_shot();
+        // (That may have begun to show the picture an area is chosen from.)
+        self.bare &= !self.shots.picking();
         self.saved_at = None;
         // A lifted window carries the pointer in its layer.
         if self.lift.is_none() { self.draw_cursor(); }

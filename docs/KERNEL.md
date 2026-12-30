@@ -1272,8 +1272,8 @@ kernel task scores lowest. The PIT tick (`kernel_wants_cpu0`), a doorbell ring a
 switch CPU 0 back to the kernel task at once, so the kernel loses at most the time to the next interrupt. `cpu`
 shows the milliseconds CPU 0 spent running programs (`CPU0_LENT_TICKS`). When a program becomes ready on another CPU and no idle
 application processor can take it, a dozing CPU 0 gets a reschedule interrupt at once (`kick_idle`).
-`desktopd` is built for the soft-float target: under emulation (QEMU TCG) its SSE build drew a Player step in
-40 to 80 ms against under 40 ms soft-float.
+`desktopd` and the decoders are built with SSE2 (`userland/x86_64-aurora-user-sse.json`); the kernel and all other programs
+do without. What draws many pixels in a row uses it by hand (`gfx/src/rows.rs`, see GRAPHICS.md, "What a frame costs").
 
 The time from wake-up to running is measured for servers (TSC, calibrated against the timer): `mem_stat` 32 to
 34 give the count, average and worst in microseconds, 35 the busy CPUs preempted, 36 the doorbell rings.

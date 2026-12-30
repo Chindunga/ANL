@@ -230,6 +230,8 @@ pub struct Compositor {
     pub clipped: u64,
     checks: u64,
     pub body_diffs: u64,
+    /// What of `under` was composed since [`Compositor::refresh`] took it over. None: all of it.
+    fresh: Option<Vec<Clip>>,
     /// Pixels composed (all compositions), and whether a composition used more than one rectangle yet.
     pub composed_px: u64,
     multi: bool,
@@ -248,7 +250,7 @@ impl Compositor {
     pub fn of_pixels(pw: usize, ph: usize, s: Scale) -> Self {
         let (w, h) = (s.points(pw), s.points(ph));
         Self { fold: None, w, h, under: Canvas::of_pixels(pw, ph, s, 0), back: Canvas::of_pixels(pw, ph, s, 0), damage: Damage::new(w as u32, h as u32), marks: 0,
-               needs_compose: true, verify: false, checks_held: false, ever_held: false, misses: 0, clipped: 0, checks: 0, body_diffs: 0, composed_px: 0, multi: false, whole_from: None, whole_seen: Vec::new(), trace: Vec::new(), layer_frame: false, still: false }
+               needs_compose: true, verify: false, checks_held: false, ever_held: false, misses: 0, clipped: 0, checks: 0, body_diffs: 0, fresh: None, composed_px: 0, multi: false, whole_from: None, whole_seen: Vec::new(), trace: Vec::new(), layer_frame: false, still: false }
     }
 
     // ------------------------------------------------------------ damage
@@ -344,8 +346,11 @@ impl Compositor {
     pub fn compose(&mut self, scene: &Scene, chrome: &mut dyn FnMut(&mut Canvas)) {
         let clips = self.clips(scene.glass_from_y);
         match &clips {
-            None => self.layers(None, scene, chrome),
-            Some(v) => for &c in v { self.layers(Some(c), scene, chrome); },
+            None => { self.fresh = None; self.layers(None, scene, chrome); }
+            Some(v) => {
+                if let Some(f) = &mut self.fresh { f.extend_from_slice(v); }
+                for &c in v { self.layers(Some(c), scene, chrome); }
+            }
         }
         if let Some(v) = clips {
             self.clipped += 1;
@@ -374,6 +379,24 @@ impl Compositor {
             self.composed_px += (self.w * self.h) as u64;
         }
         self.needs_compose = false;
+    }
+
+    /// Brings the picture for the screen up to the desktop layer. `bare`: it was that layer and nothing else, so what was not
+    /// composed since is there already.
+    pub fn refresh(&mut self, bare: bool) {
+        match self.fresh.replace(Vec::new()) {
+            Some(clips) if bare => for (x0, y0, x1, y1) in clips { self.back.copy_rect_from(&self.under, x0, y0, x1, y1); },
+            _ => self.back.blit_from(&self.under),
+        }
+    }
+    /// Test images: whether the picture for the screen is the desktop layer, as it should be with nothing drawn over it.
+    pub fn check_bare(&mut self) -> bool {
+        if !self.verify || self.checks_held || self.back.px == self.under.px { return true; }
+        let n = self.back.px.iter().zip(&self.under.px).filter(|(a, b)| a != b).count();
+        let i = self.back.px.iter().zip(&self.under.px).position(|(a, b)| a != b).unwrap_or(0);
+        self.misses += 1;
+        self.trace.push(format!("compose: {} pixels of the screen differ from a full composition with nothing over it, first at {},{}", n, i % self.under.pw, i / self.under.pw));
+        false
     }
 
     fn layers(&mut self, clip: Option<(usize, usize, usize, usize)>, scene: &Scene, chrome: &mut dyn FnMut(&mut Canvas)) {

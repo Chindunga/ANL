@@ -299,6 +299,20 @@ For display drivers, the kernel keeps both interfaces:
 Reset semantics are unchanged: after a wake from sleep, either op first reports a reset, and the driver sets
 up the device and redraws everything.
 
+**What a frame costs:**
+
+- **Rows, four pixels at a time.** Most of a frame is window pixels copied over others, shadows, and the blur under the shelf
+  and the bar. `gfx/src/rows.rs` does these by the row: `cover` (a window with its mask), `darken` (a shadow), `tinted` (glass)
+  and `blur`. With SSE2 (`desktopd`) four pixels are in a register; the kernel, which has none, runs the same steps in plain
+  Rust. The loops are written out because the userland is built for size, where the compiler makes no such loops by itself.
+  Each gives exactly what the plain way for one pixel gives (`blend_u8`, a sum divided by its count), and tests compare all of it.
+- **Only what was composed is copied.** `back` is `under` with the pointer and whatever else is over the desktop. While
+  nothing else is, a frame copies the composed parts and not the whole screen (`Compositor::refresh`). Test images compare the two
+  in each such frame (`check_bare`, trace `compose: N pixels of the screen differ ... with nothing over it`).
+- **The shelf with its glass** is left alone when nothing within the reach of its blur was composed.
+- Measured on the build machine with the settings of the image, at 1280x800 and at 3840x2160 (before, after): a whole frame 5.6
+  and 2.9 ms, 29 and 19 ms; a step of dragging a window 5.6 and 2.8 ms, 19 and 6 ms; a key in the Terminal 1.7 and 0.6 ms, 8 and 2.4 ms.
+
 **How damage is checked:**
 
 - Test images turn on the compositor's checks (`Desktop::set_verify`) in `desktopd`. Before each render with partial damage, the desktop keeps

@@ -1,6 +1,6 @@
 //! Software rasteriser. Colours are 0x00RRGGBB; shapes are anti-aliased via
 //! signed distance fields.
-use crate::scale::Scale;
+use crate::{rows, scale::Scale};
 use alloc::vec;
 use alloc::vec::Vec;
 use libm::{ceilf, fabsf, floorf, sqrtf};
@@ -513,19 +513,29 @@ impl Canvas {
         let y1 = (ceilf(y + h) as usize).min(cy1).min(by0 + bh);
         let ia = (ta.clamp(0.0, 1.0) * 255.0) as u32;
         let inner = r + 1.0;
+        // The columns that are wholly inside, in the rows that have no corner.
+        let inside = |xx: usize| { let fx = xx as f32 + 0.5; fx > x + 1.0 && fx < x + w - 1.0 };
+        let (in0, in1) = ((x0..x1).find(|&xx| inside(xx)).unwrap_or(x1), (x0..x1).rfind(|&xx| inside(xx)).map_or(x1, |xx| xx + 1));
         for yy in y0..y1 {
             let fy = yy as f32 + 0.5;
             let row_inner = fy > y + inner && fy < y + h - inner;
-            for xx in x0..x1 {
+            let mut xx = x0;
+            while xx < x1 {
+                if row_inner && xx == in0 && in0 < in1 && self.pturned == 0 {
+                    let (from, to) = ((yy - by0) * bw + in0 - bx0, yy * self.pw + in0);
+                    rows::tinted(&mut self.px[to..to + in1 - in0], &blurred[from..from + in1 - in0], tint, ia as u8);
+                    xx = in1;
+                    continue;
+                }
                 let fx = xx as f32 + 0.5;
-                let cov = if row_inner && fx > x + 1.0 && fx < x + w - 1.0 { 1.0 }
-                    else { (0.5 - sd_rrect(fx, fy, x, y, w, h, r)).clamp(0.0, 1.0) };
+                let cov = if row_inner && inside(xx) { 1.0 } else { (0.5 - sd_rrect(fx, fy, x, y, w, h, r)).clamp(0.0, 1.0) };
                 if cov > 0.0 {
                     let b = blurred[(yy - by0) * bw + (xx - bx0)];
                     let g = blend_u8(b, tint, ia);
                     let i = yy * self.pw + self.col(xx);
                     self.px[i] = if cov >= 1.0 { g } else { blend_u8(self.px[i], g, (cov * 255.0) as u32) };
                 }
+                xx += 1;
             }
         }
     }
@@ -541,15 +551,9 @@ impl Canvas {
             let sx0 = (cx0 as i32 - dx).max(0) as usize;
             let sx1 = (cx1 as i32 - dx).min(src.pw as i32).max(0) as usize;
             if sx0 >= sx1 { continue; }
-            let drow = ty as usize * self.pw;
-            let srow = sy * src.pw;
-            for sx in sx0..sx1 {
-                let m = mask[srow + sx] as u32;
-                if m == 0 { continue; }
-                let di = drow + (dx + sx as i32) as usize;
-                let sp = src.px[srow + sx];
-                self.px[di] = if m == 255 { sp } else { blend_u8(self.px[di], sp, m) };
-            }
+            let to = ty as usize * self.pw + (dx + sx0 as i32) as usize;
+            let from = sy * src.pw;
+            rows::cover(&mut self.px[to..to + sx1 - sx0], &src.px[from + sx0..from + sx1], &mask[from + sx0..from + sx1]);
         }
     }
 
@@ -562,19 +566,13 @@ impl Canvas {
             let ty = dy + sy as i32;
             if ty < cy0 as i32 || ty >= cy1 as i32 { continue; }
             let in_hole_row = sy >= hole.1 && sy < hole.3;
-            let drow = ty as usize * self.pw;
             let sx0 = (cx0 as i32 - dx).max(0) as usize;
             let sx1 = (cx1 as i32 - dx).min(aw as i32).max(0) as usize;
-            let mut sx = sx0;
-            while sx < sx1 {
-                if in_hole_row && sx >= hole.0 && sx < hole.2 { sx = hole.2; continue; }
-                let a = alpha[sy * aw + sx] as u32;
-                if a != 0 {
-                    let di = drow + (dx + sx as i32) as usize;
-                    self.px[di] = blend_u8(self.px[di], 0, a);
-                }
-                sx += 1;
-            }
+            let mut some = |a: usize, b: usize| if a < b {
+                let to = ty as usize * self.pw + (dx + a as i32) as usize;
+                rows::darken(&mut self.px[to..to + b - a], &alpha[sy * aw + a..sy * aw + b]);
+            };
+            if in_hole_row { some(sx0, sx1.min(hole.0)); some(sx0.max(hole.2), sx1); } else { some(sx0, sx1); }
         }
     }
 
@@ -624,6 +622,7 @@ impl Canvas {
 /// Separable box blur, in place.
 pub fn box_blur(buf: &mut [u32], w: usize, h: usize, r: usize) {
     if r == 0 || w == 0 || h == 0 { return; }
+    if 2 * r < rows::BLUR_MOST { return rows::blur(buf, w, h, r); }
     let d = (2 * r + 1) as u32;
     // Division by the window's width as a multiplication: exact for sums up to 255 * d while 255 * d * d < 2^24.
     if d <= 255 { let m = (1u32 << 24).div_ceil(d); blur_with(buf, w, h, r, |s| (s * m) >> 24) } else { blur_with(buf, w, h, r, |s| s / d) }
@@ -861,6 +860,39 @@ mod tests {
         let b: Vec<u32> = a.iter().map(|&c| mix(c, 0x0B_1020, 0.38)).collect();
         mix_all(&mut a, 0x0B_1020, 0.38);
         assert!(a == b);
+    }
+
+    /// Glass whose inside is done by the row is what each of its pixels by itself gives: at whole and broken places, over the edges of
+    /// the canvas and of a clip, with all of what is under it or a part.
+    #[test]
+    fn glass_matches_per_pixel() {
+        let mut n = 0x2545_F491u32;
+        let mut next = move |k: u32| { n ^= n << 13; n ^= n >> 17; n ^= n << 5; n % k };
+        for round in 0..1500 {
+            let (w, h) = (1 + next(90) as usize, 1 + next(70) as usize);
+            let mut cv = Canvas::new(w, h, 0);
+            for p in cv.px.iter_mut() { *p = next(1 << 24); }
+            let mut at = |k: u32| if next(2) == 0 { next(k) as f32 } else { next(k * 64) as f32 / 61.0 };
+            let (x, y, gw, gh, r) = (at(100) - 10.0, at(80) - 10.0, at(110), at(90), at(20));
+            let (radius, tint, a) = (1 + next(9) as usize, next(1 << 24), [0.0, 0.3, 0.64, 0.95, 1.0][next(5) as usize]);
+            let (bx, by) = ((x.max(0.0) as usize + next(4) as usize).min(w), (y.max(0.0) as usize + next(4) as usize).min(h));
+            let under = cv.blur_region(bx, by, (bx + next(110) as usize).min(w), (by + next(90) as usize).min(h), radius);
+            if next(3) == 0 { let (x, y) = (next(90) as usize, next(70) as usize); cv.set_clip(Some((x, y, x + next(60) as usize, y + next(60) as usize))); }
+            let mut want = cv.px.clone();
+            let (c, bh) = (cv.clip(), if under.w == 0 { 0 } else { under.px.len() / under.w });
+            for yy in under.y0.max(c.1)..(under.y0 + bh).min(c.3) { for xx in under.x0.max(c.0)..(under.x0 + under.w).min(c.2) {
+                let (fx, fy) = (xx as f32 + 0.5, yy as f32 + 0.5);
+                let inner = fy > y + r + 1.0 && fy < y + gh - r - 1.0 && fx > x + 1.0 && fx < x + gw - 1.0;
+                let cov = if inner { 1.0 } else { (0.5 - sd_rrect(fx, fy, x, y, gw, gh, r)).clamp(0.0, 1.0) };
+                if cov > 0.0 && (yy as f32) < ceilf(y + gh) && (xx as f32) < ceilf(x + gw) && yy as f32 >= floorf(y) && xx as f32 >= floorf(x) {
+                    let g = blend_u8(under.px[(yy - under.y0) * under.w + xx - under.x0], tint, (a * 255.0) as u32);
+                    let p = &mut want[yy * w + xx];
+                    *p = if cov >= 1.0 { g } else { blend_u8(*p, g, (cov * 255.0) as u32) };
+                }
+            } }
+            cv.glass_pre(x, y, gw, gh, r, &under, tint, a);
+            assert!(cv.px == want, "round {round}: {:?}", (x, y, gw, gh, r));
+        }
     }
 
     /// The rounded rectangles that skip the distance function where coverage is known draw exactly what the

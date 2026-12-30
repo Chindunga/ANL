@@ -21,6 +21,7 @@ pub mod paper;
 pub mod progmenu;
 pub mod provider;
 pub mod region;
+pub mod rows;
 pub mod sysui;
 pub mod text;
 pub mod theme;

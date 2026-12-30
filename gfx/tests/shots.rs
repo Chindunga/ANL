@@ -84,7 +84,12 @@ impl T {
         panic!("it is never done");
     }
     /// What is on the screen, without the pointer (which is put into a corner that is not looked at).
-    fn screen(&mut self) -> Vec<u32> { self.at(1279, 799); self.d.render().px.iter().map(|p| p & 0xFF_FFFF).collect() }
+    fn screen(&mut self) -> Vec<u32> {
+        self.at(1279, 799);
+        self.d.render();
+        assert_eq!(self.d.comp.misses, 0, "{:?}", self.d.trace);
+        self.d.back().px.iter().map(|p| p & 0xFF_FFFF).collect()
+    }
     fn part(px: &[u32], (x0, y0, x1, y1): (usize, usize, usize, usize)) -> Vec<u32> { (y0..y1).flat_map(|y| px[y * 1280 + x0..y * 1280 + x1].to_vec()).collect() }
     fn told(&self) -> (String, String) { self.d.a11y_tree().children.iter().rev().find(|n| n.name.starts_with("Screenshot")).map(|n| (n.name.clone(), n.value.clone())).unwrap_or_default() }
 }
