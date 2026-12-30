@@ -306,12 +306,18 @@ up the device and redraws everything.
   and `blur`. With SSE2 (`desktopd`) four pixels are in a register; the kernel, which has none, runs the same steps in plain
   Rust. The loops are written out because the userland is built for size, where the compiler makes no such loops by itself.
   Each gives exactly what the plain way for one pixel gives (`blend_u8`, a sum divided by its count), and tests compare all of it.
-- **Only what was composed is copied.** `back` is `under` with the pointer and whatever else is over the desktop. While
-  nothing else is, a frame copies the composed parts and not the whole screen (`Compositor::refresh`). Test images compare the two
-  in each such frame (`check_bare`, trace `compose: N pixels of the screen differ ... with nothing over it`).
+- **Only what was composed is copied.** `back` is `under` with the pointer and whatever else is over the desktop. A frame copies
+  the parts composed for it and those that something was drawn over in the last one, not the whole screen (`Compositor::refresh`);
+  each frame says where these are, or that they may be anywhere (`Compositor::drawn_over`: while a menu, a panel, a toast or the
+  like is there). Test images compare the rest with `under` in each such frame (trace `compose: N pixels of the screen differ from a
+  full composition where nothing is over it`).
+- **A window on its way** (opening, closing, to and from the shelf) is drawn over the finished desktop, of which nothing is
+  composed again meanwhile (`Run::over` in `gfx/src/desktop/motion.rs`). A window that reaches under the bar or the shelf
+  moves in the desktop layer, below them.
 - **The shelf with its glass** is left alone when nothing within the reach of its blur was composed.
 - Measured on the build machine with the settings of the image, at 1280x800 and at 3840x2160 (before, after): a whole frame 5.6
   and 2.9 ms, 29 and 19 ms; a step of dragging a window 5.6 and 2.8 ms, 19 and 6 ms; a key in the Terminal 1.7 and 0.6 ms, 8 and 2.4 ms.
+  A step of a window that opens (770x486, at 1280x800) took 16 ms and takes 6.
 
 **How damage is checked:**
 

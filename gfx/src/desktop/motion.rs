@@ -36,6 +36,12 @@ struct Run {
     /// The picture with its layer, its edge around the window, and which drawing of the window it shows.
     shown: Option<(ImageHandle, LayerId, i32)>,
     gen: u32,
+    /// It moves over the finished desktop, of which nothing is put together again meanwhile. Not so where the bar or the shelf
+    /// lies over the window: there it moves under them. (That the shelf's glass has a little of a shadow in its blur is not seen
+    /// for so short a time.)
+    over: bool,
+    /// Where it was drawn last, in pixels: left, top, width, height.
+    at: (i32, i32, i32, i32),
     /// When it began (0: it begins with the next tick), and in how many frames it has been.
     since: u64,
     frames: u32,
@@ -50,9 +56,17 @@ impl Motion {
     pub(super) fn on(&self) -> bool { self.run.is_some() }
     /// The window that is not among the others for now, though it is open.
     pub(super) fn coming(&self) -> Option<App> { self.run.as_ref().filter(|r| r.way.comes()).map(|r| r.app) }
-    /// Draws the window that moves, inside the canvas's clip. (An image that is gone draws nothing: the frame after puts it right.)
-    pub(super) fn draw(&mut self, cv: &mut Canvas) {
-        if self.on() { let _ = self.scene.draw(&mut self.queue, &self.pool, cv); }
+    /// Draws the window that moves, inside the canvas's clip, if it goes `over` the desktop or if it does not. (An image that is gone
+    /// draws nothing: the frame after puts it right.)
+    pub(super) fn draw(&mut self, cv: &mut Canvas, over: bool) {
+        if self.run.as_ref().is_some_and(|r| r.over == over) { let _ = self.scene.draw(&mut self.queue, &self.pool, cv); }
+    }
+    /// Where that is over the desktop, in points.
+    pub(super) fn over(&self, s: Scale) -> Vec<crate::compositor::Clip> {
+        self.run.iter().filter(|r| r.over && r.shown.is_some()).map(|r| {
+            let r = in_points(s, Region::from_i32(r.at.0, r.at.1, r.at.0.saturating_add(r.at.2), r.at.1.saturating_add(r.at.3)));
+            (r.x0 as usize, r.y0 as usize, r.x1 as usize, r.y1 as usize)
+        }).collect()
     }
 }
 
@@ -117,7 +131,7 @@ impl Desktop {
         // (Its size may be another one than last time.)
         self.motion.scene = scene::Scene::new(self.screen.0 as u32, self.screen.1 as u32);
         let k = self.scale.times();
-        let mut run = Run { way, app, r, shelf: (x * k, (place.y + chrome::SHELF_MID) * k, place.icon * k), shown: None, gen, since: 0, frames: 0 };
+        let mut run = Run { way, app, r, shelf: (x * k, (place.y + chrome::SHELF_MID) * k, place.icon * k), shown: None, gen, over: self.stands_clear(i, 0.0), at: (0, 0, 0, 0), since: 0, frames: 0 };
         if !way.comes() {
             let Some(shown) = self.picture_of(i, None) else { return };
             run.shown = Some(shown);
@@ -178,7 +192,8 @@ impl Desktop {
             c.commit(pool).is_ok()
         });
         if !moved { return self.settle_motion_now(); }
-        for r in scene.take_damage() { self.comp.recompose(in_points(s, r)); }
+        run.at = place;
+        for r in scene.take_damage() { if run.over { self.comp.present(in_points(s, r)) } else { self.comp.recompose(in_points(s, r)) } }
     }
 
     /// The end of a movement: the window is where it belongs, or gone.
@@ -188,7 +203,7 @@ impl Desktop {
         // (Without asking for memory: a layer that stayed without its image would be in the way of every movement after this one.)
         scene.clear();
         if let Some((image, ..)) = run.shown { let _ = pool.destroy(image); }
-        for r in scene.take_damage() { self.comp.recompose(in_points(self.scale, r)); }
+        for r in scene.take_damage() { let r = in_points(self.scale, r); if run.over { self.comp.present(r) } else { self.comp.recompose(r) } }
         if run.way.comes() { if let Some(i) = self.idx(run.app) { self.dirty_region(self.win_extent(i)); } }
         self.trace.push(format!("wm: {} {} in {} step(s)", run.app.name(), run.way.word(), run.frames));
     }
@@ -198,7 +213,7 @@ impl Desktop {
         let Some(run) = self.motion.run.as_mut() else { return false };
         // The first frame has shown what it begins with.
         if run.since == 0 { run.since = self.now.saturating_sub(FRAME_MS).max(1); }
-        self.comp.recompose_later();
+        if run.over { self.comp.layer_moved() } else { self.comp.recompose_later() }
         true
     }
     pub(super) fn motion_wake(&self) -> Option<u64> { self.motion.run.as_ref().map(|r| if r.since == 0 { 0 } else { self.now + FRAME_MS }) }

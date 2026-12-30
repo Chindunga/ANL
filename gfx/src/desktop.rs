@@ -578,8 +578,6 @@ pub struct Desktop {
     sprite: Sprite,
     saved: Vec<u32>,
     saved_at: Option<(i32, i32)>,
-    /// The picture for the screen is the desktop layer and the pointer, nothing else.
-    bare: bool,
     drag: Option<(App, f32, f32)>,
     /// GPU layers: the display driver can compose a lifted window over the desktop (the kernel says so).
     pub layers_ok: bool,
@@ -737,7 +735,7 @@ impl Desktop {
             player: PlayerState::default(), tasks: task_manager::State::default(), media_requests: Vec::new(),
             find_open: false, query: String::new(), sel: 0, hits: Vec::new(),
             user: p.user_name(), admin: p.is_admin(), home,
-            cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, zoom_unsaved: false, keys_lead: false, view_at: None, sprite, saved, saved_at: None, bare: false, drag: None, layers_ok: false, lift: None, lift_seq: 0, resize: None, button: false,
+            cursor: (w as i32 / 2, h as i32 / 2), zoom: 1, zoom_unsaved: false, keys_lead: false, view_at: None, sprite, saved, saved_at: None, drag: None, layers_ok: false, lift: None, lift_seq: 0, resize: None, button: false,
             backdrop: None, trace: Vec::new(), shelf_focus: None, shelf_over: None, shelf: Default::default(), hit_signs: Vec::new(), keyboard_window: false,
             locked: None, lock_bg: None, toast: None, toast_at: 0.0, noted: 0, shelf_drawn: None, outline_drawn: None, caption_drawn: String::new(), asked_quietly: Vec::new(), own_asked: None, own_shown: String::new(), again: Default::default(), dark: false, now: 0, input_ms: 0, pressed: (0, 0, 0, 0), term_drag: None, last_input: 0, shift: false, idle_ms: IDLE_LOCK_MS, fx: Fx::default(),
             access: Access::default(), locale: intl::find("en-GB").unwrap_or(intl::DEFAULT), typing: typing::Typing::default(), announced: String::new(), announced_way: Vec::new(), announced_said: Vec::new(), ring: None, caption: String::new(), announced_note: String::new(), ime: None, ime_caption: String::new(),
@@ -4858,7 +4856,7 @@ impl Desktop {
                 cv.set_clip(Some(clip));
                 cv.set_pixel_clip(px);
             }
-            motion.draw(cv);
+            motion.draw(cv, false);
             cv.turn(over);
             // (Its glass blurs what is under all of it, so `Compositor::clips` takes all of it or nothing.)
             if cv.clip().3 > glass { now.draw(cv, fonts, &signs, accent, wf); }
@@ -4910,14 +4908,18 @@ impl Desktop {
         if i != top { return None; }
         let (x0, y0, x1, y1) = lift_extent(self.wins[i].r);
         if (x1 - x0) as usize > self.w || (y1 - y0) as usize > self.h { return None; }
-        // The chrome is drawn over the windows (the bar, and the shelf's glass, which blurs what is under it): a
-        // window that reaches under it stays in the desktop layer, where the chrome covers it.
+        // (A window that reaches under the chrome stays in the desktop layer, where the chrome covers it.)
+        self.stands_clear(i, 48.0).then_some(i)
+    }
+
+    /// Nothing of the chrome is drawn over window `i`: neither the bar nor the shelf with what is `near` it (its glass blurs what is up to
+    /// 48 points away).
+    fn stands_clear(&mut self, i: usize, near: f32) -> bool {
         let (sx0, sy0, sx1, sy1) = self.solid_extent(i);
         let chrome::ShelfPlace { x: gx, y: gy, w: gw, .. } = self.shelf_place();
-        let glass = ((gx - 48.0) as i32, (gy - 48.0) as i32, (gx + gw + 48.0) as i32, self.h as i32);
+        let glass = ((gx - near) as i32, (gy - near) as i32, (gx + gw + near) as i32, self.h as i32);
         let under_glass = sx0 < glass.2 && glass.0 < sx1 && sy1 > glass.1;
-        if sy0 < BAR_H as i32 + 2 || under_glass { return None; }
-        Some(i)
+        sy0 >= BAR_H as i32 + 2 && !under_glass
     }
 
     /// Where window `i` and the visible part of its shadow (coverage above 4 of 255) are, in desktop coordinates.
@@ -5146,7 +5148,8 @@ impl Desktop {
             self.draw_toast();
             self.draw_caption();
             self.comp.back.turn(0);
-            (self.saved_at, self.bare) = (None, false);
+            self.saved_at = None;
+            self.comp.drawn_over(None);
             self.draw_cursor();
             return;
         }
@@ -5154,7 +5157,7 @@ impl Desktop {
         if self.comp.needs_compose() { self.compose_under(); }
         let t1 = tsc();
         self.restore_cursor();
-        self.comp.refresh(self.bare);
+        self.comp.refresh();
         let t2 = tsc();
         self.prof[1] = t1 - t0; self.prof[2] = t2 - t1;
         self.render_overlays();
@@ -5164,6 +5167,8 @@ impl Desktop {
     /// What lies over the windows, all of it on the primary output: a shadow that reaches over its edge must not show
     /// on the other output that is next in memory, which may stand somewhere else.
     fn render_overlays(&mut self) {
+        self.comp.back.set_clip(Some((0, BAR_H as usize + 2, self.w, self.h)));
+        self.motion.draw(&mut self.comp.back, true);
         self.comp.back.set_clip(Some((0, 0, self.w, self.h)));
         let over = self.over();
         self.comp.back.turn(over);
@@ -5171,10 +5176,10 @@ impl Desktop {
         self.comp.back.turn(0);
         self.comp.back.set_clip(None);
         let covered = self.covered() || self.toast.is_some() || self.fades.on() || self.shelf.held.as_ref().is_some_and(|h| h.moved);
-        self.bare = !covered && self.comp.check_bare();
+        self.comp.drawn_over((!covered).then(|| self.motion.over(self.scale)));
         self.keep_shot();
         // (That may have begun to show the picture an area is chosen from.)
-        self.bare &= !self.shots.picking();
+        if self.shots.picking() { self.comp.drawn_over(None); }
         self.saved_at = None;
         // A lifted window carries the pointer in its layer.
         if self.lift.is_none() { self.draw_cursor(); }
