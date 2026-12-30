@@ -259,6 +259,8 @@ impl Remote {
         let switch_query = req.len() == 1 && wire::CALLS.iter().any(|&(id, name)| id == req[0] && name == "switching");
         if !ipc::provider_call_allowed(permit_calls, p.switching(), switch_query) { return false; }
         let ans = wire::serve(p, &req).unwrap_or_default();
+        // It may have been a PIN.
+        aurora_gfx::wire::wipe(&mut req);
         // An answer that does not fit is not sent at all; the desktop shows the call as failed.
         let ans = if ans.len() > ipc::ANS_MAX { Vec::new() } else { ans };
         if !ans.is_empty() && !proc::poke(self.pid, c.ans_addr, &ans) { return false; }

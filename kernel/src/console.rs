@@ -76,6 +76,14 @@ pub(crate) struct Console { pub(crate) s: Sess, pub(crate) queue: VecDeque<Strin
 pub(crate) struct Pending { pub(crate) req: proc::CallReq, pub(crate) perm: apppkg::Perms, pub(crate) app: String, pub(crate) at: u64, pub(crate) detail: String }
 
 impl Console {
+    /// Why the backups cannot be changed or made from Settings now: a program holds what they write to. (There is no
+    /// program there whose own lock would not count.)
+    fn backup_blocked(&mut self, words: &[&str]) -> Option<Vec<String>> {
+        if !self.s.cred().admin { return None; }
+        let why = self.s.backup_write_blocked(words, &mut |p| self.locks.write_blocked(p, 0).map(|h| format!("{} is locked by process {}", p, h)))?;
+        Some(alloc::vec![format!("{}backup: {}", aurora_gfx::provider::style::ERR, why)])
+    }
+
     /// What the desktop would find if it asked now for a permission prompt or an elevation request: when this
     /// changes, `desktopd` is ticked at once (otherwise only when it asked to be).
     pub(crate) fn ui_ask(&self) -> u64 {
@@ -184,13 +192,12 @@ impl Provider for Console {
                 return alloc::vec![format!("{}backup: a file in the restore destination is locked by another program", aurora_gfx::provider::style::ERR)];
             }
         }
-        // GUI backups have no user PID whose exclusive lock to exempt.
-        if words.as_slice() == ["now"] && self.s.cred().admin {
-            if let Some(why) = self.s.backup_write_blocked(&words, &mut |p| self.locks.write_blocked(p, 0).map(|h| format!("{} is locked by process {}", p, h))) {
-                return alloc::vec![format!("{}backup: {}", aurora_gfx::provider::style::ERR, why)];
-            }
-        }
-        self.s.backup_view(args)
+        self.backup_blocked(&words).unwrap_or_else(|| self.s.backup_view(args))
+    }
+    fn backup_state(&mut self) -> aurora_gfx::provider::Backups { self.s.backup_state() }
+    fn backup_on(&mut self, disk: &str, pass: &str) -> Vec<String> {
+        let words = ["to", disk, pass];
+        self.backup_blocked(&words).unwrap_or_else(|| self.s.backup_ask(&words))
     }
     fn file_do(&mut self, what: aurora_gfx::provider::FileDo, path: &str, to: &str) -> Result<bool, String> {
         // Desktop actions have the session's DAC/MAC rights, but do not

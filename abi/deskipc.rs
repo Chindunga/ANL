@@ -45,7 +45,8 @@ pub const MAGIC: u32 = 0x4B53_4544; // "DESK"
 /// packages and grants. 29: `app_face` also says which files the app opens. 30: `Init` says how large the screen is in millimetres, and
 /// `ScreenSize` when that changes. 31: what is in a folder comes with when it was changed. 32: `Glance`, and the provider's `glance`
 /// (a quick look at a file). 33: `Preview`, and the provider's `preview` (small pictures in a folder).
-pub const VERSION: u32 = 33;
+/// 34: the provider's `backup_state` and `backup_on` (backups are turned on in Settings).
+pub const VERSION: u32 = 34;
 /// Messages from the kernel (the first byte; sender pid 0).
 pub const MSG_HELLO: u8 = 1;
 pub const MSG_WAKE: u8 = 2;

@@ -125,6 +125,18 @@ fn every_control(right: bool) {
         check(&mut d, p, page);
         key(&mut d, p, Key::SwitchTab(false));
     }
+    // Backups that are off: a disk and a passphrase, which is not told.
+    p.config.push(("backups-off".into(), String::new()));
+    key(&mut d, p, Key::SwitchTab(true));
+    check(&mut d, p, "Backups, off");
+    // The disk that has some is chosen first; the other one's passphrase is new, and typed twice.
+    while on(&d).name != "vault" { key(&mut d, p, Key::Tab); }
+    key(&mut d, p, Key::Up);
+    assert_eq!(on(&d).name, "stick");
+    while on(&d).name != "Passphrase" { key(&mut d, p, Key::Tab); }
+    for c in "correct".chars() { key(&mut d, p, Key::Char(c)); }
+    let said = format!("{:?}", window(&d, App::Settings));
+    assert!(!said.contains("correct") && said.contains("The same again") && said.contains("At least 8 characters."), "{said}");
     d.close(App::Settings);
     d.ensure_open(App::Software, p);
     for tab in ["Browse", "Installed", "History"] {

@@ -413,11 +413,13 @@ Since 2026-12-22:
   it as the only disk: alice signs in with her old PIN and reads her private file, and the admin reads theirs.
   Private files sit unencrypted on the new volume until their owner (or the admin, through escrow) signs in;
   this is documented, with `disk scrub` for the freed blocks.
-- **Graphical backup and restore.** Settings > Backups shows the state and the snapshots the person may see,
-  with Back up now (admin) and Restore home folder. Restore copies the home folder from the selected snapshot into
+- **Graphical backup and restore.** In Settings > Backups an administrator turns backups on (a disk, a passphrase), says how
+  often they are made and turns them off; everybody sees their state and the snapshots they may see, with Back up now (admin)
+  and Restore home folder. Restore copies the home folder from the selected snapshot into
   a new `Restored-<date>-<time>` folder and opens it in Files. It goes through a direct desktop call
-  (`Provider::backup`, call 44) limited to status, list, now and restore. Tested in the `backup` suite: the admin
-  deletes a file, restores the home folder from the page, and reads the file in the restored folder.
+  (`Provider::backup`, call 44; `backup_state` and `backup_on`, 81 and 82). Tested in the `backup` suite: the admin
+  deletes a file, restores the home folder from the page, reads the file in the restored folder, turns backups off and,
+  with the passphrase of those on the disk, on again.
   Screenshot: `docs/evidence/backup-settings.png`.
 - **Recovery media**: the installer image with the host tool (BOOT-RECOVERY.md), as before. There is no
   bootable restore environment that runs `tm-rebuild` without a second machine.

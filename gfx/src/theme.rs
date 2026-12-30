@@ -111,6 +111,12 @@ pub fn tf(english: &'static str, with: &[&dyn core::fmt::Display]) -> alloc::str
 /// What the system says of itself (Settings > About and Status, Files), told in English: in the current locale, as far as it is
 /// known there.
 pub fn told(english: &str) -> alloc::string::String { intl::system::told(&locale(), english) }
+/// A sentence begins with a capital letter.
+pub fn capital(t: &str) -> alloc::string::String {
+    let mut t = alloc::string::String::from(t);
+    if let Some(first) = t.get_mut(..1) { first.make_ascii_uppercase(); }
+    t
+}
 /// How many things there are, in words.
 pub fn items(n: u64) -> alloc::string::String { intl::msg_count(&locale(), intl::Counted::Items, n) }
 

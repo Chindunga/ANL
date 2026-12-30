@@ -1,5 +1,5 @@
 //! A system for the tests of the desktop's windows.
-use aurora_gfx::provider::{Answer, AppFace, ElevateReq, FileDo, FileWork, Found, HardwareSnapshot, Health, Item, MediaInfo, PermGroup, PermRow, PkgRow, Person, Power, PrinterRow, PrinterSearch, PromptReq, Provider, Run, ServiceRow, TaskRow, UpdateNote, TaskSnapshot, Vol};
+use aurora_gfx::provider::{Answer, AppFace, BackupDisk, Backups, ElevateReq, FileDo, FileWork, Found, HardwareSnapshot, Health, Item, MediaInfo, PermGroup, PermRow, PkgRow, Person, Power, PrinterRow, PrinterSearch, PromptReq, Provider, Run, ServiceRow, TaskRow, UpdateNote, TaskSnapshot, Vol};
 
 /// A system with something of everything. What the desktop asks of it is in `asked`.
 #[derive(Default)]
@@ -84,10 +84,15 @@ impl Provider for Full {
     fn health(&mut self) -> Vec<Health> { vec![Health { area: "Network".into(), level: 0, state: "Connected".into(), fix: String::new() }, Health { area: "Storage".into(), level: 1, state: "Nearly full".into(), fix: "Delete something".into() }] }
     fn backup(&mut self, a: &str) -> Vec<String> {
         match a {
-            "" => vec!["Backups go to Stick".into()],
             "list" => vec!["1  2026-12-20 10:00  12  3 MiB".into(), "2  2026-12-21 10:00  14  3 MiB".into()],
             a => vec![self.ask(a).unwrap_or_default()],
         }
+    }
+    fn backup_state(&mut self) -> Backups {
+        let off = self.config.iter().any(|c| c.0 == "backups-off");
+        let disk = |at: &str, has| BackupDisk { at: at.into(), name: at.into(), fs: "exFAT".into(), free: "3 GiB".into(), has };
+        if off { return Backups { disks: vec![disk("stick", false), disk("vault", true)], ..Backups::default() }; }
+        Backups { on: true, disk: "Stick".into(), open: true, every: 60, last: "2026-12-21 10:00".into(), ..Backups::default() }
     }
     fn task_snapshot(&mut self) -> TaskSnapshot {
         let row = |pid, can_end| TaskRow { pid, name: format!("prog{pid}"), owner: "alice".into(), state: "ready", cpu_ms: 5, pages: 9, files: 0, net: 0, can_end };

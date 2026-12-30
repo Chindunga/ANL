@@ -1191,7 +1191,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
     }
 
     /// `dispatch`, then a record in the audit log for calls that change who can do what.
-    fn dispatch_audited(&mut self, id: u8, name: &str, a: &[&str], r: &mut Run) {
+    pub(crate) fn dispatch_audited(&mut self, id: u8, name: &str, a: &[&str], r: &mut Run) {
         let who = self.me.name.clone();
         self.dispatch(id, name, a, r);
         let Some(what) = audit::describe(id, a) else { return };
@@ -2413,6 +2413,8 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn update_note(&mut self) -> Option<aurora_gfx::provider::UpdateNote> { Session::update_note(self) }
     fn updates_check(&mut self) -> Result<(), String> { self.host.updates_check() }
     fn backup(&mut self, args: &str) -> Vec<String> { self.backup_view(args) }
+    fn backup_state(&mut self) -> aurora_gfx::provider::Backups { Session::backup_state(self) }
+    fn backup_on(&mut self, disk: &str, pass: &str) -> Vec<String> { self.backup_ask(&["to", disk, pass]) }
     fn file_do(&mut self, what: FileDo, path: &str, to: &str) -> Result<bool, String> { Session::file_do(self, what, path, to) }
     fn file_work(&mut self) -> Result<Option<FileWork>, String> { Session::file_work(self) }
     fn file_stop(&mut self) { Session::file_stop(self) }

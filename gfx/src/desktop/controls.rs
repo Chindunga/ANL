@@ -36,11 +36,16 @@ pub(super) const WHEN: u8 = 24;
 const SET: u8 = 25;
 const VIEW: u8 = 26;
 const HEADS: u8 = 27;
+pub(super) const AGAIN: u8 = 28;
+pub(super) const EVERY: u8 = 29;
 const SWITCHES: u8 = 32;
 
 /// Where the keyboard is in a window: a control, the item of it, and whether to outline it.
 #[derive(Clone, Copy, Default)]
 pub(super) struct At { pub id: Option<u8>, pub item: usize, pub ring: bool }
+
+/// Which of two fields on a page of Settings the keyboard is in.
+pub(super) fn typing(at: At) -> Option<bool> { match at.id { Some(NAME) => Some(false), Some(AGAIN) => Some(true), _ => None } }
 
 /// What the keys do on a control.
 #[derive(Clone, Copy, PartialEq)]
@@ -255,21 +260,39 @@ impl Desktop {
                 }).collect();
                 v.push(Control { id: MAIN, kind: Kind::Own, nodes });
             }
-            5 => {
+            crate::backups::PAGE => {
+                use crate::backups::{self, Act};
                 let b = &s.backups;
-                let (now, restore) = sysui::backup_buttons(w);
-                let status: Vec<&str> = b.status.iter().map(|l| l.trim()).collect();
-                v.push(Control::new(0, Kind::Said, Node::new(Role::Status, if status.is_empty() { String::from(tr("No answer from the backup service.")) } else { status.join(", ") }, below)));
-                v.push(Control::button(FIRST, tr("Back up now"), now, self.admin));
-                v.push(Control::button(SECOND, tr("Restore home folder"), restore, !b.snaps.is_empty()));
-                let (n, cap) = (b.snaps.len(), sysui::snap_capacity(h));
-                let top = b.sel.saturating_sub(cap.saturating_sub(1));
-                let rows = b.snaps.iter().enumerate().fold(list(tr("Snapshots")), |l, (k, sn)| {
-                    let place = if (top..top + cap).contains(&k) { sysui::snap_row_rect(w, k - top) } else { below };
-                    l.child(row(tf("Snapshot {}, {}", &[&sn.n, &sn.when]), place, k, n, k == b.sel).value(tf("{} files", &[&sn.files])))
-                });
-                if n > 0 { v.push(Control::new(MAIN, Kind::Own, rows)); }
-                if !b.msg.is_empty() { v.push(Control::message(&told(&b.msg), foot)); }
+                let (state, more, _) = b.told(self.admin);
+                v.push(Control::new(0, Kind::Said, Node::new(Role::Status, format!("{}. {}", state, more), backups::card_rect(w)).live(Live::Quiet)));
+                if b.now.on {
+                    v.push(Control::new(EVERY, Kind::Own, Node::new(Role::Slider, tr("How often"), backups::every_rect(w)).value(backups::every(b.now.every)).states(if self.admin { 0 } else { DISABLED })));
+                    for ((act, name, on), r) in b.actions(self.admin).into_iter().zip(backups::buttons(w)) {
+                        v.push(Control::button(match act { Act::Now => FIRST, Act::Restore => SECOND, Act::Off => THIRD }, name, r, on));
+                    }
+                    let (n, cap) = (b.snaps.len(), backups::capacity(h));
+                    let top = backups::first(b.sel, cap);
+                    let rows = b.snaps.iter().enumerate().fold(list(tr("Snapshots")), |l, (k, sn)| {
+                        let place = if (top..top + cap).contains(&k) { backups::row_rect(w, k - top) } else { below };
+                        l.child(row(tf("Snapshot {}, {}", &[&sn.n, &sn.when]), place, k, n, k == b.sel).value(tf("{} files", &[&sn.files])))
+                    });
+                    if n > 0 { v.push(Control::new(MAIN, Kind::Own, rows)); }
+                } else if b.asks(self.admin) {
+                    let (n, cap, twice) = (b.now.disks.len(), backups::disk_capacity(h), b.twice());
+                    let top = backups::first(b.disk, cap);
+                    let rows = b.now.disks.iter().enumerate().fold(list(&told("Disk")), |l, (k, d)| {
+                        let place = if (top..top + cap).contains(&k) { backups::disk_rect(w, k - top) } else { below };
+                        l.child(row(d.name.clone(), place, k, n, k == b.disk).value(backups::about_disk(d)))
+                    });
+                    v.push(Control::new(MAIN, Kind::Own, rows));
+                    let [one, two, go] = b.form(w, h);
+                    let secret = |name, r, t: &str| Node::new(Role::TextField, name, r).value(crate::a11y::secret_value(t.chars().count()));
+                    v.push(Control::new(NAME, Kind::Own, secret(tr("Passphrase"), one, &b.pass)));
+                    if twice { v.push(Control::new(AGAIN, Kind::Own, secret(tr("The same again"), two, &b.again))); }
+                    v.push(Control::button(SET, tr("Turn on"), go, b.ready()));
+                    v.push(Control::message(b.about_pass(), Rect::new(16.0, one.y + one.h + 4.0, w - 32.0, 20.0)));
+                }
+                if !b.msg.is_empty() { v.push(Control::message(&backups::said(&b.msg), foot)); }
             }
             crate::region::PAGE => {
                 use crate::region;

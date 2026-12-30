@@ -4311,7 +4311,7 @@ def backup_smoke():
         n = q.mark(); q.click(*settings_tab("Backups")); require(r"settings: page Backups", n, 10)
         require(r"backups: 2 snapshot\(s\) shown", n, 20)
         time.sleep(0.5); q.shot("backup-settings")
-        n = q.mark(); q.click(*settings_at(488, 235))
+        n = q.mark(); q.click(*settings_at(332, 243))
         require(r"backups: restore home from snapshot 2: done", n, 60)
         require(r"wm: (?:focus|open) Files", n, 10)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n, 10)
@@ -4320,6 +4320,20 @@ def backup_smoke():
         m = re.search(r"(Restored-[0-9A-Za-z.\-]+)", log()[n:])
         if not m: failures.append("Settings > Backups: no Restored- folder in the home folder")
         else: q.run(f"read ~/{m.group(1)}/admin-note.txt", r"out: kept by the admin")
+        # Off, and on again in Settings: the disk with the backups is chosen, and only their own passphrase opens them.
+        q.run("open settings"); time.sleep(1.0)
+        n = q.mark(); q.click(*settings_tab("Backups")); require(r"backups: 2 snapshot\(s\) shown", n, 20)
+        n = q.mark(); q.click(*settings_at(546, 243)); time.sleep(0.5)
+        if re.search(r"backups: turned off", log()[n:]): raise RuntimeError("one press turned the backups off")
+        q.click(*settings_at(546, 243)); require(r"backups: turned off: done", n, 20); require(r"backups: off, \d+ disk\(s\) to choose", n, 10)
+        n = q.mark(); q.mon("sendkey ret", 0.3); q.type("wrong-horse-battery"); require(r"backups: turned on: failed", n, 30)
+        time.sleep(0.5); q.shot("backup-settings-off")
+        n = q.mark(); q.type("correct-horse-battery"); require(r"backups: turned on: done", n, 30)
+        require(r"backups: back up now: done", n, 90); require(r"backups: 3 snapshot\(s\) shown", n, 10)
+        if re.search(r"horse", log()[n:]): raise RuntimeError("the passphrase is in the log")
+        n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n, 10); q.run("shut settings")
+        n = q.mark(); q.run("audit", r"out: [^\n]*backup to aurora-data")
+        if re.search(r"horse", log()[n:]): raise RuntimeError("the passphrase is in the audit log")
         q.run("sync")
         time.sleep(1)
     finally:
@@ -6944,6 +6958,8 @@ def desktop_fundamentals(q, require):
     for area in ["Network", "Storage", "Updates", "Backup"]:
         require(r"status: " + area + r" (ok|look|problem): ", k, 10)
     time.sleep(0.6); q.shot("settings-status")
+    # A row leads to where something can be done about it.
+    k = q.mark(); q.click(*settings_at(300, 380, 156)); require(r"settings: page Backups", k, 10)
     # The switcher: Alt+Tab shows every window with the one coming forward.
     k = q.mark(); q.mon("sendkey alt-tab", 0.3)
     require(r"switcher: \d+ window\(s\), \S[^\n]* in front", k, 10)

@@ -54,12 +54,12 @@ pub fn updates(pending: &[String], installed: usize, server: Option<UpdateNote>)
 
 /// The backup service: set up or not, when it last ran, whether it can run.
 pub fn backups(configured: bool, unlocked: bool, connected: bool, every_min: u64, last: u64, now: u64, zone: Zone) -> Health {
-    if !configured { return row("Backup", 1, "not set up", "Connect a disk and run `backup to <disk>` (admin)"); }
+    if !configured { return row("Backup", 1, "not set up", "Connect a disk and turn them on in Backups (admin)"); }
     let ago = if last == 0 { String::from("never ran") } else { format!("last ran {}", crate::backup::when(last, zone)) };
     if !connected { return row("Backup", 2, format!("backup disk not connected; {}", ago), "Connect the backup disk; the next backup runs by itself"); }
     if !unlocked { return row("Backup", 1, format!("waiting for the admin to sign in; {}", ago), "Sign in as the admin once to open the backup key"); }
     let overdue = every_min > 0 && now > last + 2 * every_min * 60;
-    if overdue && last != 0 { return row("Backup", 2, format!("overdue; {}", ago), "Run `backup now`, and `backup show` if it fails"); }
+    if overdue && last != 0 { return row("Backup", 2, format!("overdue; {}", ago), "Back up now in Backups: it says what is in the way"); }
     row("Backup", 0, format!("every {} min; {}", every_min, ago), "")
 }
 
@@ -122,7 +122,7 @@ mod tests {
         assert_eq!((updates(&[], 3, gone(false)).level, updates(&[], 3, gone(true)).state.as_str()), (0, "here: no answer"));
         let u = updates(&[String::from("notes")], 3, gone(true));
         assert!(u.state.contains("notes") && u.fix.contains("pkg update"));
-        assert!(backups(false, false, false, 0, 0, 0, Zone::fixed(0)).fix.contains("backup to"));
+        assert!(backups(false, false, false, 0, 0, 0, Zone::fixed(0)).fix.contains("in Backups"));
         assert_eq!(backups(true, true, false, 60, 100, 200, Zone::fixed(0)).level, 2);
         assert_eq!(backups(true, false, true, 60, 100, 200, Zone::fixed(0)).level, 1);
         assert_eq!(backups(true, true, true, 60, 1000, 1000 + 3 * 3600, Zone::fixed(0)).level, 2);

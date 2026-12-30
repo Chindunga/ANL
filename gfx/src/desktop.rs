@@ -37,6 +37,7 @@ use dragged::{Dragged, DraggedText, DRAG_START};
 
 pub mod again;
 mod aside;
+mod backups;
 mod controls;
 pub mod desks;
 mod dragged;
@@ -707,8 +708,6 @@ pub const CLIP_TTL_MS: u64 = 10 * 60 * 1000;
 const SOFT_LOOK_MS: u64 = 1_000;
 /// Sizes a slow program may still answer, at most.
 const OVERDUE_MAX: usize = 8;
-/// How often a backup or a restore that goes on is asked how far it is.
-const BACKUP_LOOK_MS: u64 = 400;
 
 impl Desktop {
     /// With a pixel for every point.
@@ -1840,6 +1839,7 @@ impl Desktop {
         }
         if app == App::Player && self.idx(app).is_some() { self.media_requests.push(MediaCtl::Stop); self.player.playing = false; self.time_drag = false; }
         if app == App::TaskManager { self.tasks = task_manager::State::default(); }
+        if app == App::Settings { self.settings.backups.forget(); }
         if app == App::Software { self.soft.sel = None; self.soft.file = None; }
         if let Some(i) = self.idx(app) {
             self.trace.push(format!("wm: close {}", app.name()));
@@ -2340,7 +2340,7 @@ impl Desktop {
         if let Some(at) = self.notes_edited { soon(at); }
         if let Some(a) = &self.settings.region.asked { soon(a.3); }
         if let Some(n) = self.settings.region.net { soon(n.1); }
-        if self.settings.backups.work.is_some() { soon(self.settings.backups.look); }
+        if let Some(t) = self.backups_wake() { soon(t); }
         if let Some(k) = &self.files.work { soon(k.look); }
         if let Some(at) = self.files_due() { soon(at); }
         if self.shots.busy() { soon(0); }
@@ -2406,6 +2406,7 @@ impl Desktop {
         (self.centre.open, self.centre.at) = (false, None);
         // The menu goes, and a passphrase being typed with it.
         self.wifi = None;
+        self.settings.backups.forget();
         self.sound_away(true);
         self.menu = None;
         self.key_list = None;
@@ -3645,91 +3646,6 @@ impl Desktop {
         }
     }
 
-    /// Settings > Backups asks the backup service again each time it is shown.
-    fn refresh_backups(&mut self, p: &mut dyn Provider) {
-        let plain = |r: Vec<String>| -> Vec<String> { r.iter().map(|l| crate::provider::style::strip(l)).collect() };
-        let status = plain(p.backup(""));
-        let list = plain(p.backup("list"));
-        let b = &mut self.settings.backups;
-        b.status = status;
-        b.snaps = sysui::BackupsState::parse_list(&list);
-        b.sel = b.sel.min(b.snaps.len().saturating_sub(1));
-        if b.work.is_some() { b.look = 0; }
-        else { b.msg = if b.snaps.is_empty() { list.iter().find(|l| l.contains("error") || l.contains("closed") || l.contains("not connected") || l.contains("off")).map(|l| String::from(l.trim_start_matches("backup: "))).unwrap_or_default() } else { String::new() };
-        b.msg_ok = false; }
-        self.trace.push(format!("backups: {} snapshot(s) shown", b.snaps.len()));
-        self.mark_content(App::Settings);
-    }
-
-    fn backup_now(&mut self, p: &mut dyn Provider) {
-        if !self.admin { self.settings.backups.msg = String::from(tr("Only the admin runs backups.")); self.settings.backups.msg_ok = false; self.mark_content(App::Settings); return; }
-        self.backup_do("now", sysui::BackupWork::Backup, p);
-    }
-
-    /// Asks the backup service for work. It goes on while the desktop does, which looks now and then how far it is.
-    fn backup_do(&mut self, ask: &str, work: sysui::BackupWork, p: &mut dyn Provider) {
-        if self.settings.backups.work.is_some() { return; }
-        let lines: Vec<String> = p.backup(ask).iter().map(|l| crate::provider::style::strip(l)).collect();
-        if lines.last().is_some_and(|l| l == "started") {
-            let b = &mut self.settings.backups;
-            (b.msg, b.msg_ok, b.look) = (String::from(if work == sysui::BackupWork::Backup { tr("Backing up…") } else { tr("Restoring…") }), true, self.now + BACKUP_LOOK_MS);
-            b.work = Some(work);
-            self.mark_content(App::Settings);
-        } else { self.backup_done(work, lines.join(" "), p); }
-    }
-
-    fn backup_tick(&mut self, now: u64, p: &mut dyn Provider) -> bool {
-        let b = &mut self.settings.backups;
-        if b.work.is_none() || now < b.look { return false; }
-        b.look = now + BACKUP_LOOK_MS;
-        let back = b.work == Some(sysui::BackupWork::Backup);
-        let l = p.backup(if back { "work backup" } else { "work restore" });
-        let msg = match l.first().and_then(|l| l.split_once(' ')) {
-            Some((n, of)) if back => tf("Backing up: {} of {} files so far", &[&n, &of]),
-            Some((n, of)) => tf("Restoring: {} of {} files", &[&n, &of]),
-            None => {
-                let work = b.work.take().unwrap();
-                self.backup_done(work, l.get(1).cloned().unwrap_or_default(), p);
-                return true;
-            }
-        };
-        if msg == b.msg { return false; }
-        b.msg = msg;
-        self.mark_content(App::Settings);
-        true
-    }
-
-    /// It has ended: how, in the words of the service.
-    fn backup_done(&mut self, work: sysui::BackupWork, text: String, p: &mut dyn Provider) {
-        let ok = match work {
-            sysui::BackupWork::Backup => {
-                self.refresh_backups(p);
-                let ok = text.contains(" files (") && !text.contains("failed");
-                self.trace.push(format!("backups: back up now: {}", if ok { "done" } else { "failed" }));
-                ok
-            }
-            sysui::BackupWork::Restore { from, to } => {
-                let ok = text.contains("restored to");
-                self.trace.push(format!("backups: restore home from snapshot {}: {}", from, if ok { "done" } else { "failed" }));
-                // Shown at once to whoever still looks at this page.
-                if ok && self.locked.is_none() && self.settings.page == 5 && self.focused() == Some(App::Settings) { self.navigate(&to, p); self.ensure_open(App::Files, p); }
-                ok
-            }
-        };
-        self.settings.backups.msg = text;
-        self.settings.backups.msg_ok = ok;
-        self.mark_content(App::Settings);
-    }
-
-    /// Restores the signed-in person's home folder from the selected snapshot into a new folder inside it, then
-    /// shows that folder in Files. Nothing is overwritten.
-    fn backup_restore_home(&mut self, p: &mut dyn Provider) {
-        let Some(sn) = self.settings.backups.snaps.get(self.settings.backups.sel).cloned() else { return };
-        let stamp: String = sn.when.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else if c == ':' { '.' } else { '-' }).collect();
-        let to = Self::join(&self.home, &format!("Restored-{}", stamp));
-        self.backup_do(&format!("restore {} {} to {}", self.home, sn.n, to), sysui::BackupWork::Restore { from: sn.n, to }, p);
-    }
-
     /// Settings > Wi-Fi asks the kernel again each time it is shown and after each action.
     fn refresh_wifi_page(&mut self, p: &mut dyn Provider) {
         let s = &mut self.settings.wifi;
@@ -3771,10 +3687,11 @@ impl Desktop {
 
     fn settings_page(&mut self, i: usize, p: &mut dyn Provider) {
         self.settings.page = i;
+        self.settings.backups.forget();
         match i {
             1 => self.refresh_perms(p, None),
             3 => self.refresh_health(p),
-            5 => self.refresh_backups(p),
+            crate::backups::PAGE => self.open_backups(p),
             6 => self.refresh_wifi_page(p),
             crate::region::PAGE => self.open_region(p),
             crate::printers::PAGE => self.open_printers(p),
@@ -3801,6 +3718,7 @@ impl Desktop {
         if self.settings.page == 2 { self.look_click(lx, ly, r.w, p); return; }
         if self.settings.page == crate::region::PAGE { self.region_click(lx, ly, r, p); return; }
         if self.settings.page == crate::printers::PAGE { self.printers_click(lx, ly, r, p); return; }
+        if self.settings.page == crate::backups::PAGE { self.backups_click(lx, ly, r, p); return; }
         if self.settings.page == 6 {
             let (disc, forget) = sysui::wifi_buttons(r.w);
             if disc.contains(lx, ly) { self.wifi_page_disconnect(p); return; }
@@ -3817,19 +3735,13 @@ impl Desktop {
             }
             return;
         }
-        if self.settings.page == 5 {
-            let (now, restore) = sysui::backup_buttons(r.w);
-            if now.contains(lx, ly) { self.backup_now(p); return; }
-            if restore.contains(lx, ly) { self.backup_restore_home(p); return; }
-            let first = self.settings.backups.sel.saturating_sub(sysui::snap_capacity(r.h).saturating_sub(1));
-            for slot in 0..sysui::snap_capacity(r.h) {
-                let i = first + slot;
-                if i < self.settings.backups.snaps.len() && sysui::snap_row_rect(r.w, slot).contains(lx, ly) {
-                    self.settings.backups.sel = i;
-                    self.trace.push(format!("backups: snapshot {}", self.settings.backups.snaps[i].n));
-                    self.mark_content(App::Settings);
-                    return;
-                }
+        if self.settings.page == 3 {
+            let leads = (0..self.settings.health.len()).find(|&i| sysui::status_row_rect(r.w, i).contains(lx, ly)).and_then(|i| sysui::status_leads(&self.settings.health[i]));
+            match leads {
+                Some(sysui::Leads::Page(i)) => self.settings_page(i, p),
+                Some(sysui::Leads::Software) => self.ensure_open(App::Software, p),
+                Some(sysui::Leads::Home) => { let home = self.home.clone(); self.navigate(&home, p); self.ensure_open(App::Files, p); }
+                None => {}
             }
             return;
         }
@@ -3888,6 +3800,11 @@ impl Desktop {
             let r = self.printers_key(at, k, p);
             if r != Redraw::None || k != Key::Escape { return r; }
         }
+        if self.settings.page == crate::backups::PAGE {
+            let at = self.wins.last().and_then(|w| w.at.id).unwrap_or(controls::MAIN);
+            let r = self.backups_key(at, k, p);
+            if r != Redraw::None || k != Key::Escape { return r; }
+        }
         if k == Key::Escape { self.close(App::Settings); return Redraw::Full; }
         if self.settings.page == 2 { return self.look_key(k, p); }
         if self.settings.page == 6 {
@@ -3899,20 +3816,6 @@ impl Desktop {
                 Key::Home => s.sel = 0,
                 Key::End => s.sel = n.saturating_sub(1),
                 Key::Delete | Key::Backspace => { self.wifi_page_forget(p); return Redraw::Full; }
-                _ => return Redraw::None,
-            }
-            self.mark_content(App::Settings);
-            return Redraw::Full;
-        }
-        if self.settings.page == 5 {
-            let b = &mut self.settings.backups;
-            let n = b.snaps.len();
-            match k {
-                Key::Up => b.sel = b.sel.saturating_sub(1),
-                Key::Down => b.sel = (b.sel + 1).min(n.saturating_sub(1)),
-                Key::Home => b.sel = 0,
-                Key::End => b.sel = n.saturating_sub(1),
-                Key::Enter => { self.backup_restore_home(p); return Redraw::Full; }
                 _ => return Redraw::None,
             }
             self.mark_content(App::Settings);
@@ -4882,7 +4785,7 @@ impl Desktop {
             App::Terminal => apps::terminal(cv, fonts, term, *accent),
             App::Files => apps::files(cv, fonts, files, user, *admin, home, *accent, &pal),
             App::Notes => apps::notes(cv, fonts, notes, user, *accent, &pal),
-            App::Settings => apps::settings(cv, fonts, settings, *admin, *accent, &pal),
+            App::Settings => apps::settings(cv, fonts, settings, *admin, controls::typing(win.at), *accent, &pal),
             App::Software => sysui::software(cv, fonts, soft, *admin, *accent, &pal),
             App::Player => apps::player(cv, fonts, player, *accent),
             App::TaskManager => unreachable!("separate compositor pass"),

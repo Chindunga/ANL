@@ -87,6 +87,8 @@ impl Link for Kernel {
             wait_kernel(50);
         }
         fence(Ordering::SeqCst);
+        // It may have been a PIN.
+        gfx::wire::wipe(unsafe { core::slice::from_raw_parts_mut(self.call, req.len()) });
         let n = (get!(ans_len) as usize).min(ipc::ANS_MAX);
         let mut out = vec![0u8; n];
         unsafe { core::ptr::copy_nonoverlapping(self.ans, out.as_mut_ptr(), n) };

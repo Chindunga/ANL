@@ -24,7 +24,9 @@ pub struct Person { pub name: String, pub admin: bool }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignInMode { SignIn, EnrollAdmin, Blocked }
-pub type SetupCode = zeroize::Zeroizing<String>;
+pub type SetupCode = Secret;
+/// A PIN or passphrase: its memory is wiped when it goes.
+pub type Secret = zeroize::Zeroizing<String>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Power { Sleep, Restart, ShutDown }
@@ -286,6 +288,33 @@ pub struct PrinterSearch {
     pub found: Vec<(String, String, String)>,
 }
 
+/// Settings > Backups: whether they are on, and how; while they are off, the disks an administrator can choose.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Backups {
+    pub on: bool,
+    /// What the disk is called; nothing if it is not connected.
+    pub disk: String,
+    /// Its key is open, so that they go on by themselves.
+    pub open: bool,
+    /// Minutes from one to the next.
+    pub every: u32,
+    /// When the last one ended; nothing before the first.
+    pub last: String,
+    /// What came of the last one that went wrong.
+    pub trouble: String,
+    pub disks: Vec<BackupDisk>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackupDisk {
+    /// Its folder in `/media`, and what it is called.
+    pub at: String,
+    pub name: String,
+    pub fs: String,
+    pub free: String,
+    /// It has backups of this computer, which go on with the passphrase they were made with.
+    pub has: bool,
+}
+
 /// A held app request waiting for the person at the screen.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromptReq { pub app: String, pub perm: u16, pub what: String }
@@ -380,9 +409,12 @@ pub trait Provider {
     /// Settings > Status: how the network, storage, updates and backups are doing, each with what to do about a
     /// problem (empty when the host has nothing to say).
     fn health(&mut self) -> Vec<Health> { Vec::new() }
-    /// Settings > Backups: `backup` with these arguments (none, `list`, `now`, or `restore ...`), answered at
+    /// Settings > Backups: `backup` with these arguments (`list`, `now`, `restore ...`, `every ...` or `off`), answered at
     /// once, as the signed-in person; the output lines as the Terminal would show them.
     fn backup(&mut self, _args: &str) -> Vec<String> { Vec::new() }
+    fn backup_state(&mut self) -> Backups { Backups::default() }
+    /// Turns them on, to the disk at `disk`, and begins the first; the answer is as that of `backup`.
+    fn backup_on(&mut self, _disk: &str, _pass: &str) -> Vec<String> { Vec::new() }
     /// What Files asks for: a new folder at `path`, `path` copied or moved to `to` (which is not there yet), or `path`
     /// deleted with all in it. True: it goes on, and `file_work` tells how far it is; one at a time.
     fn file_do(&mut self, _what: FileDo, _path: &str, _to: &str) -> Result<bool, String> { Err(String::from("not available here")) }

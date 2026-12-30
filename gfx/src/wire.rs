@@ -91,7 +91,7 @@ impl<A: Wire, B: Wire, C: Wire> Wire for (A, B, C) {
     fn put(&self, w: &mut W) { self.0.put(w); self.1.put(w); self.2.put(w); }
     fn get(r: &mut R) -> Option<Self> { Some((A::get(r)?, B::get(r)?, C::get(r)?)) }
 }
-impl Wire for SetupCode {
+impl Wire for Secret {
     fn put(&self, w: &mut W) { String::put(self, w); }
     fn get(r: &mut R) -> Option<Self> { String::get(r).map(zeroize::Zeroizing::new) }
 }
@@ -130,6 +130,8 @@ record!(PkgRow { name, title, summary, version, tool, perms, requires, installed
 record!(UpdateNote { server, state, trouble, auto });
 record!(PrinterRow { name, uri, heard, can, encrypted, trusted, shown });
 record!(PrinterSearch { looking, made, found });
+record!(Backups { on, disk, open, every, last, trouble, disks });
+record!(BackupDisk { at, name, fs, free, has });
 record!(PromptReq { app, perm, what });
 record!(ElevateReq { program, pid, user, reason });
 record!(Run { lines, effects, later });
@@ -210,6 +212,9 @@ impl Wire for Effect {
 /// A decoded argument as the provider method takes it (`String` as `&str`).
 pub trait Owned { type Arg<'a> where Self: 'a; fn arg(&self) -> Self::Arg<'_>; }
 impl Owned for String { type Arg<'a> = &'a str; fn arg(&self) -> &str { self } }
+/// (These are wiped when they have been answered.)
+impl Owned for Secret { type Arg<'a> = &'a str; fn arg(&self) -> &str { self } }
+impl Owned for Option<Secret> { type Arg<'a> = Option<&'a str>; fn arg(&self) -> Option<&str> { self.as_ref().map(|s| s.as_str()) } }
 impl Owned for Option<String> { type Arg<'a> = Option<&'a str>; fn arg(&self) -> Option<&str> { self.as_deref() } }
 /// An argument as the proxy method receives it, encoded as its owned form.
 pub trait PutArg { fn put_arg(&self, w: &mut W); }
@@ -263,18 +268,24 @@ macro_rules! calls {
     };
     (@method mut $n:literal $name:ident ( $( $a:ident : $at:ty => $ot:ty ),* ) -> $ret:ty) => {
         fn $name(&mut self $(, $a: $at)*) -> $ret {
-            let mut w = W::new(); w.u8($n); $( calls!(@put w $a $at); )*
-            self.call(&w.0)
+            let mut w = W(Vec::with_capacity(ASKED)); w.u8($n); $( calls!(@put w $a $at); )*
+            self.call(w)
         }
     };
     (@method ref $n:literal $name:ident ( $( $a:ident : $at:ty => $ot:ty ),* ) -> $ret:ty) => {
         fn $name(&self $(, $a: $at)*) -> $ret {
-            let mut w = W::new(); w.u8($n); $( calls!(@put w $a $at); )*
-            self.call(&w.0)
+            let mut w = W(Vec::with_capacity(ASKED)); w.u8($n); $( calls!(@put w $a $at); )*
+            self.call(w)
         }
     };
     (@put $w:ident $a:ident $t:ty) => { PutArg::put_arg(&$a, &mut $w); };
 }
+
+/// What was asked is not left in memory.
+pub fn wipe(b: &mut [u8]) { zeroize::Zeroize::zeroize(b); }
+
+/// Room for what most calls ask. A PIN or passphrase in one is not left behind by a buffer that had to grow.
+const ASKED: usize = 512;
 
 /// A `Provider` on the far side of a [`Link`]. A call whose answer does not decode gets the answer
 /// `fallback` makes (an error, an empty list).
@@ -283,8 +294,9 @@ pub struct Proxy<L: Link> { link: RefCell<L>, pub failures: core::cell::Cell<u32
 impl<L: Link> Proxy<L> {
     pub fn new(link: L) -> Self { Proxy { link: RefCell::new(link), failures: core::cell::Cell::new(0) } }
     pub fn link(&mut self) -> &mut L { self.link.get_mut() }
-    fn call<T: Wire + Fallback>(&self, req: &[u8]) -> T {
-        let b = self.link.borrow_mut().ask(req);
+    fn call<T: Wire + Fallback>(&self, mut req: W) -> T {
+        let b = self.link.borrow_mut().ask(&req.0);
+        wipe(&mut req.0);
         let mut r = R::new(&b);
         match T::get(&mut r) { Some(v) if r.done() => v, _ => { self.failures.set(self.failures.get() + 1); T::fallback() } }
     }
@@ -301,6 +313,7 @@ impl Fallback for usize { fn fallback() -> Self { 0 } }
 impl Fallback for () { fn fallback() -> Self {} }
 impl Fallback for Run { fn fallback() -> Self { Run { lines: alloc::vec![String::from("\u{3}the system service did not answer")], effects: Vec::new(), later: None } } }
 impl Fallback for SignInMode { fn fallback() -> Self { SignInMode::Blocked } }
+impl Fallback for Backups { fn fallback() -> Self { Backups::default() } }
 impl Fallback for PrinterSearch { fn fallback() -> Self { PrinterSearch::default() } }
 impl Fallback for TaskSnapshot { fn fallback() -> Self { TaskSnapshot::default() } }
 
@@ -316,7 +329,7 @@ calls! {
     9 mut pending_prompt() -> Option<PromptReq>;
     10 mut answer_prompt(a: Answer => Answer) -> ();
     11 mut pending_elevation() -> Option<ElevateReq>;
-    12 mut answer_elevation(pin: Option<&str> => Option<String>) -> Result<(), String>;
+    12 mut answer_elevation(pin: Option<&str> => Option<Secret>) -> Result<(), String>;
     13 ref user_name() -> String;
     14 ref is_admin() -> bool;
     15 ref home() -> String;
@@ -336,9 +349,9 @@ calls! {
     29 ref accounts() -> Vec<Person>;
     30 ref sign_in_mode() -> SignInMode;
     31 ref can_reset_setup_code() -> bool;
-    32 mut reset_setup_code(recovery_code: &str => String) -> Result<SetupCode, String>;
-    33 mut enroll_admin(code: &str => String, password: &str => String, confirmation: &str => String) -> Result<(), String>;
-    34 mut sign_in(user: &str => String, pin: &str => String) -> Result<(), String>;
+    32 mut reset_setup_code(recovery_code: &str => Secret) -> Result<SetupCode, String>;
+    33 mut enroll_admin(code: &str => Secret, password: &str => Secret, confirmation: &str => Secret) -> Result<(), String>;
+    34 mut sign_in(user: &str => String, pin: &str => Secret) -> Result<(), String>;
     35 ref switching() -> bool;
     36 mut power(a: Power => Power) -> Result<(), String>;
     37 mut media_open(path: &str => String) -> Result<MediaInfo, String>;
@@ -351,7 +364,7 @@ calls! {
     44 mut backup(args: &str => String) -> Vec<String>;
     45 mut pkg_rollback(name: &str => String) -> Result<String, String>;
     46 mut wifi_networks() -> Vec<String>;
-    47 mut wifi_join(ssid: &str => String, pass: &str => String) -> Result<String, String>;
+    47 mut wifi_join(ssid: &str => String, pass: &str => Secret) -> Result<String, String>;
     48 mut wifi_leave() -> bool;
     49 mut wifi_known() -> Vec<String>;
     50 mut wifi_forget(ssid: &str => String) -> Result<String, String>;
@@ -385,6 +398,8 @@ calls! {
     78 mut sign_out() -> Result<(), String>;
     79 mut glance(path: &str => String, w: u32 => u32, h: u32 => u32) -> Result<Glance, String>;
     80 mut preview(path: &str => String, w: u32 => u32, h: u32 => u32) -> Result<(), String>;
+    81 mut backup_state() -> Backups;
+    82 mut backup_on(disk: &str => String, pass: &str => Secret) -> Vec<String>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private
@@ -417,6 +432,11 @@ mod tests {
         fn complete(&self, p: &str) -> Vec<String> { vec![format!("{}k", p)] }
         fn private_command(&self, l: &str) -> Option<&'static str> { l.starts_with("become").then_some("become") }
         fn sign_in(&mut self, u: &str, pin: &str) -> Result<(), String> { if u == "alice" && pin == "1234" { Ok(()) } else { Err("wrong PIN".into()) } }
+        fn backup_state(&mut self) -> Backups {
+            let disk = BackupDisk { at: "vault".into(), name: "Vault".into(), fs: "exFAT".into(), free: "3 GiB".into(), has: true };
+            Backups { on: true, disk: "Vault".into(), open: true, every: 60, last: "2026-12-30 05:10".into(), trouble: "t".into(), disks: vec![disk] }
+        }
+        fn backup_on(&mut self, disk: &str, pass: &str) -> Vec<String> { vec![format!("{disk}: {}", pass.len())] }
         fn answer_elevation(&mut self, pin: Option<&str>) -> Result<(), String> { if pin.is_some() { Ok(()) } else { Err("refused".into()) } }
         fn task_snapshot(&mut self) -> TaskSnapshot {
             TaskSnapshot { system_cpu: Some(0.5), ram_used: 7, processes: vec![TaskRow { pid: 3, name: "aush".into(), owner: "alice".into(), state: "Sleeping", cpu_ms: 10, pages: 4, files: 9, net: 1 << 40, can_end: false }], ..TaskSnapshot::default() }
@@ -445,6 +465,9 @@ mod tests {
         assert_eq!(p.complete("loo"), vec![String::from("look")]);
         assert!(p.sign_in("alice", "1234").is_ok() && p.sign_in("alice", "0").is_err());
         assert!(p.answer_elevation(Some("0000")).is_ok() && p.answer_elevation(None).is_err());
+        let b = p.backup_state();
+        assert_eq!(b, Mock { calls: 0 }.backup_state());
+        assert_eq!(p.backup_on("vault", "correct horse"), ["vault: 13"]);
         let t = p.task_snapshot();
         assert_eq!((t.system_cpu, t.ram_used, t.processes[0].state), (Some(0.5), 7, "Sleeping"));
         assert_eq!(p.volumes()[0].path, "/");

@@ -18,7 +18,7 @@ pub const PERMS: [Perms; 8] = [Perms::FILES_READ, Perms::FILES_WRITE, Perms::FIL
 
 pub(crate) fn declared(mask: u16) -> Vec<Perms> { PERMS.iter().copied().filter(|p| mask & p.0 != 0).collect() }
 
-fn button(cv: &mut Canvas, f: &mut Fonts, r: Rect, label: &str, primary: bool, focus: bool, acc: Color, pal: &Pal) {
+pub(crate) fn button(cv: &mut Canvas, f: &mut Fonts, r: Rect, label: &str, primary: bool, focus: bool, acc: Color, pal: &Pal) {
     if primary {
         let ink = cv.accented(r.x, r.y, r.w, r.h, 9.0, acc, 0.38);
         f.draw_in(cv, Face::Semibold, T_BODY, (r.x, r.w), r.y + r.h * 0.5 + 4.5, label, ink, 1.0);
@@ -115,6 +115,19 @@ pub fn status_summary(rows: &[crate::provider::Health]) -> &'static str {
     match rows.iter().map(|r| r.level).max() { None => tr("No status from the system yet."), Some(0) => tr("Everything is working."), Some(1) => tr("Something needs a look."), _ => tr("Something needs attention.") }
 }
 
+/// Where a row of Settings > Status leads: to the place where something can be done about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leads { Page(usize), Software, Home }
+pub fn status_leads(r: &crate::provider::Health) -> Option<Leads> {
+    match r.area.as_str() {
+        "Backup" => Some(Leads::Page(crate::backups::PAGE)),
+        "Updates" => Some(Leads::Software),
+        // (Only an administrator can look for damaged files, in the Terminal.)
+        "Storage" if r.level > 0 && !r.fix.contains('`') => Some(Leads::Home),
+        _ => None,
+    }
+}
+
 /// Settings > Status: network, storage, updates and backups, each with a coloured state and, when something
 /// needs doing, what to do.
 pub fn status(cv: &mut Canvas, f: &mut Fonts, rows: &[crate::provider::Health], acc: Color, pal: &Pal) {
@@ -125,6 +138,9 @@ pub fn status(cv: &mut Canvas, f: &mut Fonts, rows: &[crate::provider::Health], 
         return;
     }
     f.draw(cv, Face::Semibold, T_SECTION, 24.0, top + 18.0, status_summary(rows), pal.ink, 1.0, 0.0);
+    // Beside the longest of the names.
+    let x = rows.iter().fold(150.0f32, |x, r| x.max(66.0 + f.measure(Face::Semibold, T_BODY, &told(&r.area), 0.0)));
+    let wide = w - 60.0 - x;
     for (i, r) in rows.iter().enumerate() {
         let card = status_row_rect(w, i);
         let y = card.y;
@@ -133,67 +149,18 @@ pub fn status(cv: &mut Canvas, f: &mut Fonts, rows: &[crate::provider::Health], 
         let c = match r.level { 0 => GREEN, 1 => AMBER, _ => ROSE };
         cv.fill_circle(36.0, y + 22.0, 6.0, c, 1.0);
         f.draw(cv, Face::Semibold, T_BODY, 52.0, y + 27.0, &told(&r.area), pal.ink, 1.0, 0.0);
-        let mut state = told(&r.state);
-        while f.measure(Face::Regular, T_BODY, &state, 0.0) > w - 190.0 && state.chars().count() > 4 { state.pop(); }
-        f.draw(cv, Face::Regular, T_BODY, 150.0, y + 27.0, &state, pal.ink2, 1.0, 0.0);
+        let state = f.fit(Face::Regular, T_BODY, &told(&r.state), wide, "\u{2026}");
+        if status_leads(r).is_some() { f.draw_right(cv, Face::Regular, T_BODY, card.x + card.w - 16.0, y + STATUS_ROW_H * 0.5 + 4.5, "\u{2192}", pal.ink3, 1.0); }
+        f.draw(cv, Face::Regular, T_BODY, x, y + 27.0, &state, pal.ink2, 1.0, 0.0);
         if !r.fix.is_empty() {
-            let mut fix = told(&r.fix);
-            while f.measure(Face::Regular, T_SMALL, &fix, 0.0) > w - 190.0 && fix.chars().count() > 4 { fix.pop(); }
-            f.draw(cv, Face::Regular, T_SMALL, 150.0, y + 50.0, &fix, if r.level == 1 { pal.warn } else { pal.bad }, 1.0, 0.0);
+            let fix = f.fit(Face::Regular, T_SMALL, &told(&r.fix), wide, "\u{2026}");
+            f.draw(cv, Face::Regular, T_SMALL, x, y + 50.0, &fix, if r.level == 1 { pal.warn } else { pal.bad }, 1.0, 0.0);
         } else {
-            f.draw(cv, Face::Regular, T_SMALL, 150.0, y + 50.0, tr("Nothing to do"), pal.ink3, 1.0, 0.0);
+            f.draw(cv, Face::Regular, T_SMALL, x, y + 50.0, tr("Nothing to do"), pal.ink3, 1.0, 0.0);
         }
     }
     let _ = acc;
 }
-
-// ---------------------------------------------------------------- Settings > Backups
-
-/// One snapshot row of `backup list`: its number (1 is the oldest), time, files the person may see, size.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Snap { pub n: u32, pub when: String, pub files: String, pub size: String }
-
-#[derive(Default)]
-pub struct BackupsState {
-    /// `backup` without arguments, styles removed: where the backups go, the schedule, the last run.
-    pub status: Vec<String>,
-    pub snaps: Vec<Snap>,
-    pub sel: usize,
-    /// Why there is no list (the key is closed, the disk is away), or the result of the last action.
-    pub msg: String,
-    pub msg_ok: bool,
-    /// Asked for here and going on, and when to look at it again.
-    pub work: Option<BackupWork>,
-    pub look: u64,
-}
-
-#[derive(Clone, PartialEq)]
-pub enum BackupWork { Backup, Restore { from: u32, to: String } }
-
-impl BackupsState {
-    /// Reads `backup list` output; the header and notes are skipped, newest snapshot first.
-    pub fn parse_list(lines: &[String]) -> Vec<Snap> {
-        let mut v: Vec<Snap> = lines.iter().filter_map(|l| {
-            let t: Vec<&str> = l.split_whitespace().collect();
-            let n = t.first()?.parse::<u32>().ok()?;
-            if t.len() < 5 || t[3] == "damaged" { return Some(Snap { n, when: t[1..t.len().min(3)].join(" "), files: String::from(tr("damaged")), size: String::new() }); }
-            Some(Snap { n, when: alloc::format!("{} {}", t[1], t[2]), files: String::from(t[3]), size: t[4..].join(" ") })
-        }).collect();
-        v.reverse();
-        v
-    }
-}
-
-pub const SNAP_ROW_H: f32 = 34.0;
-/// The two buttons under the status card: Back up now (admin), Restore home folder (from the selected snapshot).
-pub fn backup_buttons(w: f32) -> (Rect, Rect) {
-    let y = TITLE_H + 44.0 + 128.0;
-    let half = (w - 32.0 - 12.0) * 0.5;
-    (Rect::new(16.0, y, half, 34.0), Rect::new(16.0 + half + 12.0, y, half, 34.0))
-}
-pub fn snap_top() -> f32 { TITLE_H + 44.0 + 128.0 + 48.0 }
-pub fn snap_row_rect(w: f32, i: usize) -> Rect { Rect::new(16.0, snap_top() + 26.0 + i as f32 * SNAP_ROW_H, w - 32.0, SNAP_ROW_H - 2.0) }
-pub fn snap_capacity(h: f32) -> usize { ((h - snap_top() - 26.0 - 40.0) / SNAP_ROW_H).max(1.0) as usize }
 
 // ---------------------------------------------------------------- Settings > Wi-Fi
 
@@ -248,49 +215,6 @@ pub fn wifi(cv: &mut Canvas, f: &mut Fonts, s: &WifiPage, connected: bool, acc: 
         cv.row(r.x, r.y, r.w, r.h, 10.0, sel, acc, pal);
         f.draw(cv, Face::Semibold, T_BODY, r.x + 14.0, r.y + 21.0, name, pal.ink, 1.0, 0.0);
         f.draw_right(cv, Face::Regular, T_BODY, r.x + r.w - 14.0, r.y + 21.0, said(kind), pal.ink2, 1.0);
-    }
-    if !s.msg.is_empty() {
-        let mut t = told(&s.msg);
-        while f.measure(Face::Regular, T_SMALL, &t, 0.0) > w - 48.0 && t.chars().count() > 4 { t.pop(); }
-        f.draw(cv, Face::Regular, T_SMALL, 24.0, h - 16.0, &t, if s.msg_ok { pal.good } else { pal.bad }, 1.0, 0.0);
-    }
-}
-
-/// Settings > Backups: the state of the backups, two actions, and the snapshots to restore from.
-pub fn backups(cv: &mut Canvas, f: &mut Fonts, s: &BackupsState, admin: bool, acc: Color, pal: &Pal) {
-    let (w, h) = (cv.w as f32, cv.h as f32);
-    let top = TITLE_H + 44.0;
-    cv.card(16.0, top, w - 32.0, 116.0, 14.0, pal);
-    if s.status.is_empty() {
-        f.draw(cv, Face::Regular, T_BODY, 32.0, top + 28.0, tr("No answer from the backup service."), pal.ink3, 1.0, 0.0);
-    }
-    for (i, l) in s.status.iter().take(5).enumerate() {
-        let mut t = told(l.trim());
-        while f.measure(Face::Regular, T_BODY, &t, 0.0) > w - 64.0 && t.chars().count() > 4 { t.pop(); }
-        let face = if i == 0 { Face::Semibold } else { Face::Regular };
-        f.draw(cv, face, T_BODY, 32.0, top + 24.0 + i as f32 * 20.0, &t, if i == 0 { pal.ink } else { pal.ink2 }, 1.0, 0.0);
-    }
-    let (now, restore) = backup_buttons(w);
-    let can_restore = !s.snaps.is_empty();
-    for (r, label, on) in [(now, tr("Back up now"), admin), (restore, tr("Restore home folder"), can_restore)] {
-        let ink = cv.choice(r.x, r.y, r.w, r.h, 12.0, on, acc, 0.30, pal.ink3, pal);
-        f.draw_in(cv, Face::Semibold, T_BODY, (r.x, r.w), r.y + 22.0, label, ink, 1.0);
-    }
-    let y = snap_top();
-    f.draw(cv, Face::Semibold, T_SECTION, 24.0, y + 16.0, tr("Snapshots"), pal.ink, 1.0, 0.0);
-    if s.snaps.is_empty() {
-        f.draw(cv, Face::Regular, T_BODY, 24.0, y + 48.0, if s.msg.is_empty() { tr("No snapshots to show.") } else { "" }, pal.ink3, 1.0, 0.0);
-    }
-    let cap = snap_capacity(h);
-    let first = s.sel.saturating_sub(cap.saturating_sub(1));
-    for (slot, (i, sn)) in s.snaps.iter().enumerate().skip(first).take(cap).enumerate() {
-        let r = snap_row_rect(w, slot);
-        let sel = i == s.sel;
-        cv.row(r.x, r.y, r.w, r.h, 10.0, sel, acc, pal);
-        f.draw(cv, Face::Semibold, T_BODY, r.x + 14.0, r.y + 21.0, &alloc::format!("#{}", sn.n), if sel { pal.ink2 } else { pal.ink3 }, 1.0, 0.0);
-        f.draw(cv, Face::Regular, T_BODY, r.x + 64.0, r.y + 21.0, &sn.when, pal.ink, 1.0, 0.0);
-        let right = if sn.size.is_empty() { sn.files.clone() } else { alloc::format!("{}  ·  {}", tf("{} files", &[&sn.files]), sn.size) };
-        f.draw_right(cv, Face::Regular, T_BODY, r.x + r.w - 14.0, r.y + 21.0, &right, pal.ink2, 1.0);
     }
     if !s.msg.is_empty() {
         let mut t = told(&s.msg);

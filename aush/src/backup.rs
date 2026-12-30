@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 use aurafs::{BlockDevice, Cred, FsError, NodeKind, Sphere};
 use aurora_crypto::{hex, sealbox, unhex};
 use aurora_gfx::intl::zones::Zone;
+use aurora_gfx::provider::{BackupDisk, Backups};
 use vfs::backup::steps::{Checking, Making, Restoring};
 use vfs::backup::{self, Item, Store};
 
@@ -324,19 +325,45 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         }
     }
 
-    /// Settings > Backups: the state, the list, a backup now or a restore, for the signed-in person. Setting
-    /// up, the schedule and turning backups off stay in the Terminal (they take a passphrase or change policy).
+    /// Settings > Backups, for the signed-in person: the list, a backup now, a restore, how often, and off. (`backup_ask`
+    /// turns them on: a passphrase is no word among others.)
     pub fn backup_view(&mut self, args: &str) -> Vec<String> {
         let a: Vec<&str> = args.split_whitespace().collect();
-        let mut r = Run::default();
         match a.first().copied() {
             // How far it is, `<files> <of>`, or `ended` and how.
-            Some("work") => return match self.backup_work(a.get(1).copied().unwrap_or("backup")) { Ok((n, of)) => alloc::vec![format!("{} {}", n, of)], Err(how) => alloc::vec![String::from("ended"), how] },
-            None | Some("list" | "now" | "restore") => { let c = self.cred(); self.backup_call(&c, &a, &mut r); }
-            _ => r.lines.push(err("backup", "not available here")),
+            Some("work") => match self.backup_work(a.get(1).copied().unwrap_or("backup")) { Ok((n, of)) => alloc::vec![format!("{} {}", n, of)], Err(how) => alloc::vec![String::from("ended"), how] },
+            Some("list" | "now" | "restore" | "every" | "off") => self.backup_ask(&a),
+            _ => alloc::vec![err("backup", "not available here")],
         }
+    }
+    /// The same as the call in the Terminal, with its record in the audit log; `started` is said last if it goes on.
+    pub fn backup_ask(&mut self, a: &[&str]) -> Vec<String> {
+        let mut r = Run::default();
+        self.dispatch_audited(crate::calls::BACKUP, "backup", a, &mut r);
         if r.later.is_some() { r.lines.push(String::from("started")); }
         r.lines
+    }
+    /// Settings > Backups: how they are, and for an administrator the disks they could go to while they are off.
+    pub fn backup_state(&mut self) -> Backups {
+        let b = &self.backup;
+        let mut s = Backups { on: b.configured, every: b.every as u32, open: b.unlocked(), ..Backups::default() };
+        if s.on {
+            if b.last > 0 { s.last = when(b.last, self.host.zone()); }
+            if b.status.starts_with("backup failed") || b.status.starts_with("backup postponed") { s.trouble = b.status.clone(); }
+            if let Some(i) = self.backup_mount() { s.disk = self.fs.mounts[i].vol.label(); }
+        } else if self.me.admin {
+            let folder = self.backup_folder();
+            for m in self.fs.mounts.iter_mut().filter(|m| !m.read_only()) {
+                let has = backup::stores(&mut *m.vol).contains(&folder);
+                let at = String::from(m.point().trim_start_matches("/media/"));
+                s.disks.push(BackupDisk { at, name: m.vol.label(), fs: m.vol.fs_name().to_string(), free: human(m.vol.capacity().1), has });
+            }
+        }
+        s
+    }
+    /// What the folder on the disk is called: after this computer's own.
+    fn backup_folder(&self) -> String {
+        format!("{}-{:08x}", self.fs.root.label(), self.fs.root.serial() as u32).chars().map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' { ch } else { '-' }).collect()
     }
 
     /// `backup [to|now|every|off|list|show|restore|verify]`.
@@ -362,8 +389,7 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
                 let Some(apub) = self.admin_public() else { out.push(err(name, "the admin account has no escrow key yet")); return };
                 let Some(i) = self.fs.find_mount(disk.trim_start_matches("/media/")) else { out.push(err(name, "no such disk (see `volumes`)")); return };
                 if self.fs.mounts[i].read_only() { out.push(err(name, "that disk is read-only")); return; }
-                let folder: String = format!("{}-{:08x}", self.fs.root.label(), self.fs.root.serial() as u32).chars()
-                    .map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' { ch } else { '-' }).collect();
+                let folder = self.backup_folder();
                 let cost = crate::users::cost();
                 let vol = &mut *self.fs.mounts[i].vol;
                 let opened = if backup::stores(vol).contains(&folder) { backup::open(vol, &folder, pass.as_bytes()).map(|x| (x.1, false)) }

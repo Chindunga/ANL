@@ -261,6 +261,7 @@ fn main() {
     if only == "lumen" { lumen(&mut d, &mut s); return; }
     if only == "print" { print_sheet(&mut d, &mut s); return; }
     if only == "menus" { menus(&mut d, &mut s); return; }
+    if only == "backups" { backups(&mut d, &mut s); return; }
     if only == "region" { region(&mut d, &mut s); return; }
     if only == "look" { look(&mut d, &mut s); return; }
     if only == "perms" { perms(&mut d, &mut s); return; }
@@ -469,6 +470,43 @@ fn disks(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.render();
     save(d.back(), "disks");
     for l in d.trace.drain(..) { println!("  {l}"); }
+}
+
+/// Settings > Backups as each state of them looks (layout check only: this preview has no backup service).
+fn backups(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
+    use aurora_gfx::{backups::Snap, provider::{BackupDisk, Backups}, sysui, App};
+    d.ensure_open(App::Settings, s);
+    let press = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, r: aurora_gfx::desktop::Rect| {
+        let b = d.control_place(App::Settings, r).unwrap();
+        d.handle(Event::Pointer { x: (b.x + b.w * 0.5) as i32, y: (b.y + b.h * 0.5) as i32 }, s); d.handle(Event::Button(true), s); d.handle(Event::Button(false), s);
+    };
+    press(d, s, sysui::settings_tab(860.0, aurora_gfx::backups::PAGE));
+    d.render(); save(d.back(), "backups-none");
+    d.admin = true;
+    let disk = |name: &str, fs: &str, free: &str, has| BackupDisk { at: name.to_lowercase(), name: name.into(), fs: fs.into(), free: free.into(), has };
+    d.settings.backups.now.disks = vec![disk("Vault", "exFAT", "812 GiB", true), disk("Holiday pictures 2026", "ext4", "3.1 GiB", false)];
+    d.settings.backups.disk = 1;
+    for c in "correct horse".chars() { d.settings.backups.letter(false, c); }
+    for c in "correct".chars() { d.settings.backups.letter(true, c); }
+    d.handle(Event::Key(Key::Tab), s);
+    d.handle(Event::Key(Key::Tab), s);
+    d.render(); save(d.back(), "backups-new");
+    d.settings.backups.forget();
+    d.settings.backups.disk = 0;
+    d.handle(Event::Key(Key::BackTab), s);
+    d.render(); save(d.back(), "backups-has");
+    d.settings.backups.now = Backups { on: true, disk: "Vault".into(), open: true, every: 60, last: "2026-12-30 05:10".into(), ..Backups::default() };
+    d.settings.backups.snaps = (1..15).rev().map(|n| Snap { n, when: format!("2026-12-{:02} 05:10", n + 16), files: format!("{}", 1200 + n), size: format!("{} MiB", 300 + n) }).collect();
+    (d.settings.backups.msg, d.settings.backups.msg_ok) = ("backup 2026-12-30 05:10: 1214 files (2 new, 1212 unchanged), 14 KiB written; 3 unreadable".into(), true);
+    d.handle(Event::Key(Key::BackTab), s);
+    d.render(); save(d.back(), "backups-on");
+    d.settings.backups.now.trouble = "backup failed: the disk is full: there may be up to 3 GiB to store, and older backups do not take up as much".into();
+    d.settings.backups.msg.clear();
+    d.settings.backups.off = true;
+    d.handle(Event::Key(Key::Down), s);
+    d.render(); save(d.back(), "backups-trouble");
+    press(d, s, sysui::settings_tab(860.0, 3));
+    d.render(); save(d.back(), "backups-status");
 }
 
 /// Permissions page, Software and the prompt with made-up rows (layout check only).

@@ -787,16 +787,24 @@ and was ejected.
 
 **When something is wrong.** A run that fails does not count as the last backup; the next is tried when it is due. After a damaged snapshot the next run goes on from the newest one that opens. A clock that was set back does not stop backups.
 
-**Settings > Backups** is the graphical side. It shows the state (`backup`) and the snapshots the person may
-see, newest first, with two buttons:
+**Settings > Backups** does the same with the mouse or the keyboard. While backups are off, an administrator chooses a
+disk there and types a passphrase: twice for a disk without backups of this computer, once for one that has them, whose
+backups then go on. The first backup begins at once. Once they are on, the page shows the disk, when the last backup was
+or why it failed, how often they are made (an administrator changes it: every hour, 3 or 12 hours, day or week), and the
+snapshots the person may see, newest first, with three buttons:
 - **Back up now** (admin).
 - **Restore home folder** copies the signed-in person's home folder, as it was in the selected snapshot, into
   a new folder `Restored-<date>-<time>` inside it, then opens that folder in Files. Nothing is overwritten. From
   there the person moves back what they want with Files.
+- **Turn off** (admin), with a second press. What is on the disk stays.
 
-The page asks the session directly (`Provider::backup`, desktop call 44), and only `backup`, `list`, `now`, `work` and
-`restore` are accepted there. `now` and `restore` answer at once; the page then asks with `work` how far it is, and says what came of it. Setting backups up, the schedule and `off` take a passphrase or change policy,
-so they stay in the Terminal.
+The page asks the session directly. `Provider::backup_state` (desktop call 81) says how they are, and tells only an
+administrator which disks there are. `Provider::backup` (call 44) takes `list`, `now`, `restore`, `every`, `off` and `work`;
+`now` and `restore` answer at once, and the page then asks with `work` how far it is. `Provider::backup_on` (call 82) takes
+the disk and the passphrase. All of them go through the same checks and the same record in the audit log as the command
+`backup`, and the log names the disk, never the passphrase. The passphrase is not kept anywhere: the fields are wiped when
+the page, the window or the session is left, and the messages that carried it as soon as they are answered (see "The desktop in
+ring 3").
 
 **A whole system onto new storage.** `aurafs tm-rebuild` builds a new system volume from a snapshot on another
 machine. [BOOT-RECOVERY.md](BOOT-RECOVERY.md) has the procedure.
@@ -1226,7 +1234,9 @@ lines, shell effects, lock, resume, a Player step and so on) and the outcome of 
 magnifier, lock state, trace lines, Player requests); `gfx/src/wire.rs` encodes every `Provider` call the
 desktop makes into a request the kernel answers with its own `Provider`, so the checks are the same as for the
 kernel's desktop. The calls that carry secrets (sign-in, enrolment, PIN changes, unlocking, backups) go by name
-only and are kept out of history and echo as before. While `desktopd` works on a command the kernel serves its
+only and are kept out of history and echo as before. A PIN or passphrase in such a call is a `wire::Secret` on both
+sides, which wipes its memory when it goes, and the request, the shared buffer it crosses in and the kernel's copy are
+overwritten as soon as the call is answered. While `desktopd` works on a command the kernel serves its
 calls; when it is done the kernel copies the damaged rectangles of its picture (`proc::peek`) into its own copy
 and presents only those (see [Graphics pipeline](GRAPHICS.md) for how damage is tracked and checked). A Player picture goes the other way, into a buffer `desktopd` grows on request.
 

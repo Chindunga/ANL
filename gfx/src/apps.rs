@@ -1197,7 +1197,7 @@ pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub
     /// Settings > Accessibility: its rows and the one the keyboard is on.
     pub access: Vec<crate::sysui::AccessRow>, pub access_sel: usize,
     /// Settings > Backups.
-    pub backups: crate::sysui::BackupsState,
+    pub backups: crate::backups::State,
     /// Settings > Wi-Fi.
     pub wifi: crate::sysui::WifiPage,
     /// Settings > Region.
@@ -1208,7 +1208,8 @@ pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub
 /// A row of Settings > About.
 pub fn about_row_rect(w: f32, i: usize) -> Rect { Rect::new(20.0, TITLE_H + 162.0 + i as f32 * 34.0, w - 40.0, 34.0) }
 
-pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, acc: Color, pal: &Pal) {
+/// `typing`: which of two fields on the page the keyboard is in.
+pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, typing: Option<bool>, acc: Color, pal: &Pal) {
     crate::sysui::settings(cv, f, s.page, acc, pal, |cv, f| {
         let acc = cv.chosen(acc, pal);
         match s.page {
@@ -1216,7 +1217,7 @@ pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, 
             2 => crate::sysui::appearance(cv, f, &s.look, pal.dark, acc, pal),
             3 => crate::sysui::status(cv, f, &s.health, acc, pal),
             4 => crate::sysui::accessibility(cv, f, &s.access, s.access_sel, acc, pal),
-            5 => crate::sysui::backups(cv, f, &s.backups, admin, acc, pal),
+            crate::backups::PAGE => crate::backups::draw(cv, f, &s.backups, admin, typing, acc, pal),
             6 => crate::sysui::wifi(cv, f, &s.wifi, s.wifi.status.starts_with("Connected"), acc, pal),
             crate::region::PAGE => crate::region::draw(cv, f, &s.region, admin, acc, pal),
             crate::printers::PAGE => crate::printers::draw(cv, f, &s.printers, admin, acc, pal),
@@ -1408,10 +1409,9 @@ mod term_tests {
 
     #[test]
     fn backup_list_rows_are_read_newest_first() {
-        use crate::sysui::BackupsState;
         let lines: Vec<String> = ["   #  time                files       size", "   1  2026-12-22 11:29       48     1.2 MiB", "   2  2026-12-22 12:29       50     1.3 MiB", "   3  2026-12-22 13:29 damaged", "  no snapshots yet"]
             .iter().map(|s| String::from(*s)).collect();
-        let v = BackupsState::parse_list(&lines);
+        let v = crate::backups::State::parse_list(&lines);
         assert_eq!(v.len(), 3);
         assert_eq!((v[0].n, v[0].files.as_str()), (3, "damaged"));
         assert_eq!((v[1].n, v[1].when.as_str(), v[1].files.as_str(), v[1].size.as_str()), (2, "2026-12-22 12:29", "50", "1.3 MiB"));

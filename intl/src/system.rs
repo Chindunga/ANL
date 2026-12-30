@@ -54,7 +54,7 @@ const TEXTS: &[[&str; 5]] = &[
     ["Updates", "Updates", "Mises à jour", "التحديثات", "עדכונים"],
     ["Backup", "Datensicherung", "Sauvegarde", "النسخ الاحتياطي", "גיבוי"],
     ["not set up", "nicht eingerichtet", "non configurée", "غير مُعدّ", "לא הוגדר"],
-    ["Connect a disk and run `backup to <disk>` (admin)", "Laufwerk anschließen und `backup to <disk>` ausführen (Administrator)", "Branchez un disque et lancez `backup to <disk>` (administrateur)", "وصّل قرصًا وشغّل `backup to <disk>` (للمسؤول)", "יש לחבר כונן ולהריץ `backup to <disk>` (מנהל)"],
+    ["Connect a disk and turn them on in Backups (admin)", "Laufwerk anschließen und unter Datensicherung einschalten (Administrator)", "Branchez un disque et activez-les dans Sauvegardes (administrateur)", "وصّل قرصًا وشغّلها في النسخ الاحتياطية (للمسؤول)", "יש לחבר כונן ולהפעיל אותם בגיבויים (מנהל)"],
     ["backup disk not connected; never ran", "Laufwerk nicht angeschlossen; noch nie gelaufen", "disque non branché ; aucune sauvegarde faite", "قرص النسخ غير موصول؛ لم يعمل بعد", "כונן הגיבוי אינו מחובר; עוד לא פעל"],
     ["backup disk not connected; last ran {}", "Laufwerk nicht angeschlossen; zuletzt {}", "disque non branché ; dernière fois {}", "قرص النسخ غير موصول؛ آخر مرة {}", "כונן הגיבוי אינו מחובר; לאחרונה {}"],
     ["Connect the backup disk; the next backup runs by itself", "Schließen Sie das Laufwerk an; die nächste Sicherung läuft von selbst", "Branchez le disque ; la prochaine sauvegarde se fait d’elle-même", "وصّل قرص النسخ؛ تعمل النسخة التالية تلقائيًا", "יש לחבר את כונן הגיבוי; הגיבוי הבא יפעל מעצמו"],
@@ -62,25 +62,24 @@ const TEXTS: &[[&str; 5]] = &[
     ["waiting for the admin to sign in; last ran {}", "wartet auf die Anmeldung des Administrators; zuletzt {}", "attend la connexion de l’administrateur ; dernière fois {}", "ينتظر دخول المسؤول؛ آخر مرة {}", "ממתין לכניסת המנהל; לאחרונה {}"],
     ["Sign in as the admin once to open the backup key", "Melden Sie sich einmal als Administrator an, um den Schlüssel zu öffnen", "Connectez-vous une fois en administrateur pour ouvrir la clé", "سجّل الدخول مرة كمسؤول لفتح مفتاح النسخ", "יש להיכנס פעם אחת כמנהל כדי לפתוח את מפתח הגיבוי"],
     ["overdue; last ran {}", "überfällig; zuletzt {}", "en retard ; dernière fois {}", "متأخر؛ آخر مرة {}", "באיחור; לאחרונה {}"],
-    ["Run `backup now`, and `backup show` if it fails", "`backup now` ausführen, bei einem Fehler `backup show`", "Lancez `backup now`, et `backup show` en cas d’échec", "شغّل `backup now`، ثم `backup show` إن فشل", "יש להריץ `backup now`, ואם נכשל `backup show`"],
+    ["Back up now in Backups: it says what is in the way", "Unter Datensicherung jetzt sichern: dort steht, woran es liegt", "Lancez une sauvegarde dans Sauvegardes : elle dit ce qui bloque", "انسخ الآن من النسخ الاحتياطية: يظهر هناك سبب التعذّر", "יש לגבות עכשיו בגיבויים: שם כתוב מה מפריע"],
     ["every {} min; never ran", "alle {} min; noch nie gelaufen", "toutes les {} min ; aucune sauvegarde faite", "كل {} دقيقة؛ لم يعمل بعد", "כל {} דקות; עוד לא פעל"],
     ["every {} min; last ran {}", "alle {} min; zuletzt {}", "toutes les {} min ; dernière fois {}", "كل {} دقيقة؛ آخر مرة {}", "כל {} דקות; לאחרונה {}"],
     // Settings > Backups.
-    ["backups are off  -  `backup to <disk> <passphrase>` (admin) starts them", "Aus. `backup to <disk> <passphrase>` (Administrator) schaltet sie ein", "Désactivées. `backup to <disk> <passphrase>` (administrateur) les active", "النسخ متوقف. يبدأه `backup to <disk> <passphrase>` (للمسؤول)", "כבוי. ‏`backup to <disk> <passphrase>` (מנהל) מפעיל את הגיבויים"],
-    ["Backups to {} on volume {} ({})", "Sicherungen nach {} auf Volume {} ({})", "Sauvegardes dans {} sur le volume {} ({})", "النسخ إلى {} على وحدة التخزين {} ({})", "גיבויים אל {} באמצעי האחסון {} ({})"],
-    ["disk      connected at {}", "Laufwerk angeschlossen: {}", "Disque branché : {}", "القرص موصول: {}", "הכונן מחובר: {}"],
-    ["disk      not connected", "Laufwerk nicht angeschlossen", "Disque non branché", "القرص غير موصول", "הכונן אינו מחובר"],
-    ["every     {} minutes", "Alle {} Minuten", "Toutes les {} minutes", "كل {} دقيقة", "כל {} דקות"],
-    ["last      never", "Noch nie gelaufen", "Aucune sauvegarde faite", "لم يعمل بعد", "עוד לא פעל"],
-    ["last      {}", "Zuletzt {}", "Dernière fois {}", "آخر مرة {}", "לאחרונה {}"],
-    ["key       open", "Schlüssel offen", "Clé ouverte", "المفتاح مفتوح", "המפתח פתוח"],
-    ["key       closed until the admin signs in", "Schlüssel geschlossen, bis der Administrator sich anmeldet", "Clé fermée jusqu’à la connexion de l’administrateur", "المفتاح مغلق حتى يدخل المسؤول", "המפתח סגור עד לכניסת המנהל"],
-    ["running   {} of {} files so far", "Läuft: bisher {} von {} Dateien", "En cours : {} fichiers sur {}", "قيد العمل: {} من {} ملفات", "פועל: {} מתוך {} קבצים"],
-    ["result    {}", "Ergebnis: {}", "Résultat : {}", "النتيجة: {}", "תוצאה: {}"],
+    ["backup {}: {} files ({} new, {} unchanged), {} written", "Sicherung {}: {} Dateien ({} neu, {} unverändert), {} geschrieben", "sauvegarde {} : {} fichiers ({} nouveaux, {} inchangés), {} écrits", "النسخة {}: {} ملفات ({} جديدة، {} دون تغيير)، كُتب {}", "גיבוי {}: {} קבצים ({} חדשים, {} ללא שינוי), נכתבו {}"],
+    ["{} locked file(s) kept at their last version, {} not yet backed up", "von gesperrten Dateien blieb die letzte Fassung: {}, noch nicht gesichert: {}", "fichiers verrouillés gardés dans leur dernière version : {}, pas encore sauvegardés : {}", "ملفات مقفلة بقيت على آخر نسخة: {}، ولم تُنسخ بعد: {}", "קבצים נעולים שנשמרו בגרסתם האחרונה: {}, שעוד לא גובו: {}"],
+    ["{} unreadable", "nicht lesbar: {}", "illisibles : {}", "تعذّرت قراءة: {}", "לא קריאים: {}"],
+    ["the disk was full: the {} oldest snapshot(s) removed", "das Laufwerk war voll, älteste Sicherungen entfernt: {}", "le disque était plein, plus anciennes sauvegardes supprimées : {}", "كان القرص ممتلئًا، وأُزيلت أقدم النسخ: {}", "הכונן היה מלא, הגיבויים הישנים ביותר שהוסרו: {}"],
+    ["thinned {} old snapshot(s), {} object(s)", "alte Sicherungen ausgedünnt: {}, Objekte: {}", "anciennes sauvegardes éclaircies : {}, objets : {}", "خُفّفت نسخ قديمة: {}، وعناصر: {}", "גיבויים ישנים שדוללו: {}, עצמים: {}"],
+    ["{} file(s) from snapshot {} ({}) restored to {}", "{} Datei(en) aus Sicherung {} ({}) wiederhergestellt nach {}", "{} fichier(s) de la sauvegarde {} ({}) restaurés dans {}", "استُعيدت {} ملفات من النسخة {} ({}) إلى {}", "{} קבצים מגיבוי {} ({}) שוחזרו אל {}"],
+    ["the disk is full: there may be up to {} to store, and older backups do not take up as much", "das Laufwerk ist voll: bis zu {} sind zu speichern, so viel belegen ältere Sicherungen nicht", "le disque est plein : il peut y avoir jusqu’à {} à écrire, et les anciennes sauvegardes n’en occupent pas autant", "القرص ممتلئ: قد يلزم حفظ ما يصل إلى {}، والنسخ الأقدم لا تشغل هذا القدر", "הכונן מלא: ייתכן שיש לשמור עד {}, והגיבויים הישנים אינם תופסים כל כך הרבה"],
+    ["the backup disk was taken out", "das Laufwerk für Sicherungen wurde entfernt", "le disque de sauvegarde a été retiré", "أُخرج قرص النسخ", "כונן הגיבוי הוצא"],
+    ["a backup is being made already", "es läuft schon eine Sicherung", "une sauvegarde est déjà en cours", "هناك نسخ قيد العمل", "גיבוי כבר פועל"],
+    ["that disk already holds this machine's backups under another passphrase", "Auf diesem Laufwerk sind schon Sicherungen dieses Computers mit einer anderen Passphrase", "Ce disque contient déjà des sauvegardes de cet ordinateur, avec une autre phrase secrète", "يحتوي هذا القرص على نسخ لهذا الحاسوب بعبارة مرور أخرى", "בכונן הזה כבר יש גיבויים של המחשב הזה עם ביטוי סיסמה אחר"],
+    ["{} is locked by process {}", "{} wird vom Prozess {} festgehalten", "{} est retenu par le processus {}", "{} محجوز من العملية {}", "{} תפוס בידי תהליך {}"],
+    ["backups were set up anew or turned off", "Sicherungen wurden neu eingerichtet oder ausgeschaltet", "les sauvegardes ont été reconfigurées ou désactivées", "أُعيد إعداد النسخ أو أُوقف", "הגיבויים הוגדרו מחדש או כובו"],
     ["the backup key is closed until the admin signs in", "Der Schlüssel ist geschlossen, bis der Administrator sich anmeldet", "La clé des sauvegardes est fermée jusqu’à la connexion de l’administrateur", "مفتاح النسخ مغلق حتى يدخل المسؤول", "מפתח הגיבוי סגור עד לכניסת המנהל"],
-    ["backups are off", "Die Datensicherung ist aus", "Les sauvegardes sont désactivées", "النسخ الاحتياطي متوقف", "הגיבויים כבויים"],
     ["the backup disk is not connected", "Das Laufwerk für Sicherungen ist nicht angeschlossen", "Le disque de sauvegarde n’est pas branché", "قرص النسخ غير موصول", "כונן הגיבוי אינו מחובר"],
-    ["a backup is already running", "Es läuft schon eine Sicherung", "Une sauvegarde est déjà en cours", "هناك نسخ قيد العمل", "גיבוי כבר פועל"],
     // Where updates come from.
     ["the update service is not running", "der Update-Dienst läuft nicht", "le service de mise à jour est arrêté", "خدمة التحديث لا تعمل", "שירות העדכונים אינו פועל"],
     ["waits for the network", "wartet auf das Netzwerk", "attend le réseau", "ينتظر الشبكة", "ממתין לרשת"],
@@ -220,6 +219,8 @@ mod tests {
         assert_eq!(de("30.6 MiB free of 32.0 MiB"), "30.6 MiB von 32.0 MiB frei");
         assert_eq!(de("30.6 MiB free of 32.0 MiB (95%)"), "30.6 MiB von 32.0 MiB frei (95 %)");
         assert_eq!(de("Private to alice  ·  FAT32 disk, read-only"), "Nur für alice  ·  FAT32-Laufwerk, nur lesbar");
+        assert_eq!(de("backup 2026-12-30 05:10: 14 files (2 new, 12 unchanged), 1 KiB written"), "Sicherung 2026-12-30 05:10: 14 Dateien (2 neu, 12 unverändert), 1 KiB geschrieben");
+        assert_eq!(de("/public is locked by process 99"), "/public wird vom Prozess 99 festgehalten");
         assert_eq!(de("Connected to 'Home' (WPA2-Personal, CCMP), channel 6, -42 dBm"), "Verbunden mit „Home“ (WPA2-Personal, CCMP), Kanal 6, -42 dBm");
         assert_eq!(de("every 60 min; last ran 2026-12-29 03:14"), "alle 60 min; zuletzt 2026-12-29 03:14");
         // Of the desktop's words, and of the news.

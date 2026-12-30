@@ -4,6 +4,7 @@ extern crate alloc;
 pub mod a11y;
 pub mod agx;
 pub mod apps;
+pub mod backups;
 pub mod canvas;
 pub mod centre;
 pub mod chrome;

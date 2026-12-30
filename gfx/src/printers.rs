@@ -99,12 +99,6 @@ fn parts(t: &str) -> String {
     out
 }
 
-fn capital(t: &str) -> String {
-    let mut t = String::from(t);
-    if let Some(first) = t.get_mut(..1) { first.make_ascii_uppercase(); }
-    t
-}
-
 /// What a printer can do, in a line.
 pub fn about(r: &PrinterRow) -> String {
     match Can::parse(&r.can).filter(|_| !r.can.is_empty()) {

@@ -548,6 +548,52 @@ pub(crate) mod tests {
         assert!(text(&s.exec("backup restore /public/kit/a.txt 2 to ~/a.txt").lines).contains("your clearance is public"));
     }
 
+    /// What Settings > Backups shows and does: on, how often, off, and on again with the passphrase the disk has.
+    #[test]
+    fn settings_turn_backups_on_and_off() {
+        let mut s = quick("admin", Access::Admin);
+        let finish = |s: &mut Session<RamDisk, Quick>| for _ in 0..10_000 { if s.jobs_running() == 0 { break; } s.jobs_pass(); };
+        let b = s.backup_state();
+        let d = &b.disks[0];
+        assert!(!b.on && b.disks.len() == 1 && (d.at.as_str(), d.name.as_str(), d.fs.as_str(), d.has) == ("vault", "VAULT", "FAT12", false) && d.free.ends_with("iB"), "{b:?}");
+        // Refused in the words that Settings shows; nothing is made on the disk.
+        assert!(text(&s.backup_ask(&["to", "vault", "seven 7"])).contains("at least 8") && text(&s.backup_ask(&["to", "attic", "correct horse"])).contains("no such disk"));
+        assert!(!s.backup_state().disks[0].has);
+        // A passphrase may have spaces, and quotes that the Terminal would take for its own.
+        let pass = "correct \"horse\" ü";
+        assert_eq!(s.backup_ask(&["to", "vault", pass]).last().unwrap(), "started");
+        assert!(s.backup_view("work backup")[0].contains(' '));
+        finish(&mut s);
+        let w = s.backup_view("work backup");
+        assert!(w[0] == "ended" && w[1].contains(" files (") && w[1].contains("0 unchanged"), "{w:?}");
+        let b = s.backup_state();
+        assert!(b.on && b.open && b.every == 60 && b.disk == "VAULT" && b.last.starts_with("20") && b.trouble.is_empty() && b.disks.is_empty(), "{b:?}");
+        done_well(&s.backup_view("every 1440"));
+        assert_eq!((s.backup_state().every, s.backup_view("list").len()), (1440, 2));
+        // The audit log names what was done and the disk, and never the passphrase.
+        let t = text(&s.exec("audit").lines);
+        assert!(t.contains("backup to vault") && t.contains("backup every 1440") && !t.contains("horse") && !t.contains("correct"), "{t}");
+        // Someone else sees how it is, and changes nothing.
+        s.exec("become alice 1111");
+        assert!(s.backup_state().on && [&["off"][..], &["now"], &["every", "60"], &["to", "vault", pass]].iter().all(|a| text(&s.backup_ask(a)).contains("only the admin")));
+        s.exec("become admin 0000");
+        done_well(&s.backup_view("off"));
+        assert!(!s.backup_state().on && s.backup_state().disks[0].has);
+        s.exec("become alice 1111");
+        assert!(s.backup_state().disks.is_empty(), "the disks are for whoever can choose one");
+        s.exec("become admin 0000");
+        // Its backups go on, with their own passphrase only.
+        assert!(text(&s.backup_ask(&["to", "vault", "another horse"])).contains("under another passphrase") && !s.backup_state().on);
+        assert_eq!(s.backup_ask(&["to", "vault", pass]).last().unwrap(), "started");
+        finish(&mut s);
+        assert_eq!(s.backup_view("list").len(), 3);
+        // The disk is taken out: it says so, and that it is still on.
+        s.fs.mounts.clear();
+        s.mounts_changed();
+        assert!(s.backup_state().on && s.backup_state().disk.is_empty());
+        assert!(text(&s.backup_view("now")).contains("not connected") && s.backup_view("to vault x").len() == 1);
+    }
+
     #[test]
     fn restore_respects_lock_after_first_slice_and_keeps_partial_file() {
         let mut s = quick("admin", Access::Admin);
@@ -660,7 +706,7 @@ pub(crate) mod tests {
         let (passes, t) = call(&mut s, BACKUP, &["to", "vault", "correct-horse-battery"]);
         assert!(passes > 10 && t.contains("new backups on /media/vault") && t.lines().last().unwrap().contains("files ("), "{passes}: {t}");
         let n = s.call(BACKUP, &["now"]).later.unwrap();
-        while !text(&s.backup_view("")).contains(" files so far") { assert!(s.jobs_pass().is_empty()); }
+        while !text(&s.exec("backup").lines).contains(" files so far") { assert!(s.jobs_pass().is_empty()); }
         assert!(s.backup_view("work backup").len() == 1 && s.backup_view("work restore") == ["ended", ""]);
         assert!(text(&s.call(BACKUP, &["now"]).lines).contains("being made already"));
         // A file that changes while the backup is made is in the next one, by then at the latest.
