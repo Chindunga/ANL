@@ -22,7 +22,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
-| (the commit with this line) | Small pictures in Files (claude) | GRAPHICS.md, "Working with files in Files". `gfx/src/desktop/previews.rs`, `filelist::How`, `kernel/src/still.rs`; test `previews`; `aurora-preview cards` draws it |
+| (the commit with this line) | AGX without memory (claude) | AGX.md, "How it is checked"; host test `short`; `Scene::clear`, `gfx/src/desktop/motion.rs` |
+| `8733e4f` | Small pictures in Files (claude) | GRAPHICS.md, "Working with files in Files". `gfx/src/desktop/previews.rs`, `filelist::How`, `kernel/src/still.rs`; test `previews`; `aurora-preview cards` draws it |
 | `b636c11` | Large text (claude) | ACCESSIBILITY.md, "Text size limits": `Fonts::reading`, `draw_in`, `alike`, `largest` in `gfx/src/text.rs`; test `apart` names what is over each other; `LOOK=150 aurora-preview` draws it |
 | `c2e77d1` | Quick look in Files (claude) | GRAPHICS.md, "Working with files in Files"; KERNEL.md, "The media decoder process". `gfx/src/desktop/glance.rs`, `aush/src/look.rs`, `kernel/src/still.rs`, `pictures::cover::whole`; `aurora-preview glance` draws it |
 | `1f58734` | Windows on small screens (claude) | They open with all of themselves on the screen: `gfx/src/desktop/place.rs`, tests `place` |
@@ -165,9 +166,9 @@ by hand, not in CI.
 
 Graphics, in the order in which one thing needs the other:
 
-1. (Viewport, vertex formats, resource binding and pipeline checks are done.)
-   Exercise low-memory rollback, full and
-   partial redraw equivalence, stale frames, alpha and color conversion.
+1. Done: viewport, vertex formats, resource binding and pipeline checks; what happens without memory (test `short`); that parts drawn
+   again give the whole picture (tests `shaders`, `what_is_drawn_again_is_enough`, `damage`); old frames, alpha and colours (`surface.rs`, `colors.rs`).
+   Open: stencil, mip levels, several colour targets, multisampling.
 2. The device boundary for virtual machines is chosen: an encoder of our own for
    Venus (`gfx/src/agx/venus.rs`), no port of Mesa. Programs compute and draw through
    it: `gpud`, one for each program, with the display driver as its way to

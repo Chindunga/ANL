@@ -93,6 +93,7 @@ impl Capabilities {
 pub struct SoftwareQueue { timeline: sync::Timeline, steps: Option<u64> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitError { SerialExhausted, InvalidTarget, InvalidRenderArea, ImageTarget(resources::Error), Buffer(buffers::Error), Timeline(sync::Error),
+    Allocation,
     /// The pass draws from images: [`SoftwareQueue::submit_screen_pass`], [`SoftwareQueue::submit_image_pass`] and [`work`] have them.
     NoImages,
     /// The colours of the two images are encoded differently, which only a draw in linear light converts.

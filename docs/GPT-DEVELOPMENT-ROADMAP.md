@@ -46,7 +46,7 @@ physical and independent security validation explicitly recorded.
   unsupported capability may be advertised. Avoid public bypasses.
 - [x] (Done 2026-12-29, `gfx/src/agx/work.rs`, see AGX.md.) Add command recording for resource barriers, copies and texture draws,
   validated before mutation, with well-defined lifetime retention.
-- [ ] (Done but for running out of memory, which the host tests cannot bring about.) Test both sampling modes end-to-end, color precision and downsampling,
+- [x] (Running out of memory: 2026-12-30, host test `short`, which found one place that ended the program instead.) Test both sampling modes end-to-end, color precision and downsampling,
   clipping, wrong state, stale/foreign handles, out-of-bounds and aliased
   resources, OOM and sequence exhaustion. Measure overhead, avoid redundant
   copies, optimize only after profiling.

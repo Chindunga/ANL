@@ -101,6 +101,7 @@ impl Canvas {
         if low < 0 || high > i64::from(u32::MAX) { return Err(range); }
         // Every vertex and copy is in its buffer, whole.
         let mut sources = Vec::new();
+        sources.try_reserve_exact(p.how.buffers.len()).map_err(|_| RunError::Allocation)?;
         for (b, &(h, at)) in p.how.buffers.iter().zip(&d.vertex_buffers) {
             let bytes = buffers.with(h, Usage::VERTEX).map_err(refused)?.get(at..).filter(|_| at.is_multiple_of(4)).ok_or(range)?;
             let last = if b.per_copy { u64::from(d.copies.end - 1) } else { high as u64 };

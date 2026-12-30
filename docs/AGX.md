@@ -677,6 +677,13 @@ Where a triangle reaches behind the viewer, lavapipe's values for `noperspective
 infinite. AGX follows the formula of the specification; the host test `pipelines` checks that every pixel still has its own
 place. That term is left out of the one job where it matters.
 
+A picture drawn as four passes on parts of it is the one that a single pass leaves (`parts_of_a_picture_are_the_same_as_in_the_whole_one`), wherever the
+parts meet.
+
+The host test `short` has a memory that refuses one piece after the other, at every place where a submission, a pool, a surface or a scene asks
+for some. AGX says so each time (`Allocation`), images, depths, buffers and layers are as they were, and the same work
+leaves the right pixels when it is done again. What takes layers away (`Scene::clear`) needs no memory.
+
 The host tests `pipelines` and `shader_rules` have the rules of drawing and of what is refused. `a_module_with_wrong_words_does_no_harm`
 and the fuzz target `spirv` change words of these shaders and run what still passes the checks.
 

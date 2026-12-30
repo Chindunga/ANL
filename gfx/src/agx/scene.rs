@@ -78,6 +78,12 @@ impl Scene {
         Ok(Change { next: self.next, scene: self, layers, redrawn: Vec::new() })
     }
 
+    /// Takes all layers away. This works without any memory left.
+    pub fn clear(&mut self) {
+        for (_, l) in &self.layers { self.damage.add(l.extent()); }
+        self.layers.clear();
+    }
+
     /// What must be drawn again since the last time, clipped to the target.
     pub fn take_damage(&mut self) -> Vec<Region> {
         let d = core::mem::replace(&mut self.damage, Damage::new(self.size.0, self.size.1));
@@ -110,6 +116,7 @@ impl Scene {
             Ok(Some(p)) => queue.submit_screen_pass(&p, pool, target).map(|_| ()),
             Ok(None) => Ok(()),
             Err(Error::Image(e)) => Err(SubmitError::ImageTarget(e)),
+            Err(Error::Allocation) => Err(SubmitError::Allocation),
             Err(_) => Err(SubmitError::InvalidRenderArea),
         }
     }

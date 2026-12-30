@@ -41,3 +41,24 @@ fn a_module_with_wrong_words_does_no_harm() {
     }
     assert!(refused > ran / 9 && ran > refused / 9, "{refused} refused, {ran} ran");
 }
+
+/// What is drawn again only where something changed looks as if all of it had been: a pixel does not depend on the area of its pass.
+#[test]
+fn parts_of_a_picture_are_the_same_as_in_the_whole_one() {
+    let mut drawn = 0;
+    for job in jobs::all() {
+        let mut whole = job.ready(true);
+        whole.submit().unwrap();
+        let want = whole.left();
+        for (x, y) in [(1, 1), (33, 20), (64, 47)] {
+            let mut parts = job.ready(true);
+            if !parts.submit_in_parts(x, y).unwrap() { break; }
+            for (a, b) in parts.left().iter().zip(&want) {
+                let n = a.1.chunks(4).zip(b.1.chunks(4)).filter(|(p, q)| p != q).count();
+                assert_eq!((&a.0, n), (&b.0, 0), "in parts that meet at {x},{y}");
+            }
+            drawn += 1;
+        }
+    }
+    assert!(drawn >= 12, "{drawn}");
+}

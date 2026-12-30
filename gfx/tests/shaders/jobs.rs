@@ -1,7 +1,7 @@
 //! Work for shaders, described once: to be done by the interpreter here, and written down for tools/agx-vulkan/shade.cpp to do
 //! on a Vulkan device.
 use aurora_gfx::agx::{
-    buffers::{BufferDesc, BufferPool, Usage}, pipeline::*, render::{Area, ColorSpace, Filter}, resources::ImagePool, shader::Shader, spirv::{Module, Stage},
+    buffers::{BufferDesc, BufferPool, Usage}, pipeline::*, render::{Area, ColorSpace, Filter}, resources::{ImageHandle, ImagePool}, shader::Shader, spirv::{Module, Stage},
     state::{ImageBarrier, ImageState}, Capabilities, Format, ImageDesc, SoftwareQueue,
 };
 use std::{fmt::Write, sync::Arc};
@@ -46,6 +46,51 @@ pub fn shader(name: &str, stage: Stage) -> Arc<Shader> {
 fn wrap(w: Wrap) -> u32 { match w { Wrap::Edge => 0, Wrap::Repeat => 1, Wrap::Mirror => 2, Wrap::Border => 3 } }
 fn sampling(s: &Sampler) -> String { format!("{} {} {}", u32::from(s.filter == Filter::Linear), wrap(s.wrap[0]), wrap(s.wrap[1])) }
 
+/// A job with all it needs, to be submitted once or more often.
+pub struct Ready { pub images: ImagePool, pub buffers: BufferPool, pub queue: SoftwareQueue, name: &'static str, bound: Vec<((u32, u32), Bound)>, what: What }
+enum What { Compute(Dispatch), Draw(Pass, ImageHandle, DepthImage) }
+impl Ready {
+    pub fn submit(&mut self) -> Result<u64, RunError> {
+        match &mut self.what {
+            What::Compute(d) => self.queue.submit_dispatch(d, &mut self.images, &mut self.buffers),
+            What::Draw(pass, target, depth) => self.queue.submit_shaded_pass(pass, &mut self.images, &mut self.buffers, *target, Some(depth)),
+        }
+    }
+    /// The same as four passes, each on a part of the image that meets the others at `x`, `y`. False: it does not draw.
+    pub fn submit_in_parts(&mut self, x: usize, y: usize) -> Result<bool, RunError> {
+        let What::Draw(pass, target, depth) = &mut self.what else { return Ok(false) };
+        let (_, _, w, h) = pass.area.bounds();
+        for (l, t, r, b) in [(x, 0, w, y), (0, y, x, h), (0, 0, x, y), (x, y, w, h)] {
+            let part = Pass { area: Area::new(l, t, r - l, b - t).unwrap(), ..pass.clone() };
+            self.queue.submit_shaded_pass(&part, &mut self.images, &mut self.buffers, *target, Some(depth))?;
+        }
+        Ok(true)
+    }
+    /// What is in the images and buffers that the job may write to, by the names of the files shade.cpp writes.
+    pub fn left(&mut self) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut pixels = |i, before| {
+            self.images.barrier(i, ImageBarrier { before, after: ImageState::TransferSrc }).unwrap();
+            let v = self.images.bytes(i).unwrap().to_vec();
+            self.images.barrier(i, ImageBarrier { before: ImageState::TransferSrc, after: before }).unwrap();
+            v
+        };
+        if let What::Draw(_, target, depth) = &self.what {
+            out.push((format!("{}.color", self.name), pixels(*target, ImageState::ColorAttachment)));
+            out.push((format!("{}.depth", self.name), floats(depth.values())));
+        }
+        for (at, b) in &self.bound {
+            let name = format!("{}.{}.{}.out", self.name, at.0, at.1);
+            match *b {
+                Bound::Buffer { buffer, .. } if self.buffers.descriptor(buffer).unwrap().usage.has(Usage::STORAGE) => { let n = self.buffers.descriptor(buffer).unwrap().bytes; let mut to = vec![0; n]; self.buffers.read(buffer, 0, &mut to).unwrap(); out.push((name, to)); }
+                Bound::Image(i) => out.push((name, pixels(i, ImageState::Storage))),
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
 impl Job {
     /// The job as shade.cpp reads it, and its files.
     pub fn written(&self) -> (String, Vec<(String, Vec<u8>)>) {
@@ -87,7 +132,8 @@ impl Job {
     }
 
     /// What the job leaves, by the names of the files shade.cpp writes. `optimized`: by the same shaders after spirv-opt.
-    pub fn run(&self, optimized: bool) -> Result<Vec<(String, Vec<u8>)>, RunError> {
+    pub fn run(&self, optimized: bool) -> Result<Vec<(String, Vec<u8>)>, RunError> { let mut r = self.ready(optimized); r.submit()?; Ok(r.left()) }
+    pub fn ready(&self, optimized: bool) -> Ready {
         let (mut buffers, mut images) = (BufferPool::new(1 << 24), ImagePool::new(Capabilities::software(1 << 24), 1 << 24));
         let mut buffer = |usage, data: &[u8]| { let b = buffers.create(BufferDesc { bytes: data.len(), usage: Usage::TRANSFER_DST.with(Usage::TRANSFER_SRC).with(usage) }).unwrap(); buffers.write(b, 0, data).unwrap(); b };
         let mut image = |size: (u32, u32), data: &[u8], last| {
@@ -104,19 +150,16 @@ impl Job {
             Res::Image { at, size, data } => (*at, Bound::Image(image(*size, data, ImageState::Storage))),
         }).collect();
         let named = |s: &str| if optimized { format!("{s}.o") } else { s.to_string() };
-        let mut out = Vec::new();
-        let mut queue = SoftwareQueue::default();
         let groups = |layout: &Layout, buffers: &BufferPool| -> Vec<Arc<Group>> {
             let mut sets: Vec<u32> = layout.slots().iter().map(|s| s.set).collect();
             sets.dedup();
             sets.into_iter().map(|set| { let of: Vec<_> = bound.iter().filter(|b| b.0.0 == set).map(|b| (b.0.1, b.1)).collect(); Arc::new(Group::new(layout, set, &of, buffers).unwrap()) }).collect()
         };
-        match &self.work {
+        let what = match &self.work {
             Work::Compute(s, count) => {
                 let shader = shader(&named(s), Stage::Compute);
                 let layout = Arc::new(Layout::of(&[&shader]).unwrap());
-                let d = Dispatch { groups: groups(&layout, &buffers), pipeline: Arc::new(ComputePipeline::new(layout, shader).unwrap()), push: self.push.clone(), count: *count };
-                queue.submit_dispatch(&d, &mut images, &mut buffers)?;
+                What::Compute(Dispatch { groups: groups(&layout, &buffers), pipeline: Arc::new(ComputePipeline::new(layout, shader).unwrap()), push: self.push.clone(), count: *count })
             }
             Work::Draw(p) => {
                 let (vs, fs) = (shader(&named(p.shaders[0]), Stage::Vertex), shader(&named(p.shaders[1]), Stage::Fragment));
@@ -133,23 +176,12 @@ impl Job {
                 };
                 let target = images.create(ImageDesc::new(p.size.0, p.size.1, Format::Rgba8)).unwrap();
                 images.barrier(target, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
-                let mut depth = DepthImage::new(p.size.0, p.size.1).unwrap();
+                let depth = DepthImage::new(p.size.0, p.size.1).unwrap();
                 let pass = Pass { area: Area::new(0, 0, p.size.0 as usize, p.size.1 as usize).unwrap(), color: Load::Clear(p.clear), space: p.space, depth: Load::Clear(1.0), draws: vec![d] };
-                queue.submit_shaded_pass(&pass, &mut images, &mut buffers, target, Some(&mut depth))?;
-                images.barrier(target, ImageBarrier { before: ImageState::ColorAttachment, after: ImageState::TransferSrc }).unwrap();
-                out.push((format!("{}.color", self.name), images.bytes(target).unwrap().to_vec()));
-                out.push((format!("{}.depth", self.name), floats(depth.values())));
+                What::Draw(pass, target, depth)
             }
-        }
-        for (at, b) in &bound {
-            let name = format!("{}.{}.{}.out", self.name, at.0, at.1);
-            match *b {
-                Bound::Buffer { buffer, .. } if buffers.descriptor(buffer).unwrap().usage.has(Usage::STORAGE) => { let n = buffers.descriptor(buffer).unwrap().bytes; let mut to = vec![0; n]; buffers.read(buffer, 0, &mut to).unwrap(); out.push((name, to)); }
-                Bound::Image(i) => { images.barrier(i, ImageBarrier { before: ImageState::Storage, after: ImageState::TransferSrc }).unwrap(); out.push((name, images.bytes(i).unwrap().to_vec())); }
-                _ => {}
-            }
-        }
-        Ok(out)
+        };
+        Ready { images, buffers, queue: SoftwareQueue::default(), name: self.name, bound, what }
     }
 }
 

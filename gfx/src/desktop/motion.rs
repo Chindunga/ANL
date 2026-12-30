@@ -128,19 +128,21 @@ impl Desktop {
     /// Makes the picture of window `i` and its layer (in place of `old`). None: there is no room for it, or nothing to see yet.
     fn picture_of(&mut self, i: usize, old: Option<(ImageHandle, LayerId, i32)>) -> Option<(ImageHandle, LayerId, i32)> {
         let Motion { pool, scene, .. } = &mut self.motion;
-        if let Some((image, id, _)) = old {
-            let mut c = scene.change().ok()?;
-            c.remove(id).ok()?;
-            c.commit(pool).ok()?;
+        if let Some((image, ..)) = old {
+            scene.clear();
             let _ = pool.destroy(image);
         }
         let (win, s) = (layer_of(&self.wins[i])?, self.scale);
         let m = scene::margin(&win) as i32;
         let image = scene::image_of(pool, &win).ok()?;
-        let layer = Layer { opacity: 0, ..Layer::new(pool, image, s.first(win.x) - m, s.first(win.y) - m).ok()? };
-        let mut c = scene.change().ok()?;
-        let id = c.add(layer).ok()?;
-        c.commit(pool).ok()?;
+        let mut layer = || {
+            let layer = Layer { opacity: 0, ..Layer::new(pool, image, s.first(win.x) - m, s.first(win.y) - m).ok()? };
+            let mut c = scene.change().ok()?;
+            let id = c.add(layer).ok()?;
+            c.commit(pool).ok()?;
+            Some(id)
+        };
+        let Some(id) = layer() else { let _ = pool.destroy(image); return None };
         Some((image, id, m))
     }
 
@@ -183,10 +185,9 @@ impl Desktop {
     pub(super) fn settle_motion_now(&mut self) {
         let Some(run) = self.motion.run.take() else { return };
         let Motion { pool, scene, .. } = &mut self.motion;
-        if let Some((image, id, _)) = run.shown {
-            if let Ok(mut c) = scene.change() { if c.remove(id).is_ok() { let _ = c.commit(pool); } }
-            let _ = pool.destroy(image);
-        }
+        // (Without asking for memory: a layer that stayed without its image would be in the way of every movement after this one.)
+        scene.clear();
+        if let Some((image, ..)) = run.shown { let _ = pool.destroy(image); }
         for r in scene.take_damage() { self.comp.recompose(in_points(self.scale, r)); }
         if run.way.comes() { if let Some(i) = self.idx(run.app) { self.dirty_region(self.win_extent(i)); } }
         self.trace.push(format!("wm: {} {} in {} step(s)", run.app.name(), run.way.word(), run.frames));
