@@ -304,7 +304,10 @@ None of these calls waits. Everything is done in the order it was asked for, and
 | `gpu::waits(&gpu)` | Return it from `App::waits`, so that `work` is called as soon as there is an answer. |
 
 `Said::Ready` comes first and says whether it is the graphics card and how many bytes all buffers may have (48 MiB, less on a small computer);
-`gpu.images()` says the same of images from then on (1.25).
+`gpu.images()` says the same of images from then on (1.25). `gpu.abilities()` tells what can be asked for here (`Abilities`, 1.25): how large images, buffers and
+workgroups may be, how many of each thing a pipeline may have, and what only some graphics cards do: marks, shaders for corners or pixels that write, a shader that gives colours for some
+images of a pass and none for others. What is in `Abilities::BASE` works on every computer, so an app that needs no more need not ask; one that does can choose another way instead of
+being refused: `if gpu.abilities().is_some_and(|a| a.marks) { … }`. The same app gets other answers on another computer, or after the card was taken away.
 `Said::Refused` names what could not be done and why, with the word of the module for a shader; the rest goes on. After `Said::Lost` everything
 is gone, because the card's driver was started again or a piece of work took more than 5 seconds: start another worker. A long picture is
 therefore computed in pieces of some 50 ms, which also lets the app answer the hand in between. [Fractals](../apps/fractals)

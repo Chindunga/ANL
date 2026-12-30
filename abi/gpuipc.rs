@@ -30,6 +30,9 @@ pub const MSG_START: u8 = 1;
 /// `a` = [`OF_IMAGES`]. (The worker looks for a device when it is first asked something.)
 pub const ABOUT: u32 = 1;
 pub const OF_IMAGES: u32 = 1;
+/// [`ABOUT`] with `a` = this (version 3): what pipelines, images and work can be there. `a` words of 4 bytes are written into the shared memory
+/// (`Abilities::words` in `gfx/src/agx/abilities.rs`). There may be more than the program knows.
+pub const OF_ABILITIES: u32 = 2;
 /// A buffer of `a` bytes, all zero, for `b` = [`UNIFORM`], [`STORAGE`], [`VERTEX`] or [`INDEX`]. Answer: `a` is its number.
 pub const BUFFER: u32 = 2;
 /// Lets go of the thing `a`. What still needs it keeps it.

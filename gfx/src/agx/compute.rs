@@ -3,7 +3,7 @@
 //! The program names what it made by numbers, never by handles or addresses, and has no say in where the work runs. What it
 //! may ask is the same on both, and so is what it gets: a shader that is refused here is refused there, buffers and images begin
 //! with zeros, and nothing outside them can be reached. `gpud` holds one of these for each program (docs/AGX.md).
-use super::{buffers::{BufferDesc, BufferHandle, BufferPool, Usage}, pipeline::{self, Bound, ComputePipeline, Dispatch, Kind, Layout, RunError}, resources::ImagePool, shader::{self, Fault, Shader},
+use super::{abilities::Abilities, buffers::{BufferDesc, BufferHandle, BufferPool, Usage}, pipeline::{self, Bound, ComputePipeline, Dispatch, Kind, Layout, RunError}, resources::ImagePool, shader::{self, Fault, Shader},
     spirv::{Module, Stage}, venus::{call::Memory, device::{self, Device, Host, Use}}, Capabilities, SoftwareQueue};
 use alloc::{collections::BTreeMap, sync::Arc, vec::Vec};
 mod draw;
@@ -104,6 +104,11 @@ impl<H: Host> Worker<H> {
     pub fn device(&mut self) -> Option<&mut Device<H>> { match &mut self.place { Place::Device(d) => Some(d), Place::Processor(_) => None } }
     pub fn into_device(self) -> Option<Device<H>> { match self.place { Place::Device(d) => Some(d), Place::Processor(_) => None } }
     pub fn limits(&self) -> Limits { self.limits }
+    /// What can be asked of it.
+    pub fn abilities(&self) -> Abilities {
+        let all = Abilities::all(self.limits.bytes);
+        match &self.place { Place::Device(d) => all.both(d.abilities()), Place::Processor(_) => all }
+    }
     /// The last number given; the next thing gets the next.
     pub fn last(&self) -> u32 { self.last }
     /// Bytes of buffers there are, and of images.

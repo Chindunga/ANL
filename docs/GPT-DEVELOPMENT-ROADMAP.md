@@ -75,7 +75,7 @@ See [AGX.md](AGX.md) for the supported subset and native deployment limits.
   compute dispatch only on a backend that actually executes them.
 - [x] (Host tests `shader_rules`, `pipelines`, `shaders`; fuzz target `spirv`.) Test malformed shaders, invalid bindings, incompatible pipelines,
   resource limits and determinism. Fuzz untrusted input boundaries.
-- [ ] Provide capability negotiation and versioned shader artifacts; keep
+- [x] (Done 2026-12-30: `Abilities`, with the number of the shader profile and `Abilities::BASE`, see AGX.md, "Programs compute and draw on the GPU".) Provide capability negotiation and versioned shader artifacts; keep
   optional features separate from the baseline.
 
 Gate: validated real shader execution, known output tests and honest capability
@@ -97,8 +97,8 @@ and a tested virgl compositor. Full device-backend work remains open.
   Do not assume a Linux Vulkan loader can run unmodified on AuroraOS.
 - [ ] Implement adapter enumeration, device feature negotiation, queue families,
   GPU buffer/image allocation, staging and resource lifetime management.
-  (Done for programs, one queue each: `gpud`, `gfx/src/venus`. Open: more than
-  one queue, optional features.)
+  (Done for programs, one queue each: `gpud`, `gfx/src/agx/venus`, optional
+  features as `Abilities`. Open: more than one queue.)
 - [ ] Implement real pipeline creation, command submission, completion fences,
   asynchronous timelines, ordering, resource hazards and device-loss recovery.
   (Pipelines, passes, compute, fences and the loss of the device: done, with the

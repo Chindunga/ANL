@@ -8,6 +8,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use aurora_userland::gpu::{Buffer, Error, Gpu, Group, Kind};
 use aurora_userland::*;
+use gfx::agx::abilities::{self, Abilities};
 use gfx::agx::compute::{self, wire, Limits, Nowhere, With, Worker};
 use gfx::agx::pipeline::*;
 use gfx::agx::render::{Area, ColorSpace, Filter};
@@ -454,6 +455,28 @@ fn limits(g: &mut Gpu) -> Result<bool, Error> {
     Ok(good)
 }
 
+/// What it says it can do it can, and no more.
+fn able(g: &mut Gpu) -> Result<bool, Error> {
+    use aurora_userland::gpuipc::{DEPTH_MARKS, RGBA};
+    let (words, n) = g.abilities::<{ abilities::WORDS }>()?;
+    let Some(a) = Abilities::from_words(&words[..n]) else { return Ok(false) };
+    Line::new().s("gputest: images of ").u(a.side as u64).s(" pixels a side, ").u(a.uniform_bytes as u64).s(" bytes of uniforms, ").u(a.push_bytes as u64).s(" of push constants, groups of ").u(a.group_invocations as u64)
+        .s(if a.marks { ", marks" } else { "" }).s(if a.fragment_writes { ", pixels write" } else { "" }).s(if a.some_images { ", some images alone" } else { "" }).say();
+    let all = Abilities::all(g.room() as u64);
+    let mut good = all.covers(&a) && a.covers(&Abilities::BASE) && (g.on_device() || a == all);
+    for (kind, most) in [(Kind::Uniform, a.uniform_bytes), (Kind::Storage, a.storage_bytes)] {
+        good &= g.buffer(most.saturating_add(4) & !3, kind) == Err(Error::Limit);
+        if most <= g.room() / 2 { let b = g.buffer(most, kind)?; g.drop_buffer(b)?; }
+    }
+    let i = g.image(a.side, 1, RGBA)?;
+    good &= g.image(a.side + 1, 1, RGBA) == Err(Error::Limit);
+    g.drop_image(i)?;
+    let marks = g.image(8, 8, DEPTH_MARKS);
+    good &= marks.is_ok() == a.marks;
+    if let Ok(i) = marks { g.drop_image(i)?; }
+    Ok(good)
+}
+
 /// Two at once, each with its own things; a third is one too many for one program.
 fn apart(g: &mut Gpu) -> Result<bool, Error> {
     let mut other = Gpu::start()?;
@@ -546,6 +569,7 @@ fn main() -> i32 {
     each("what is not there or does not fit is refused", refuses(&mut g));
     each("broken shaders are refused", Ok(checks(&mut g)));
     each("nobody gets more than the limits", limits(&mut g));
+    each("what it says it can do it can, and no more", able(&mut g));
     each("two workers do not see each other", apart(&mut g));
     each("work without an end is given up", ends(g));
     say("gputest: done\n");

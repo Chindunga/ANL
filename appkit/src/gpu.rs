@@ -10,9 +10,9 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
-use gfx::agx::{level_size, levels, compute::{self, serve::ipc::{self, Answer, Ask}, wire}};
+use gfx::agx::{abilities, level_size, levels, compute::{self, serve::ipc::{self, Answer, Ask}, wire}};
 pub use gfx::agx::pipeline::{Attribute, ColorBlend, Compare, Cull, Depth, Drawing, Front, IndexFormat, Load, Other, Sampler, Samples, Stencil, StencilFace, StencilOp, Topology, VertexBuffer, VertexFormat, Viewport, Wrap};
-pub use gfx::agx::{halves::{from_half, to_half}, render::{Area, ColorSpace, Filter}, Format};
+pub use gfx::agx::{abilities::Abilities, halves::{from_half, to_half}, render::{Area, ColorSpace, Filter}, Format};
 use core::ops::Range;
 
 /// The way to the worker: a channel, and memory that both have.
@@ -196,8 +196,8 @@ const FRAMES: usize = 3;
 enum Step { Lend, Drop(u32), Show(usize) }
 
 enum Job {
-    /// First of buffers, then, once those are known, of images.
-    About { bytes: Option<u32> },
+    /// First of buffers, then, once those are known, of images, and then of all it can do.
+    About { bytes: Option<u32>, images: Option<u32> },
     Buffer { new: u32, bytes: u32, kind: Kind },
     Write { to: Buffer, at: u32, data: Vec<u8>, sent: usize },
     Read { r: Reading, from: Buffer, at: u32, data: Vec<u8>, got: usize },
@@ -254,7 +254,7 @@ pub struct Queue<W: Wire> {
     w: Option<W>, nr: u32, last: u32,
     /// The worker's numbers for ours.
     there: BTreeMap<u32, u32>,
-    jobs: VecDeque<Job>, on: Option<Job>, said: VecDeque<Said>, images: u32,
+    jobs: VecDeque<Job>, on: Option<Job>, said: VecDeque<Said>, images: u32, abilities: Option<Abilities>, on_gpu: bool,
     lent: Vec<Lent>,
     /// There was no memory for a picture of so many bytes.
     most: usize,
@@ -262,8 +262,8 @@ pub struct Queue<W: Wire> {
 
 impl<W: Wire> Queue<W> {
     pub fn new(w: W) -> Self {
-        let mut q = Queue { w: Some(w), nr: 0, last: 0, there: BTreeMap::new(), jobs: VecDeque::new(), on: None, said: VecDeque::new(), images: 0, lent: Vec::new(), most: usize::MAX };
-        q.add(Job::About { bytes: None });
+        let mut q = Queue { w: Some(w), nr: 0, last: 0, there: BTreeMap::new(), jobs: VecDeque::new(), on: None, said: VecDeque::new(), images: 0, abilities: None, on_gpu: false, lent: Vec::new(), most: usize::MAX };
+        q.add(Job::About { bytes: None, images: None });
         q
     }
     pub fn wire(&self) -> Option<&W> { self.w.as_ref() }
@@ -271,6 +271,8 @@ impl<W: Wire> Queue<W> {
     pub fn busy(&self) -> bool { self.on.is_some() || !self.said.is_empty() }
     /// Bytes all images may have together, 4 for each pixel, of floats 8 (1.25); 0 before [`Said::Ready`].
     pub fn images(&self) -> u32 { self.images }
+    /// What can be asked for here (1.25); None before [`Said::Ready`]. What is in [`Abilities::BASE`] can be everywhere, so an app that needs no more need not look.
+    pub fn abilities(&self) -> Option<&Abilities> { self.abilities.as_ref() }
 
     fn name(&mut self) -> u32 { self.last = self.last.wrapping_add(1); self.last }
     fn add(&mut self, j: Job) { if self.w.is_some() { self.jobs.push_back(j); self.go(); } }
@@ -419,7 +421,7 @@ impl<W: Wire> Queue<W> {
         let Some(w) = self.w.as_mut() else { return Next::Nothing(None) };
         let ask = |op, a| Next::Ask(op, a, Vec::new());
         match &*j {
-            Job::About { bytes } => ask(ipc::ABOUT, [if bytes.is_some() { ipc::OF_IMAGES } else { 0 }, 0, 0, 0]),
+            Job::About { bytes, images } => ask(ipc::ABOUT, [if images.is_some() { ipc::OF_ABILITIES } else if bytes.is_some() { ipc::OF_IMAGES } else { 0 }, 0, 0, 0]),
             Job::Buffer { bytes, kind, .. } => ask(ipc::BUFFER, [*bytes, match kind { Kind::Uniform => ipc::UNIFORM, Kind::Storage => ipc::STORAGE, Kind::Vertex => ipc::VERTEX, Kind::Index => ipc::INDEX }, 0, 0]),
             Job::Image { size, holds, levels, .. } => ask(ipc::IMAGE, [size.0, size.1, *holds, *levels]),
             Job::Write { to, at, data, sent } => {
@@ -546,8 +548,16 @@ impl<W: Wire> Queue<W> {
             return self.go();
         }
         match &mut j {
-            Job::About { bytes: None } => self.jobs.push_front(Job::About { bytes: Some(a.b) }),
-            Job::About { bytes: Some(bytes) } => { self.images = a.b; self.said.push_back(Said::Ready { on_gpu: a.a == ipc::ON_DEVICE, bytes: *bytes }); }
+            Job::About { bytes: None, .. } => { self.on_gpu = a.a == ipc::ON_DEVICE; self.jobs.push_front(Job::About { bytes: Some(a.b), images: None }) }
+            Job::About { bytes, images: None } => self.jobs.push_front(Job::About { bytes: *bytes, images: Some(a.b) }),
+            Job::About { bytes: Some(bytes), images: Some(images) } => {
+                let mut b = [0; abilities::WORDS * 4];
+                let n = (a.a as usize).min(abilities::WORDS) * 4;
+                if let Some(w) = &mut self.w { w.take(&mut b[..n]); }
+                let words: Vec<u32> = b[..n].chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+                (self.images, self.abilities) = (*images, Some(Abilities::from_words(&words).unwrap_or(Abilities::BASE)));
+                self.said.push_back(Said::Ready { on_gpu: self.on_gpu, bytes: *bytes });
+            }
             Job::Image { new: Image(new, ..), .. } | Job::Buffer { new, .. } | Job::Pipeline { new, .. } | Job::Render { new, .. } | Job::Group { new, .. } => { self.there.insert(*new, a.a); }
             Job::Write { data, sent, .. } => { *sent = data.len().min(*sent + PART); if *sent < data.len() { self.jobs.push_front(j); } }
             Job::Read { r, data, got, .. } => {

@@ -1,7 +1,7 @@
 //! What a program may count on when it draws, whether a device does the work or the processor: asked of a [`Worker`] of either
 //! kind, and answered by both in the same way.
 use crate::{jobs::{floats, spirv, words}, run::{all, filled, pixels}};
-use aurora_gfx::agx::{halves, level_size, compute::{Draw, Error, Limits, Pass, With, Worker}, pipeline::*, render::{Area, ColorSpace, Filter}, venus::device::{Holds, Host, Use}, Format};
+use aurora_gfx::agx::{abilities::Abilities, halves, level_size, compute::{Draw, Error, Limits, Pass, With, Worker}, pipeline::*, render::{Area, ColorSpace, Filter}, venus::device::{Holds, Host, Use}, Format};
 use std::fmt::Debug;
 
 const RGBA: Holds = Holds::Color(Format::Rgba8);
@@ -40,7 +40,7 @@ const BLACK: Load<[f32; 4]> = Load::Clear([0.0, 0.0, 0.0, 1.0]);
 pub fn broken<H: Host>(w: &mut Worker<H>) -> Vec<String> {
     let mut s = Seen { wrong: Vec::new() };
     type Part<H> = fn(&mut Worker<H>, &mut Seen) -> Result<(), Error>;
-    let parts: [(&str, Part<H>); 13] = [("images", images), ("order", order), ("depths", depths), ("stencils", stencils), ("samples", samples), ("targets", targets), ("textures", textures), ("levels", levels), ("floating", floating), ("copies", copies), ("counted", counted), ("marks", marks), ("refusals", refusals)];
+    let parts: [(&str, Part<H>); 14] = [("abilities", abilities), ("images", images), ("order", order), ("depths", depths), ("stencils", stencils), ("samples", samples), ("targets", targets), ("textures", textures), ("levels", levels), ("floating", floating), ("copies", copies), ("counted", counted), ("marks", marks), ("refusals", refusals)];
     for (name, part) in parts {
         let from = w.last();
         part(w, &mut s).unwrap_or_else(|e| s.wrong.push(format!("{name}: {e:?}")));
@@ -48,6 +48,33 @@ pub fn broken<H: Host>(w: &mut Worker<H>) -> Vec<String> {
     }
     s.is("what is left", (w.used(), w.used_images()), (0, 0));
     s.wrong
+}
+
+/// What it says it can do it can, and no more.
+fn abilities<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
+    let (a, all) = (w.abilities(), Abilities::all(w.limits().bytes));
+    s.is("no more than AGX lets through, and no less than everywhere", (all.covers(&a), a.covers(&Abilities::BASE)), (true, true));
+    if w.device().is_none() { s.is("the processor can do all", a, all); }
+    // Images as long as can be, both ways, and one more.
+    for (x, y) in [(a.side, 1), (1, a.side)] {
+        let i = w.image(x, y, RGBA)?;
+        w.drop(i)?;
+        let more = |v: u32| if v > 1 { v + 1 } else { v };
+        s.is("an image that is too long", w.image(more(x), more(y), RGBA), Err(Error::Limit));
+    }
+    for (what, most) in [(Use::Uniform, a.uniform_bytes), (Use::Storage, a.storage_bytes)] {
+        let b = w.buffer(most.into(), what)?;
+        w.drop(b)?;
+        s.is("a buffer that is too long", w.buffer(u64::from(most) + 4, what), Err(Error::Limit));
+    }
+    match w.image(4, 4, Holds::DepthStencil) { Ok(i) => { w.drop(i)?; s.is("marks", a.marks, true) } Err(e) => s.is("no marks", (a.marks, e), (false, Error::Unsupported)) }
+    // A texture in as many sizes as it says, of every format.
+    let long = 1u32 << (a.sizes - 1).min(11);
+    for format in [Format::Rgba8, Format::Bgra8, Format::Rgba16F] {
+        let i = w.texture(long, 1, format, a.sizes.min(12))?;
+        w.drop(i)?;
+    }
+    Ok(())
 }
 
 /// Images begin clear, and take and give what is put into any part of them.

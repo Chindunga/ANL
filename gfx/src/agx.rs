@@ -4,6 +4,7 @@
 //! SPDX-License-Identifier: Apache-2.0
 //! The licence's text: gfx/licenses/Apache-2.0.txt. Changed: the four parts are checked, not cut off.
 //! This module is not a Vulkan implementation or driver.
+pub mod abilities;
 pub mod buffers;
 pub mod colors;
 pub mod compute;

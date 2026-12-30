@@ -829,6 +829,11 @@ of them on the GPU; whoever comes later computes on the processor.
 limits, and runs a shader that never ends. It runs without a GPU in the `hardening` suite. `ONLY=gpu-vulkan` (QEMU with `venus=on`; the host needs virglrenderer with Venus, `virgl_render_server` and a Vulkan driver) runs it
 on the device, looks at the apps `apps/fractals` and `apps/models` there, then ends the driver under a computing program, and then has the device reset.
 
+What a program can ask for it learns first (`ABOUT` with `OF_ABILITIES`, `gfx/src/agx/abilities.rs`): the number of the shader profile, the newest SPIR-V, the largest image, buffer, push constants
+and workgroups, how many things a pipeline may have, and the abilities that only some devices have. It is the lesser of what AGX lets through and what the device says, so that nothing is promised that is refused afterwards;
+`gfx/tests/compute/rules.rs` and `gputest` ask for as much as is said, and for one more. `Abilities::BASE` is what every place can do: a device that says it can do less than that is not used.
+The name of the device is not among it: a program has no need of it, and could tell computers apart by it.
+
 Where a device differs from the processor: an index beyond the vertices gives a corner of zeros instead of a refusal; a shader for pixels
 that never ends loses the device, not only the pass; edges and mixed colours may differ in the last bit; and shaders for corners or
 pixels that write need `fragmentStoresAndAtomics` (they are refused as unsupported without it).

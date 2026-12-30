@@ -4,7 +4,7 @@
 //! One piece of work runs at a time, and a call returns when it is done, so nothing is ever freed under the GPU's hands.
 //! A device that stops answering, or answers nonsense, is lost: from then on every call says so, and nothing is sent.
 use super::{call::{self, Arranged, Descriptor, Memories, Properties, Source, Write}, wire::{Garbled, Reply, Stream, TooLong}};
-use crate::agx::{pipeline::{Kind, Layout, Sampler, Samples}, render::ColorSpace, shader::{Port, Resource, Shader}, spirv::{Module, Stage}};
+use crate::agx::{abilities::Abilities, pipeline::{Kind, Layout, Sampler, Samples}, render::ColorSpace, shader::{Port, Resource, Shader}, spirv::{Module, Stage}};
 use alloc::{string::String, sync::Arc, vec::Vec};
 
 mod draw;
@@ -145,6 +145,28 @@ pub struct Adapter { pub properties: Properties, pub memories: Memories, pub fam
     /// The newest version of Vulkan both sides speak.
     pub version: u32 }
 
+impl Adapter {
+    /// What it can do, whether AGX lets it through or not.
+    pub fn abilities(&self) -> Abilities {
+        let (p, has) = (&self.properties, |f: u32| self.features >> f & 1 != 0);
+        let whole = |bytes: u32| bytes & !3;
+        // Of the sizes of a texture, those that every format may have. (Where images need not say that they are shared, that is all.)
+        let sizes = draw::HOLDS.iter().zip(&self.image_ways[0]).filter(|(h, _)| matches!(h, draw::Holds::Color(_))).filter_map(|(_, w)| w.map(|w| w.1)).min().unwrap_or(u32::MAX);
+        Abilities {
+            spirv: (1, self.newest_spirv()), marks: self.marks, vertex_writes: has(call::VERTEX_STORAGE), fragment_writes: has(call::FRAGMENT_STORAGE),
+            unnamed_reads: has(call::READ_ANY_FORMAT), unnamed_writes: has(call::WRITE_ANY_FORMAT), some_images: has(call::EACH_ITS_OWN),
+            side: [p.image, p.frame[0], p.frame[1], p.viewport[0], p.viewport[1]].into_iter().min().unwrap_or(0), sizes,
+            uniform_bytes: whole(p.uniform_range), storage_bytes: whole(p.storage_range), push_bytes: p.push_bytes,
+            groups: p.groups, group: p.group_size, group_invocations: p.group_invocations, group_bytes: p.shared_bytes,
+            sets: p.sets, uniforms: p.stage_uniform, storages: p.stage_storage, images: p.stage_images, textures: p.stage_textures, samplers: p.stage_samplers,
+            attributes: p.attributes, vertex_buffers: p.vertex_buffers, between: p.vertex_gives.min(p.fragment_takes) / 4, fragment_gives: p.fragment_gives,
+            ..Abilities::all(u64::MAX)
+        }
+    }
+    /// SPIR-V 1.3 came with Vulkan 1.1, 1.5 with 1.2 and 1.6 with 1.3.
+    fn newest_spirv(&self) -> u8 { match self.version >> 12 & 0x3FF { 1 => 3, 2 => 5, _ => 6 } }
+}
+
 /// The timeline our only queue's fences are on. (0 is for calls that have been made.)
 const TIMELINE: u32 = 1;
 const VERSION_1_1: u32 = 1 << 22 | 1 << 12;
@@ -219,7 +241,9 @@ impl<H: Host> Device<H> {
                 }
             }
             let rank = match properties.kind { 2 => 4, 1 => 3, 3 => 2, 4 => 1, _ => 0 };
-            if best.as_ref().is_none_or(|b| rank > b.0) { best = Some((rank, d, Adapter { properties, memories, family: family as u32, draws, marks, features: features & FEATURES, way, image_ways: ways, version })); }
+            let a = Adapter { properties, memories, family: family as u32, draws, marks, features: features & FEATURES, way, image_ways: ways, version };
+            // (Less than Vulkan demands: something is wrong with it, or with what it says.)
+            if a.abilities().covers(&Abilities::BASE) && best.as_ref().is_none_or(|b| rank > b.0) { best = Some((rank, d, a)); }
         }
         let Some((_, physical, adapter)) = best else { return Err(Error::NoDevice) };
         let (device, queue, pool, commands) = (call::Device(name()), call::Queue(name()), call::CommandPool(name()), call::Commands(name()));
@@ -231,6 +255,7 @@ impl<H: Host> Device<H> {
 
     /// The device did not answer, or not sensibly: every call from then on is refused.
     pub fn is_lost(&self) -> bool { self.lost }
+    pub fn abilities(&self) -> Abilities { self.adapter.abilities() }
     /// Bytes of device memory in use.
     pub fn used(&self) -> u64 { self.used + self.used_images }
     /// Bytes of the buffers there are, as they were asked for. (Those for copying nobody asked for.)
@@ -349,9 +374,7 @@ impl<H: Host> Device<H> {
     }
     /// What the shaders want that only some devices have.
     fn takes(&self, module: &Module, shader: &Shader) -> Result<(), Error> {
-        // SPIR-V 1.3 came with Vulkan 1.1, 1.5 with 1.2 and 1.6 with 1.3.
-        let newest = match self.adapter.version >> 12 & 0x3FF { 1 => 3, 2 => 5, _ => 6 };
-        if module.version() > (1, newest) { return Err(Error::Unsupported); }
+        if module.version() > (1, self.adapter.newest_spirv()) { return Err(Error::Unsupported); }
         let has = |f: u32| self.adapter.features >> f & 1 != 0;
         // Capabilities StorageImageReadWithoutFormat and StorageImageWriteWithoutFormat.
         if module.needs(55) && !has(call::READ_ANY_FORMAT) || module.needs(56) && !has(call::WRITE_ANY_FORMAT) { return Err(Error::Unsupported); }

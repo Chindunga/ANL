@@ -42,6 +42,11 @@ pub fn serve<H: Host>(w: &mut Worker<H>, q: &Ask, more: &[u8], m: &mut impl Shar
 fn done<H: Host>(w: &mut Worker<H>, q: &Ask, more: &[u8], m: &mut impl Shared) -> Result<(u32, u32), Error> {
     let id = |id| (id, 0);
     match q.op {
+        ipc::ABOUT if q.a == ipc::OF_ABILITIES => {
+            let words = w.abilities().words();
+            m.give(&words.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+            Ok((words.len() as u32, 0))
+        }
         ipc::ABOUT => Ok((if w.device().is_some() { ipc::ON_DEVICE } else { ipc::ON_PROCESSOR }, u32::try_from(if q.a == ipc::OF_IMAGES { w.limits().images } else { w.limits().bytes }).unwrap_or(u32::MAX))),
         ipc::BUFFER => w.buffer(q.a.into(), match q.b { ipc::UNIFORM => Use::Uniform, ipc::STORAGE => Use::Storage, ipc::VERTEX => Use::Vertex, ipc::INDEX => Use::Index, _ => return Err(Error::Unknown) }).map(id),
         ipc::DROP => if m.unlend(q.a) { Ok((0, 0)) } else { w.drop(q.a).map(|()| (0, 0)) },

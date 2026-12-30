@@ -116,6 +116,13 @@ impl Gpu {
     }
     /// Whether the work is done by a GPU. (The results are the same.)
     pub fn on_device(&self) -> bool { self.on_device }
+    /// What can be asked of it, in words (`gfx/src/agx/abilities.rs`): so many of them, or as many as there are.
+    pub fn abilities<const N: usize>(&mut self) -> Result<([u32; N], usize), Error> {
+        let n = (self.ask(ipc::ABOUT, [ipc::OF_ABILITIES, 0, 0, 0], &[])?.a as usize).min(N);
+        let mut b = [[0u8; 4]; N];
+        self.line.take(b[..n].as_flattened_mut());
+        Ok((b.map(u32::from_le_bytes), n))
+    }
     /// How many bytes all buffers together may have.
     pub fn room(&self) -> u32 { self.bytes }
 
