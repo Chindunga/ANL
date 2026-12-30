@@ -30,6 +30,8 @@ impl Ins<'_> {
     fn bad(self) -> Error { Error::Invalid { word: self.word, op: self.op } }
     fn no(self) -> Error { Error::Unsupported { word: self.word, op: self.op } }
     fn at(self, i: usize) -> Result<u32, Error> { self.w.get(i).copied().ok_or(self.bad()) }
+    /// Its words from this one on; none left is fine, more than there are is not.
+    fn from(&self, i: usize) -> Result<&[u32], Error> { self.w.get(i..).ok_or(self.bad()) }
     fn wants(self, yes: bool) -> Result<(), Error> { if yes { Ok(()) } else { Err(self.bad()) } }
     fn len(self, n: usize) -> Result<(), Error> { self.wants(self.w.len() == n) }
 }
@@ -176,7 +178,7 @@ impl<'a> Checker<'a> {
             let from = |c: &Self, id: u32| match c.defs.get(id as usize) { Some(&Def::Value { at, known: true, ty, .. }) => Some((c.out.start[at as usize..].iter().copied().take(c.size(ty) as usize).collect::<Vec<_>>(), c.shape(ty))), _ => None };
             self.out.group = match (given, size) {
                 (Some(id), _) => match from(self, id) { Some((v, Some((Kind::Int, 3)))) => [v[0], v[1], v[2]], _ => return Err(Error::Entry) },
-                (None, Some((i, false))) => [i.w[2], i.w[3], i.w[4]],
+                (None, Some((i, false))) => [i.at(2)?, i.at(3)?, i.at(4)?],
                 (None, Some((i, true))) => {
                     let mut out = [0; 3];
                     for (o, &id) in out.iter_mut().zip(&i.w[2..5]) { *o = self.integer(id).ok_or(i.bad())?; }
@@ -239,7 +241,7 @@ impl<'a> Checker<'a> {
             14 => return if i.w == [0, 1] { Ok(()) } else { Err(i.no()) },
             19 => (Ty::Void, 0),
             20 => (Ty::Bool, 1),
-            21 => { i.len(3)?; if i.w[1] != 32 { return Err(i.no()); } (Ty::Int { signed: i.w[2] != 0 }, 1) }
+            21 => { i.len(3)?; if i.at(1)? != 32 { return Err(i.no()); } (Ty::Int { signed: i.at(2)? != 0 }, 1) }
             22 => { if i.at(1)? != 32 || i.w.len() > 2 { return Err(i.no()); } (Ty::Float, 1) }
             23 => {
                 let (of, n) = (i.at(1)?, i.at(2)?);
@@ -259,7 +261,7 @@ impl<'a> Checker<'a> {
                     [1, 0 | 2, 0, 0, 1, _] => (false, None), [1, 0 | 2, 0, 0, 2, 0] => (true, None), [1, 0 | 2, 0, 0, 2, 2] => (true, Some(Format::Rgba16F)), [1, 0 | 2, 0, 0, 2, 4] => (true, Some(Format::Rgba8)),
                     _ => return Err(i.no()),
                 };
-                if !matches!(self.ty(i.w[1]), Some(Ty::Float)) { return Err(i.no()); }
+                if !matches!(self.ty(i.at(1)?), Some(Ty::Float)) { return Err(i.no()); }
                 (Ty::Image { storage, format }, 0)
             }
             26 => (Ty::Sampler, 0),
@@ -274,23 +276,23 @@ impl<'a> Checker<'a> {
             29 => { let of = i.at(1)?; i.wants(self.size(of) > 0)?; (Ty::Open { of }, 0) }
             30 => {
                 let mut words = 0u32;
-                for (k, &m) in i.w[1..].iter().enumerate() {
+                for (k, &m) in i.from(1)?.iter().enumerate() {
                     let last = k + 2 == i.w.len();
                     if !(self.size(m) > 0 || last && matches!(self.ty(m), Some(Ty::Open { .. }))) { return Err(i.no()); }
                     words = words.checked_add(self.size(m)).ok_or(Error::Limit)?;
                     if matches!(self.ty(m), Some(Ty::Open { .. })) { words = 0; }
                 }
-                (Ty::Struct(i.w[1..].to_vec()), words)
+                (Ty::Struct(i.from(1)?.to_vec()), words)
             }
             32 => {
                 i.len(3)?;
-                let class = match i.w[1] { 0 => Class::Handle, 1 => Class::Input, 2 => Class::Uniform, 3 => Class::Output, 4 => Class::Shared, 6 => Class::Private, 7 => Class::Function, 9 => Class::Push, 12 => Class::Storage, _ => return Err(i.no()) };
-                i.wants(matches!(self.defs.get(i.w[2] as usize), Some(Def::Type(_))))?;
-                (Ty::Ptr { class, to: i.w[2] }, 0)
+                let class = match i.at(1)? { 0 => Class::Handle, 1 => Class::Input, 2 => Class::Uniform, 3 => Class::Output, 4 => Class::Shared, 6 => Class::Private, 7 => Class::Function, 9 => Class::Push, 12 => Class::Storage, _ => return Err(i.no()) };
+                i.wants(matches!(self.defs.get(i.at(2)? as usize), Some(Def::Type(_))))?;
+                (Ty::Ptr { class, to: i.at(2)? }, 0)
             }
             33 => {
                 for &t in i.w.get(1..).ok_or(i.bad())? { i.wants(matches!(self.defs.get(t as usize), Some(Def::Type(_))))?; }
-                (Ty::Fn { gives: i.at(1)?, takes: i.w[2..].to_vec() }, 0)
+                (Ty::Fn { gives: i.at(1)?, takes: i.from(2)?.to_vec() }, 0)
             }
             1 | 41..=46 | 48..=51 => return self.constant(i),
             59 => {
@@ -320,9 +322,9 @@ impl<'a> Checker<'a> {
         if n == 0 { return Err(i.no()); }
         let at = match i.op {
             41 | 42 | 48 | 49 => { i.wants(self.shape(ty) == Some((Kind::Bool, 1)))?; self.word(u32::from(i.op == 41 || i.op == 48))? }
-            43 | 50 => { i.len(3)?; i.wants(matches!(self.ty(ty), Some(Ty::Int { .. } | Ty::Float)))?; self.word(i.w[2])? }
+            43 | 50 => { i.len(3)?; i.wants(matches!(self.ty(ty), Some(Ty::Int { .. } | Ty::Float)))?; self.word(i.at(2)?)? }
             44 | 51 => {
-                let parts = &i.w[2..];
+                let parts = i.from(2)?;
                 i.wants(self.parts(ty) == Some(parts.len() as u32))?;
                 let at = self.alloc(n)?;
                 let mut to = at;
@@ -665,22 +667,22 @@ impl<'a> Checker<'a> {
         i.wants(i.op == 54)?;
         i.len(4)?;
         let n = self.funs.len();
-        let Some(Ty::Fn { gives, takes }) = self.ty(i.w[3]) else { return Err(i.bad()) };
-        i.wants(*gives == i.w[0])?;
+        let Some(Ty::Fn { gives, takes }) = self.ty(i.at(3)?) else { return Err(i.bad()) };
+        i.wants(*gives == i.at(0)?)?;
         let (gives, types) = (*gives, takes.clone());
-        *self.new_id(i, i.w[1])? = Def::Fn(n);
+        *self.new_id(i, i.at(1)?)? = Def::Fn(n);
         let (mut takes, mut blocks, mut open) = (Vec::new(), Vec::<Block>::new(), false);
         loop {
             if at >= self.words.len() { return Err(i.bad()); }
             let (k, next) = ins(self.words, at);
             match k.op {
                 56 => { k.wants(!open)?; at = next; break; }
-                55 if blocks.is_empty() => { k.len(2)?; k.wants(types.get(takes.len()) == Some(&k.w[0]))?; takes.push((k.w[0], k.w[1])); }
+                55 if blocks.is_empty() => { k.len(2)?; k.wants(types.get(takes.len()) == Some(&k.at(0)?))?; takes.push((k.at(0)?, k.at(1)?)); }
                 248 => {
                     k.wants(!open)?;
                     if blocks.len() >= MAX_BLOCKS { return Err(Error::Limit); }
                     *self.new_id(k, k.at(0)?)? = Def::Label { of: n, block: blocks.len() };
-                    blocks.push(Block { id: k.w[0], first: next, end: next, next: Vec::new(), label: NONE, phis: Vec::new() });
+                    blocks.push(Block { id: k.at(0)?, first: next, end: next, next: Vec::new(), label: NONE, phis: Vec::new() });
                     open = true;
                 }
                 249..=255 | 4416 => { k.wants(open)?; open = false; blocks.last_mut().ok_or(k.bad())?.end = at; }
@@ -757,9 +759,9 @@ impl<'a> Checker<'a> {
                 _ => Err(i.bad()),
             };
             match i.op {
-                249 => { i.len(1)?; to(self, i.w[0])?; }
-                250 => { i.wants(i.w.len() == 3 || i.w.len() == 5)?; to(self, i.w[1])?; to(self, i.w[2])?; }
-                251 => { i.wants(i.w.len() >= 2 && i.w.len().is_multiple_of(2))?; to(self, i.w[1])?; for c in i.w[2..].chunks_exact(2) { to(self, c[1])?; } }
+                249 => { i.len(1)?; to(self, i.at(0)?)?; }
+                250 => { i.wants(i.w.len() == 3 || i.w.len() == 5)?; to(self, i.at(1)?)?; to(self, i.at(2)?)?; }
+                251 => { i.wants(i.w.len() >= 2 && i.w.len().is_multiple_of(2))?; to(self, i.at(1)?)?; for c in i.from(2)?.chunks_exact(2) { to(self, c[1])?; } }
                 _ => {}
             }
         }
@@ -874,10 +876,10 @@ impl<'a> Checker<'a> {
         for at in phis {
             let p = ins(self.words, at).0;
             self.spend(p.w.len())?;
-            let from = p.w[2..].chunks_exact(2).find(|c| c[1] == own).ok_or(p.bad())?[0];
+            let from = p.from(2)?.chunks_exact(2).find(|c| c[1] == own).ok_or(p.bad())?[0];
             let Some(&Def::Value { ty, at: from, block, .. }) = self.defs.get(from as usize) else { return Err(p.bad()) };
-            p.wants(ty == p.w[0] && self.reaches(block, b))?;
-            let Some(&Def::Value { at: to, .. }) = self.defs.get(p.w[1] as usize) else { return Err(p.bad()) };
+            p.wants(ty == p.at(0)? && self.reaches(block, b))?;
+            let Some(&Def::Value { at: to, .. }) = self.defs.get(p.at(1)? as usize) else { return Err(p.bad()) };
             moves.push((to, from, self.size(ty)));
         }
         moves.retain(|m| m.0 != m.1);
@@ -908,19 +910,19 @@ impl<'a> Checker<'a> {
         };
         let mut ways = Vec::new();
         match i.op {
-            249 => { let to = place(self, i.w[0])?; return self.edge(i, f, b, to); }
+            249 => { let to = place(self, i.at(0)?)?; return self.edge(i, f, b, to); }
             250 => {
-                let on = self.of(i, i.w[0], Kind::Bool, 1)?;
-                let (yes, no) = (place(self, i.w[1])?, place(self, i.w[2])?);
+                let on = self.of(i, i.at(0)?, Kind::Bool, 1)?;
+                let (yes, no) = (place(self, i.at(1)?)?, place(self, i.at(2)?)?);
                 let to = way(self, no, &mut ways);
                 self.emit(Step::Unless { on, to })?;
                 self.edge(i, f, b, yes)?;
             }
             251 => {
-                let on = self.of(i, i.w[0], Kind::Int, 1)?;
+                let on = self.of(i, i.at(0)?, Kind::Int, 1)?;
                 let mut map = Vec::with_capacity(i.w.len());
-                for c in i.w[2..].chunks_exact(2) { let to = place(self, c[1])?; map.extend([c[0], way(self, to, &mut ways)]); }
-                let to = place(self, i.w[1])?;
+                for c in i.from(2)?.chunks_exact(2) { let to = place(self, c[1])?; map.extend([c[0], way(self, to, &mut ways)]); }
+                let to = place(self, i.at(1)?)?;
                 map.push(way(self, to, &mut ways));
                 let first = self.map(&map)?;
                 self.switches.push((first as usize, map.len()));
@@ -944,9 +946,9 @@ impl<'a> Checker<'a> {
     fn call(&mut self, i: Ins, from: usize) -> Res {
         let Some(&Def::Fn(f)) = self.defs.get(i.at(2)? as usize) else { return Err(i.bad()) };
         self.wanted(f)?;
-        i.wants(i.w[0] == self.funs[f].gives && i.w.len() - 3 == self.funs[f].takes.len())?;
+        i.wants(i.at(0)? == self.funs[f].gives && i.from(3)?.len() == self.funs[f].takes.len())?;
         if !self.funs[from].calls.contains(&f) { self.funs[from].calls.push(f); }
-        for (k, &arg) in i.w[3..].iter().enumerate() {
+        for (k, &arg) in i.from(3)?.iter().enumerate() {
             let ((ty, _), to) = (self.funs[f].takes[k], self.funs[f].regs[k]);
             let from = if let Some(&Ty::Ptr { to: of, class }) = self.ty(ty) {
                 let p = self.pointer(i, arg)?;
@@ -961,9 +963,9 @@ impl<'a> Checker<'a> {
         }
         let (label, ret) = (self.funs[f].label, self.funs[f].ret);
         self.emit(Step::Call { to: label })?;
-        if ret == NONE { *self.new_id(i, i.w[1])? = Def::Fn(usize::MAX); return Ok(()); }
+        if ret == NONE { *self.new_id(i, i.at(1)?)? = Def::Fn(usize::MAX); return Ok(()); }
         let to = self.result(i)?;
-        self.emit(Step::Copy { to, from: ret, n: self.size(i.w[0]) })
+        self.emit(Step::Copy { to, from: ret, n: self.size(i.at(0)?) })
     }
 
     // --- Instructions.
@@ -976,7 +978,7 @@ impl<'a> Checker<'a> {
             126 => one(F1::INeg, I, I), 127 => one(F1::FNeg, F, F), 156 => one(F1::IsNan, F, B), 157 => one(F1::IsInf, F, B),
             168 => one(F1::LNot, B, B), 200 => one(F1::Not, I, I), 204 => one(F1::BitReverse, I, I), 205 => one(F1::BitCount, I, I),
             _ => None,
-        } { i.len(3)?; return self.one(i, f, takes, gives, i.w[2]); }
+        } { i.len(3)?; return self.one(i, f, takes, gives, i.at(2)?); }
         if let Some((f, takes, gives)) = match i.op {
             128 => Some((F2::IAdd, I, I)), 129 => Some((F2::FAdd, F, F)), 130 => Some((F2::ISub, I, I)), 131 => Some((F2::FSub, F, F)), 132 => Some((F2::IMul, I, I)), 133 => Some((F2::FMul, F, F)),
             134 => Some((F2::UDiv, I, I)), 135 => Some((F2::SDiv, I, I)), 136 => Some((F2::FDiv, F, F)), 137 => Some((F2::UMod, I, I)), 138 => Some((F2::SRem, I, I)), 139 => Some((F2::SMod, I, I)),
@@ -988,7 +990,7 @@ impl<'a> Checker<'a> {
             186 => Some((F2::FGt, F, B)), 187 => Some((F2::FUGt, F, B)), 188 => Some((F2::FLe, F, B)), 189 => Some((F2::FULe, F, B)), 190 => Some((F2::FGe, F, B)), 191 => Some((F2::FUGe, F, B)),
             194 => Some((F2::Shr, I, I)), 195 => Some((F2::Sar, I, I)), 196 => Some((F2::Shl, I, I)), 197 => Some((F2::Or, I, I)), 198 => Some((F2::Xor, I, I)), 199 => Some((F2::And, I, I)),
             _ => None,
-        } { i.len(4)?; return self.two(i, f, takes, gives, i.w[2], i.w[3]); }
+        } { i.len(4)?; return self.two(i, f, takes, gives, i.at(2)?, i.at(3)?); }
         match i.op {
             1 => { let at = self.alloc(self.size(i.at(0)?))?; self.is(i, at) }
             12 => self.glsl(i),
@@ -1005,7 +1007,7 @@ impl<'a> Checker<'a> {
                 })?;
                 let ptr = Ptr { class: Class::Function, to, place: Place::Regs, at: self.word(at)?, known: Some(at), columns: None, read: true, write: true };
                 let block = self.now();
-                *self.new_id(i, i.w[1])? = Def::Ptr { ptr, block };
+                *self.new_id(i, i.at(1)?)? = Def::Ptr { ptr, block };
                 Ok(())
             }
             61 => self.load(i),
@@ -1023,7 +1025,7 @@ impl<'a> Checker<'a> {
                 let (Place::Mem(Space::Buffer(buffer)), Some(0), Some(Ty::Struct(m))) = (p.place, p.known, self.ty(p.to)) else { return Err(i.bad()) };
                 let k = i.at(3)?;
                 let array = *m.get(k as usize).ok_or(i.bad())?;
-                i.wants(matches!(self.ty(array), Some(Ty::Open { .. })) && self.shape(i.w[0]) == Some((I, 1)))?;
+                i.wants(matches!(self.ty(array), Some(Ty::Open { .. })) && self.shape(i.at(0)?) == Some((I, 1)))?;
                 let (offset, stride) = (self.member(i, p.to, k)?.0, self.stride(i, array)?);
                 let to = self.result(i)?;
                 self.emit(Step::Len { to, buffer, offset, stride })
@@ -1031,23 +1033,23 @@ impl<'a> Checker<'a> {
             77 => {
                 let ((ty, from), index) = (self.value(i, i.at(2)?)?, self.of(i, i.at(3)?, I, 1)?);
                 let Some(&Ty::Vec { of, n }) = self.ty(ty) else { return Err(i.bad()) };
-                i.wants(of == i.w[0])?;
+                i.wants(of == i.at(0)?)?;
                 let to = self.result(i)?;
                 self.emit(Step::Pick { to, from, index, n })
             }
             78 => {
                 let ((ty, a), (part, from), index) = (self.value(i, i.at(2)?)?, self.value(i, i.at(3)?)?, self.of(i, i.at(4)?, I, 1)?);
                 let Some(&Ty::Vec { of, n }) = self.ty(ty) else { return Err(i.bad()) };
-                i.wants(ty == i.w[0] && part == of)?;
+                i.wants(ty == i.at(0)? && part == of)?;
                 let to = self.result(i)?;
                 self.emit(Step::Copy { to, from: a, n })?;
                 self.emit(Step::Put { to, index, from, n })
             }
             79 => {
                 let ((k, n, a), (l, m, b)) = (self.numbers(i, i.at(2)?)?, self.numbers(i, i.at(3)?)?);
-                i.wants(k == l && self.shape(i.w[0]) == Some((k, i.w.len() as u32 - 4)) && i.w.len() > 5)?;
+                i.wants(k == l && self.shape(i.at(0)?) == Some((k, i.from(4)?.len() as u32)) && i.w.len() > 5)?;
                 let mut from = Vec::with_capacity(4);
-                for &s in &i.w[4..] { from.push(if s < n { a + s } else if s < n + m { b + s - n } else if s == u32::MAX { NONE } else { return Err(i.bad()) }); }
+                for &s in i.from(4)? { from.push(if s < n { a + s } else if s < n + m { b + s - n } else if s == u32::MAX { NONE } else { return Err(i.bad()) }); }
                 let at = self.gather(&from)?;
                 self.is(i, at)
             }
@@ -1055,11 +1057,11 @@ impl<'a> Checker<'a> {
                 let ty = i.at(0)?;
                 let mut from = Vec::new();
                 if let Some((kind, n)) = self.shape(ty) {
-                    for &p in &i.w[2..] { let (k, m, at) = self.numbers(i, p)?; i.wants(k == kind)?; from.extend(at..at + m); }
+                    for &p in i.from(2)? { let (k, m, at) = self.numbers(i, p)?; i.wants(k == kind)?; from.extend(at..at + m); }
                     i.wants(from.len() == n as usize && n > 1)?;
                 } else {
-                    i.wants(self.parts(ty) == Some(i.w.len() as u32 - 2))?;
-                    for (k, &p) in i.w[2..].iter().enumerate() { let (t, at) = self.value(i, p)?; i.wants(self.part(ty, k as u32).map(|p| p.0) == Some(t))?; from.extend(at..at + self.size(t)); }
+                    i.wants(self.parts(ty) == Some(i.from(2)?.len() as u32))?;
+                    for (k, &p) in i.from(2)?.iter().enumerate() { let (t, at) = self.value(i, p)?; i.wants(self.part(ty, k as u32).map(|p| p.0) == Some(t))?; from.extend(at..at + self.size(t)); }
                 }
                 i.wants(!from.is_empty())?;
                 let at = self.gather(&from)?;
@@ -1067,22 +1069,22 @@ impl<'a> Checker<'a> {
             }
             81 => {
                 let (ty, at) = self.value(i, i.at(2)?)?;
-                let (ty, off) = self.inner(i, ty, &i.w[3..])?;
-                i.wants(ty == i.w[0])?;
+                let (ty, off) = self.inner(i, ty, i.from(3)?)?;
+                i.wants(ty == i.at(0)?)?;
                 self.is(i, at + off)
             }
             82 => {
                 let ((part, from), (ty, a)) = (self.value(i, i.at(2)?)?, self.value(i, i.at(3)?)?);
-                let (want, off) = self.inner(i, ty, &i.w[4..])?;
-                i.wants(ty == i.w[0] && part == want)?;
+                let (want, off) = self.inner(i, ty, i.from(4)?)?;
+                i.wants(ty == i.at(0)? && part == want)?;
                 let to = self.result(i)?;
                 self.emit(Step::Copy { to, from: a, n: self.size(ty) })?;
                 self.emit(Step::Copy { to: to + off, from, n: self.size(part) })
             }
-            83 => { let (ty, at) = self.value(i, i.at(2)?)?; i.wants(ty == i.w[0])?; self.is(i, at) }
+            83 => { let (ty, at) = self.value(i, i.at(2)?)?; i.wants(ty == i.at(0)?)?; self.is(i, at) }
             84 => {
                 let (ty, a) = self.value(i, i.at(2)?)?;
-                let (Some((cols, rows)), Some(t)) = (self.matrix(ty), self.matrix(i.w[0])) else { return Err(i.bad()) };
+                let (Some((cols, rows)), Some(t)) = (self.matrix(ty), self.matrix(i.at(0)?)) else { return Err(i.bad()) };
                 i.wants(t == (rows, cols))?;
                 let from: Vec<u32> = (0..rows).flat_map(|r| (0..cols).map(move |c| a + c * rows + r)).collect();
                 let at = self.gather(&from)?;
@@ -1090,16 +1092,16 @@ impl<'a> Checker<'a> {
             }
             86 => {
                 i.len(4)?;
-                let Some(&Ty::Both { image: want }) = self.ty(i.w[0]) else { return Err(i.bad()) };
-                let ((it, image, _), (st, _, sampler)) = (self.loaded(i, i.w[2])?, self.loaded(i, i.w[3])?);
+                let Some(&Ty::Both { image: want }) = self.ty(i.at(0)?) else { return Err(i.bad()) };
+                let ((it, image, _), (st, _, sampler)) = (self.loaded(i, i.at(2)?)?, self.loaded(i, i.at(3)?)?);
                 i.wants(it == want && matches!(self.ty(st), Some(Ty::Sampler)))?;
                 let block = self.now();
-                *self.new_id(i, i.w[1])? = Def::Loaded { ty: i.w[0], image, sampler, block };
+                *self.new_id(i, i.at(1)?)? = Def::Loaded { ty: i.at(0)?, image, sampler, block };
                 Ok(())
             }
             87 | 88 => {
                 let (ty, image, sampler) = self.loaded(i, i.at(2)?)?;
-                i.wants(matches!(self.ty(ty), Some(Ty::Both { .. })) && self.shape(i.w[0]) == Some((F, 4)))?;
+                i.wants(matches!(self.ty(ty), Some(Ty::Both { .. })) && self.shape(i.at(0)?) == Some((F, 4)))?;
                 let at = self.of(i, i.at(3)?, F, 2)?;
                 let (lod, grad) = if i.op == 87 {
                     // By how much of it is in a pixel, and what is added to that.
@@ -1121,7 +1123,7 @@ impl<'a> Checker<'a> {
             }
             95 | 98 => {
                 let (ty, image, _) = self.loaded(i, i.at(2)?)?;
-                i.wants(self.shape(i.w[0]) == Some((F, 4)) && matches!(self.ty(ty), Some(Ty::Image { storage, .. }) if *storage == (i.op == 98)))?;
+                i.wants(self.shape(i.at(0)?) == Some((F, 4)) && matches!(self.ty(ty), Some(Ty::Image { storage, .. }) if *storage == (i.op == 98)))?;
                 let at = self.of(i, i.at(3)?, I, 2)?;
                 let level = match i.w.get(4) { None | Some(0) => NONE, Some(2) if i.op == 95 => self.of(i, i.at(5)?, I, 1)?, _ => return Err(i.no()) };
                 if let Resource::Image { read, .. } = &mut self.out.bindings[image as usize].resource { *read = true; }
@@ -1138,32 +1140,32 @@ impl<'a> Checker<'a> {
             }
             100 => {
                 let (ty, image, _) = self.loaded(i, i.at(2)?)?;
-                i.wants(matches!(self.ty(ty), Some(&Ty::Both { image }) if image == i.w[0]))?;
+                i.wants(matches!(self.ty(ty), Some(&Ty::Both { image }) if image == i.at(0)?))?;
                 let block = self.now();
-                *self.new_id(i, i.w[1])? = Def::Loaded { ty: i.w[0], image, sampler: u16::MAX, block };
+                *self.new_id(i, i.at(1)?)? = Def::Loaded { ty: i.at(0)?, image, sampler: u16::MAX, block };
                 Ok(())
             }
             103 | 104 => {
                 let (ty, image, _) = self.loaded(i, i.at(2)?)?;
-                i.wants(self.shape(i.w[0]) == Some((I, 2)) && matches!(self.ty(ty), Some(Ty::Image { storage, .. }) if *storage == (i.op == 104)))?;
+                i.wants(self.shape(i.at(0)?) == Some((I, 2)) && matches!(self.ty(ty), Some(Ty::Image { storage, .. }) if *storage == (i.op == 104)))?;
                 let level = if i.op == 103 { self.of(i, i.at(3)?, I, 1)? } else { NONE };
                 let to = self.result(i)?;
                 self.emit(Step::ImageSize { to, image, level })
             }
             106 => {
                 let (ty, image, _) = self.loaded(i, i.at(2)?)?;
-                i.wants(self.shape(i.w[0]) == Some((I, 1)) && matches!(self.ty(ty), Some(Ty::Image { storage: false, .. })))?;
+                i.wants(self.shape(i.at(0)?) == Some((I, 1)) && matches!(self.ty(ty), Some(Ty::Image { storage: false, .. })))?;
                 let to = self.result(i)?;
                 self.emit(Step::ImageLevels { to, image })
             }
             124 => {
-                let ((k, n, at), to) = (self.numbers(i, i.at(2)?)?, self.shape(i.w[0]));
+                let ((k, n, at), to) = (self.numbers(i, i.at(2)?)?, self.shape(i.at(0)?));
                 i.wants(k != B && matches!(to, Some((t, m)) if t != B && m == n))?;
                 self.is(i, at)
             }
             142 | 143 => {
                 let ((ty, a), b) = (self.value(i, i.at(2)?)?, self.of(i, i.at(3)?, F, 1)?);
-                i.wants(ty == i.w[0] && if i.op == 142 { matches!(self.shape(ty), Some((F, 2..))) } else { self.matrix(ty).is_some() })?;
+                i.wants(ty == i.at(0)? && if i.op == 142 { matches!(self.shape(ty), Some((F, 2..))) } else { self.matrix(ty).is_some() })?;
                 let to = self.result(i)?;
                 self.emit(Step::Two { f: F2::FMul, to, a, b, n: self.size(ty), every: true })
             }
@@ -1174,34 +1176,34 @@ impl<'a> Checker<'a> {
                 let (x, y) = match i.op { 144 => (vector(ta).map(|n| (n, 1)), self.matrix(tb)), 145 => (self.matrix(ta), vector(tb).map(|n| (1, n))), 146 => (self.matrix(ta), self.matrix(tb)), _ => (vector(ta).map(|n| (1, n)), vector(tb).map(|n| (n, 1))) };
                 let (Some((mid, rows)), Some((cols, rows_b))) = (x, y) else { return Err(i.bad()) };
                 i.wants(mid == rows_b)?;
-                let gives = i.w[0];
+                let gives = i.at(0)?;
                 i.wants(match i.op { 144 => vector(gives) == Some(cols), 145 => vector(gives) == Some(rows), _ => self.matrix(gives) == Some((cols, rows)) })?;
                 let to = self.result(i)?;
                 self.emit(Step::Product { to, a, b, rows: rows as u8, mid: mid as u8, cols: cols as u8 })
             }
-            148 => { let (_, n, _) = self.numbers(i, i.at(2)?)?; self.whole(i, Whole::Dot, n, F, &[i.w[2], i.at(3)?], (F, 1)) }
-            154 | 155 => { let (_, n, _) = self.numbers(i, i.at(2)?)?; self.whole(i, if i.op == 154 { Whole::Any } else { Whole::All }, n, B, &[i.w[2]], (B, 1)) }
+            148 => { let (_, n, _) = self.numbers(i, i.at(2)?)?; self.whole(i, Whole::Dot, n, F, &[i.at(2)?, i.at(3)?], (F, 1)) }
+            154 | 155 => { let (_, n, _) = self.numbers(i, i.at(2)?)?; self.whole(i, if i.op == 154 { Whole::Any } else { Whole::All }, n, B, &[i.at(2)?], (B, 1)) }
             169 => {
                 let ((k, m, on), (ta, a), (tb, b)) = (self.numbers(i, i.at(2)?)?, self.value(i, i.at(3)?)?, self.value(i, i.at(4)?)?);
                 let n = self.size(ta);
-                i.wants(k == B && ta == i.w[0] && tb == ta && (m == 1 || self.shape(ta).is_some_and(|s| s.1 == m)))?;
+                i.wants(k == B && ta == i.at(0)? && tb == ta && (m == 1 || self.shape(ta).is_some_and(|s| s.1 == m)))?;
                 let to = self.result(i)?;
                 self.emit(Step::Select { to, on, a, b, n, each: m > 1 })
             }
             201..=203 => {
                 let (ty, a) = self.value(i, i.at(2)?)?;
                 let (k, n) = self.shape(ty).ok_or(i.bad())?;
-                i.wants(k == I && ty == i.w[0])?;
+                i.wants(k == I && ty == i.at(0)?)?;
                 let put = usize::from(i.op == 201);
                 let (offset, count) = (self.of(i, i.at(3 + put)?, I, 1)?, self.of(i, i.at(4 + put)?, I, 1)?);
-                let insert = if put == 1 { self.of(i, i.w[3], I, n)? } else { 0 };
+                let insert = if put == 1 { self.of(i, i.at(3)?, I, n)? } else { 0 };
                 let to = self.result(i)?;
                 self.emit(if put == 1 { Step::PutBits { to, a, insert, offset, count, n } } else { Step::Bits { to, a, offset, count, n, signed: i.op == 202 } })
             }
             // (Fine or coarse: the finest that there is.)
             207..=215 => {
                 let (k, n, a) = self.numbers(i, i.at(2)?)?;
-                i.wants(k == F && self.shape(i.w[0]) == Some((F, n)))?;
+                i.wants(k == F && self.shape(i.at(0)?) == Some((F, n)))?;
                 if self.stage != Stage::Fragment { return Err(i.no()); }
                 self.out.slopes = true;
                 let to = self.result(i)?;
@@ -1209,8 +1211,8 @@ impl<'a> Checker<'a> {
             }
             224 => {
                 i.len(3)?;
-                if self.stage != Stage::Compute || self.integer(i.w[0]) != Some(2) { return Err(i.no()); }
-                for &s in &i.w[1..] { i.wants(self.integer(s).is_some())?; }
+                if self.stage != Stage::Compute || self.integer(i.at(0)?) != Some(2) { return Err(i.no()); }
+                for &s in i.from(1)? { i.wants(self.integer(s).is_some())?; }
                 self.out.barriers = true;
                 self.emit(Step::Barrier)
             }
@@ -1219,7 +1221,7 @@ impl<'a> Checker<'a> {
             227..=230 | 232..=242 => self.atomic(i),
             400 => {
                 let (ty, at) = self.value(i, i.at(2)?)?;
-                i.wants(self.alike(ty, i.w[0])?)?;
+                i.wants(self.alike(ty, i.at(0)?)?)?;
                 self.is(i, at)
             }
             _ => Err(i.no()),
@@ -1245,21 +1247,21 @@ impl<'a> Checker<'a> {
 
     fn one(&mut self, i: Ins, f: F1, takes: Kind, gives: Kind, a: u32) -> Res {
         let (k, n, a) = self.numbers(i, a)?;
-        i.wants(k == takes && self.shape(i.w[0]) == Some((gives, n)))?;
+        i.wants(k == takes && self.shape(i.at(0)?) == Some((gives, n)))?;
         let to = self.result(i)?;
         self.emit(Step::One { f, to, a, n })
     }
     fn two(&mut self, i: Ins, f: F2, takes: Kind, gives: Kind, a: u32, b: u32) -> Res {
         let (k, n, a) = self.numbers(i, a)?;
         let b = self.of(i, b, takes, n)?;
-        i.wants(k == takes && self.shape(i.w[0]) == Some((gives, n)))?;
+        i.wants(k == takes && self.shape(i.at(0)?) == Some((gives, n)))?;
         let to = self.result(i)?;
         self.emit(Step::Two { f, to, a, b, n, every: false })
     }
     fn whole(&mut self, i: Ins, f: Whole, n: u32, takes: Kind, args: &[u32], gives: (Kind, u32)) -> Res {
         let mut r = [0; 3];
         for (r, &a) in r.iter_mut().zip(args) { *r = self.of(i, a, takes, n)?; }
-        i.wants(self.shape(i.w[0]) == Some(gives))?;
+        i.wants(self.shape(i.at(0)?) == Some(gives))?;
         let to = self.result(i)?;
         self.emit(Step::Whole { f, to, a: r[0], b: r[1], c: r[2], n })
     }
@@ -1325,7 +1327,7 @@ impl<'a> Checker<'a> {
         let buffer = matches!(p.place, Place::Mem(Space::Buffer(_) | Space::Push));
         let unit = if p.place == Place::Regs { 1 } else { 4 };
         let mut add = 0u32;
-        for &index in &i.w[3..] {
+        for &index in i.from(3)? {
             let at = self.of(i, index, Kind::Int, 1)?;
             let known = self.integer(index);
             let (of, len, stride) = match self.ty(p.to).ok_or(i.bad())? {
@@ -1365,11 +1367,11 @@ impl<'a> Checker<'a> {
         let p = self.pointer(i, ptr)?;
         let Place::Mem(space) = p.place else { return Err(i.no()) };
         let (kind, n) = self.shape(p.to).ok_or(i.bad())?;
-        i.wants(n == 1 && (kind == Kind::Int || kind == Kind::Float && matches!(i.op, 227..=229)) && (store || i.w[0] == p.to) && p.read && (p.write || i.op == 227))?;
+        i.wants(n == 1 && (kind == Kind::Int || kind == Kind::Float && matches!(i.op, 227..=229)) && (store || i.at(0)? == p.to) && p.read && (p.write || i.op == 227))?;
         // How far it must be seen, and in what order: everybody sees everything at once.
         let orders = if i.op == 230 { 3 } else { 2 };
         for k in 0..orders { i.wants(self.integer(i.at(first + k)?).is_some())?; }
-        let mut args = i.w[first + orders..].iter();
+        let mut args = i.from(first + orders)?.iter();
         let mut arg = |c: &Self| -> Res<u32> { let (ty, at) = c.value(i, *args.next().ok_or(i.bad())?)?; i.wants(ty == p.to)?; Ok(at) };
         let (f, value, expect) = match i.op {
             227 => (Atomic::Load, NONE, NONE),
@@ -1396,7 +1398,7 @@ impl<'a> Checker<'a> {
     fn glsl(&mut self, i: Ins) -> Res {
         use Kind::{Float as F, Int as I};
         i.wants(matches!(self.defs.get(i.at(2)? as usize), Some(Def::Glsl)))?;
-        let (what, args) = (i.at(3)?, &i.w[4..]);
+        let (what, args) = (i.at(3)?, i.from(4)?);
         let one = |f, k| Some((f, k));
         if let Some((f, k)) = match what {
             1 => one(F1::Round, F), 2 => one(F1::RoundEven, F), 3 => one(F1::Trunc, F), 4 => one(F1::FAbs, F), 5 => one(F1::SAbs, I), 6 => one(F1::FSign, F), 7 => one(F1::SSign, I),
@@ -1415,7 +1417,7 @@ impl<'a> Checker<'a> {
             i.wants(args.len() == 3)?;
             let (kind, n, a) = self.numbers(i, args[0])?;
             let (b, c) = (self.of(i, args[1], k, n)?, self.of(i, args[2], k, n)?);
-            i.wants(kind == k && self.shape(i.w[0]) == Some((k, n)))?;
+            i.wants(kind == k && self.shape(i.at(0)?) == Some((k, n)))?;
             let to = self.result(i)?;
             return self.emit(Step::Three { f, to, a, b, c, n });
         }
@@ -1424,7 +1426,7 @@ impl<'a> Checker<'a> {
             53 => {
                 i.wants(args.len() == 2)?;
                 let (a, b) = (self.of(i, args[0], F, n)?, self.of(i, args[1], I, n)?);
-                i.wants(self.shape(i.w[0]) == Some((F, n)))?;
+                i.wants(self.shape(i.at(0)?) == Some((F, n)))?;
                 let to = self.result(i)?;
                 return self.emit(Step::Two { f: F2::Ldexp, to, a, b, n, every: false });
             }
@@ -1437,7 +1439,7 @@ impl<'a> Checker<'a> {
             70 => (Whole::FaceForward, 3, F, (F, n)),
             71 => (Whole::Reflect, 2, F, (F, n)),
             72 => {
-                i.wants(args.len() == 3 && self.shape(i.w[0]) == Some((F, n)))?;
+                i.wants(args.len() == 3 && self.shape(i.at(0)?) == Some((F, n)))?;
                 let (a, b, c) = (self.of(i, args[0], F, n)?, self.of(i, args[1], F, n)?, self.of(i, args[2], F, 1)?);
                 let to = self.result(i)?;
                 return self.emit(Step::Whole { f: Whole::Refract, to, a, b, c, n });
