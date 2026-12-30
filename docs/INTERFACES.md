@@ -34,12 +34,12 @@ are untrusted, and the kernel clips and checks them.
 
 | Interface | Defined in | Version | Peer | Tests |
 |---|---|---|---|---|
-| Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 31 (what each one added is in the file) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
-| Desktop session calls (`Provider`, 78 methods) | `gfx/src/provider.rs`, `gfx/src/wire.rs` | with deskipc | kernel answers for `desktopd` | `aurora-gfx` wire tests (mock provider) |
+| Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 32 (what each one added is in the file) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
+| Desktop session calls (`Provider`, 79 methods) | `gfx/src/provider.rs`, `gfx/src/wire.rs` | with deskipc | kernel answers for `desktopd` | `aurora-gfx` wire tests (mock provider) |
 | File-system service | `abi/fsipc.rs` | 2 | `fsd` (one per foreign volume) | `aurora-vfs` (46); QEMU storage, hotswap, boot 8 |
 | Network service | `abi/netipc.rs` | 4 | `netd` | `netproto` (host; fuzz targets `net`, `dns`, `certs`, `tls`), `wgproto` (18), `wifiproto` (14); QEMU firewall, vpn, wifi, ipv6 (also multicast DNS), main (DHCP/DNS/HTTP) |
 | Sound streams: a page of numbers and a ring, shared by the program that plays and `soundd`; the card's ring, lent to `soundd` | `abi/soundipc.rs`, call `sound` | ABI 1.38 | `soundd` | `aurora-mixer` (8); QEMU `player` (two sources at once, against the recording), `process` (`abiconf`) |
-| Media decoder | `abi/mediaipc.rs` | 5 | `mediad` | `aurora-media` (23), `pictures` (15); QEMU player, main, display |
+| Media decoder | `abi/mediaipc.rs` | 6 | `mediad` | `aurora-media` (23), `pictures` (16); QEMU player, main, display |
 | Document worker: questions and answers in a channel, bytes and pixels in shared memory | `abi/pdfipc.rs`, call `helper_open` | 1 | `pdfd` (one per document) | `aurora-pdf` (16), `aurora-pdf-view` (7), `abiconf`, fuzz target `pdf`; QEMU `display` (`pdf_viewer`), `print` |
 | GPU worker: questions and answers in a channel, data in shared memory | `abi/gpuipc.rs`, call `helper_open` | 2 | `gpud` (one per program) | `aurora-gfx` (`compute`, `venus`), `gputest`; QEMU `hardening` (on the processor), `gpu-vulkan` |
 | The GPU workers' box and window: a message at a time to the display driver, and device memory | `abi/gpubox.rs`, calls `gpu_kick` and `screen` (ops 12, 13) | ABI 1.46 | `virtio-gpu`; the kernel gives out the places | `driver_guard` (what may be lent), `queue.rs`; QEMU `gpu-vulkan` |

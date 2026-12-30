@@ -355,6 +355,8 @@ For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE
 - A PNG, JPEG or BMP file opens in [Pictures](docs/PICTURES.md): Left and Right go through the folder, + and - make it larger
   and smaller, R and L turn it. Use as Wallpaper in its menu in Files puts it
   [behind the windows](docs/PICTURES.md#a-picture-as-the-wallpaper).
+- Space in Files shows a quick look at what is chosen: a picture, how a text begins, or what it is. The arrow keys go on to the
+  next one, Space or Esc takes it away, Enter opens the file.
 - Files makes folders (Ctrl+N), gives other names (F2), copies and moves (Ctrl+C, Ctrl+X and Ctrl+V, or dragging onto a
   folder or a place at the side). Delete puts things into the Trash, from where File > Put Back returns them;
   Shift+Delete deletes for good, after a question. Shift or Ctrl with a click, Shift with the arrows and Ctrl+A choose

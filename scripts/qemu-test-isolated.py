@@ -6165,12 +6165,38 @@ def own_look(q, require):
             r, g, b = px[(y * w + x) * 3:][:3]
             if (abs(r - x * 255 // w) <= 4 and abs(g - y * 255 // h) <= 4 and abs(b - 96) <= 2) != own:
                 failures.append(f"own look: {name}: {x},{y} is {r},{g},{b}, {'not' if own else 'still'} the person's picture")
+    def looked(name, w, h):
+        """Whether the shot shows all of BIG.PNG, `w` x `h` large, in the middle of the screen's width."""
+        with open(f"target/shots/{name}.ppm", "rb") as f:
+            f.readline(); sw, sh = map(int, f.readline().split()); f.readline(); px = f.read()
+        at = lambda x, y: tuple(px[(y * sw + x) * 3:][:3])
+        near = lambda p, r, g: abs(p[0] - r) <= 4 and abs(p[1] - g) <= 4 and abs(p[2] - 96) <= 2
+        # Its left upper corner is the only place without red and green.
+        x0 = (sw - w) // 2
+        y0 = next((y for y in range(sh - h) if near(at(x0 + 2, y), 0, 0) and near(at(x0 + w - 3, y), 253, 0)), None)
+        if y0 is None: failures.append(f"quick look: {name}: the picture's upper edge is not there"); return
+        for u, v in ((0.02, 0.98), (0.98, 0.98), (0.1, 0.5), (0.9, 0.3)):
+            p = at(x0 + int(u * w), y0 + int(v * h))
+            if not near(p, u * 255, v * 255): failures.append(f"quick look: {name}: at {u},{v} it is {p}")
     show = "/media/aurora-data/SHOW"
     read = r"wallpaper: a picture of \d+ KiB is read in mediad \(pid \d+, uid 902, console/memory/messages only\) for 1024x768"
     q.click(100, 300); q.run("theme dark", r"theme: dark"); q.run("theme accent teal", r"look: Borealis wallpaper, accent Teal")
     # What is no picture is said so, and the wallpaper stays.
     k = q.mark(); q.run(f"theme wallpaper {show}/F.PNG"); require(read, k, 30); require(r"toast: The wallpaper cannot be shown: F\.PNG: not a picture that can be shown", k, 60)
     k = q.mark(); q.run(f"open {show}"); require(r"focus=Files", k, 15); keys("b"); require(r"files: select BIG\.PNG", k, 15)
+    # A quick look at it, decoded elsewhere too: all of it in its own shape. The next file is no picture. Escape takes the look away.
+    glance = r"quick look: a picture of \d+ KiB is read in mediad \(pid \d+, uid 902, console/memory/messages only\) for \d+x\d+"
+    t0 = time.time(); k = q.mark(); keys("spc"); require(r"files: a quick look at a picture", k, 15); require(glance, k, 30); require(r"quick look: read by mediad", k, 200)
+    there = r"files: the picture is there, (\d+)x(\d+)"; require(there, k, 30); m = re.search(there, log()[k:]); print(f"  quick look: a 4000x3000 PNG after {time.time() - t0:.1f} s")
+    if m:
+        w, h = int(m.group(1)), int(m.group(2))
+        if abs(w * 3 - h * 4) > 4 or w < 400: failures.append(f"quick look: a picture of 4000x3000 became {w}x{h}")
+        time.sleep(0.5); q.shot("glance-picture"); looked("glance-picture", w, h)
+    k = q.mark(); keys("f"); require(r"files: the quick look is closed", k, 15); require(r"files: select F\.PNG", k, 15)
+    k = q.mark(); keys("spc"); require(r"quick look: not shown: not a picture that can be shown", k, 60); time.sleep(0.5); q.shot("glance-none")
+    k = q.mark(); keys("up"); require(glance, k, 30); keys("esc"); require(r"files: the quick look is closed", k, 15)
+    keys("b"); time.sleep(0.5)
+    if re.search(r"quick look[^\n]*(PNG|SHOW)", log()): failures.append("quick look: the log names a file")
     k = q.mark(); keys("compose"); require(r"menu: of what is chosen", k, 15); q.shot("menu-picture"); keys("u", "ret"); require(r"menu: chose Use as Wallpaper", k, 15)
     t0 = time.time(); require(read, k, 30); require(r"wallpaper: read by mediad", k, 200); require(r"look: own wallpaper, accent Teal", k, 30)
     print(f"  own look: a 4000x3000 PNG is the wallpaper after {time.time() - t0:.1f} s"); time.sleep(1.0); q.shot("wall-own"); seen("wall-own", True)

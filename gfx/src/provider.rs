@@ -14,6 +14,10 @@ pub struct Item {
     pub changed: u64,
 }
 
+/// What a quick look at a file can show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Glance { /** The beginning of the text it is. */ Text(String), /** A picture: it is being read, and comes with `Cmd::Glance`. */ Picture, /** Nothing but what it is. */ Nothing }
+
 /// An account offered on the sign-in screen.
 #[derive(Clone, Debug)]
 pub struct Person { pub name: String, pub admin: bool }
@@ -432,6 +436,9 @@ pub trait Provider {
     fn sign_out(&mut self) -> Result<(), String> { Err(String::from("not available here")) }
     /// Has a picture of the person's read for the wallpaper, covering `w` x `h` pixels: it comes with `Cmd::Backdrop`.
     fn backdrop(&mut self, _path: &str, _w: u32, _h: u32) -> Result<(), String> { Err(String::from("pictures cannot be read here")) }
+    /// What is in a file, for a quick look: of a picture all of it, in at most `w` x `h` pixels. Only the last one asked for
+    /// comes; without a path none does.
+    fn glance(&mut self, _path: &str, _w: u32, _h: u32) -> Result<Glance, String> { Ok(Glance::Nothing) }
     /// Remembers how the person wants the desktop to look (the keys and values of `Effect::Look`).
     fn keep(&mut self, _key: &str, _value: &str) -> Result<(), String> { Err(String::from("not available here")) }
     /// Remembers which windows the person has open (`desktop::again`); empty: it is forgotten.

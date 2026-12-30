@@ -16,7 +16,7 @@ fn control(o: &mut One, app: App, b: aurora_gfx::desktop::Rect) {
 }
 
 /// The windows of the system, page by page.
-const WINDOWS: [(&str, Scene); 7] = [
+const WINDOWS: [(&str, Scene); 8] = [
     ("a list", |o| {
         let w = o.d.wins.iter().find(|w| w.app == App::Files).unwrap().r.w;
         control(o, App::Files, aurora_gfx::filelist::view_buttons(w).unwrap()[1]);
@@ -35,6 +35,12 @@ const WINDOWS: [(&str, Scene); 7] = [
         for v in View::ALL { control(o, App::TaskManager, Layout::new(r.w, r.h, v != View::Performance).tabs(v)); }
     }),
     ("notes", |o| { o.d.open_file("/home/alice/letter.txt", &mut o.p); }),
+    ("a quick look", |o| {
+        o.key(Key::Down); o.key(Key::Char(' '));
+        assert!(o.d.trace.iter().any(|l| l.contains("a quick look at")), "{:?}", o.d.trace);
+        // Everything in the folder, one after the other.
+        for _ in 0..8 { o.key(Key::Right); }
+    }),
     ("the keys", |o| { o.d.handle(Event::Key(Key::ToggleFind), &mut o.p); }),
     ("player", |o| { o.d.ensure_open(App::Player, &mut o.p); }),
 ];

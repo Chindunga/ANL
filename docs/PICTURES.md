@@ -46,6 +46,12 @@ Print in the File menu opens the system's [print sheet](DRIVERS.md) for the file
 otherwise one page that is drawn from it: all of the picture, as the camera held it, turned if it is larger on the paper that way. How it is turned or
 how large it is shown in the window does not count. A damaged picture is not printed.
 
+## A quick look
+
+The space bar in Files shows the picture that is chosen without opening it; the arrow keys go on to the next one, Enter opens it here. It
+works for the same kinds of file, up to 32 MiB, and needs no permission, as no program gets the file: the system has it decoded for the desktop alone,
+in the way described below for the wallpaper.
+
 ## A picture as the wallpaper
 
 Right-click a picture in Files and choose Use as Wallpaper, or press the place "Your picture" in Settings > Appearance, which leads to

@@ -399,20 +399,21 @@ impl Fonts {
     pub fn wrap(&mut self, f: Face, size: f32, text: &str, maxw: f32) -> Vec<String> {
         let mut out = Vec::new();
         for para in text.split('\n') {
-            let mut cur = String::new();
+            // (None: the line has not begun. Spaces it begins with stay.)
+            let mut line: Option<String> = None;
             for mut word in para.split(' ') {
-                let cand = if cur.is_empty() { String::from(word) } else { [&cur, " ", word].concat() };
-                if self.part(f, size, &cand, maxw * 2.0 + 64.0) == cand.len() && self.measure(f, size, &cand, 0.0) <= maxw { cur = cand; continue; }
-                if !cur.is_empty() { out.push(core::mem::take(&mut cur)); }
+                let cand = line.as_ref().map_or_else(|| String::from(word), |l| [l, " ", word].concat());
+                if self.part(f, size, &cand, maxw * 2.0 + 64.0) == cand.len() && self.measure(f, size, &cand, 0.0) <= maxw { line = Some(cand); continue; }
+                out.extend(line.take().filter(|l| !l.is_empty()));
                 while self.part(f, size, word, maxw) < word.len() {
                     let first = word.chars().next().map_or(0, char::len_utf8);
                     let (a, b) = word.split_at(self.part(f, size, word, maxw).max(first));
                     out.push(a.into());
                     word = b;
                 }
-                cur = word.into();
+                line = Some(word.into());
             }
-            out.push(cur);
+            out.push(line.unwrap_or_default());
         }
         out
     }
@@ -668,6 +669,9 @@ mod tests {
         assert!(t.starts_with("word word") && t.ends_with("..."), "{t}");
         assert!(f.measure(Face::Regular, 13.0, &t, 0.0) <= 100.0);
         assert_eq!(f.wrap(Face::Regular, 13.0, "a b\n\nc", 100.0), ["a b", "", "c"]);
+        // Spaces at the start of a line stay, those where a line ends by itself do not come back on the next one.
+        assert_eq!(f.wrap(Face::Regular, 13.0, "if a {\n    b c\n}", 200.0), ["if a {", "    b c", "}"]);
+        assert!(f.wrap(Face::Regular, 13.0, "  some words that need more than one line of this width", 100.0).iter().skip(1).all(|l| !l.starts_with(' ')));
         // A word longer than a line goes on in the next; nothing is lost.
         let word = "x".repeat(400);
         let lines = f.wrap(Face::Regular, 13.0, &alloc::format!("see {word} end"), 100.0);

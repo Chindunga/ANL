@@ -30,7 +30,7 @@ pub enum Cmd {
     Own(usize, usize),
     /// How Files shows folders.
     Files(crate::filelist::View),
-    NewText, File(crate::filesheet::Ask), Open, EditFile, EditNotes, Wallpaper, Print, Trash, PutBack, Undo, Redo, Cut, Copy, Paste, SelectAll, CopyPath, CopyAll, Clear, Tasks(crate::task_manager::View), Dark, Zoom(i8), Smooth,
+    NewText, File(crate::filesheet::Ask), Open, Glance, EditFile, EditNotes, Wallpaper, Print, Trash, PutBack, Undo, Redo, Cut, Copy, Paste, SelectAll, CopyPath, CopyAll, Clear, Tasks(crate::task_manager::View), Dark, Zoom(i8), Smooth,
     Up, Folder(&'static str), App(App), Page(usize), Minimise, Maximise, Half(bool), Move, Size, Close, Next, Window(App), Shelf(crate::chrome::ShelfItem, crate::desktop::Do), Find, Keys, Notifications, Wifi, Volume, Lock, SignOut, Shot(crate::desktop::Shot), Desk(crate::desktop::desks::To),
 }
 

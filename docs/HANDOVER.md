@@ -22,7 +22,9 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
-| (the commit with this line) | Files sorted and as a list (claude) | GRAPHICS.md, "Working with files in Files". `gfx/src/filelist.rs`: orders, columns, dates; `aurora-preview list` draws it |
+| (the commit with this line) | Quick look in Files (claude) | GRAPHICS.md, "Working with files in Files"; KERNEL.md, "The media decoder process". `gfx/src/desktop/glance.rs`, `aush/src/look.rs`, `kernel/src/still.rs`, `pictures::cover::whole`; `aurora-preview glance` draws it |
+| `1f58734` | Windows on small screens (claude) | They open with all of themselves on the screen: `gfx/src/desktop/place.rs`, tests `place` |
+| `9b1bc25` | Files sorted and as a list (claude) | GRAPHICS.md, "Working with files in Files". `gfx/src/filelist.rs`: orders, columns, dates; `aurora-preview list` draws it |
 | `e07acf3` | AGX and shell (GPT) | Checked SPIR-V framing, solid triangles, virtio fences and capset discovery, shelf counts, icons, motion |
 | `14b1ffc` | Media tests (GPT) | The clip with uneven frame times keeps all 18 samples and its 1.15 s with every FFmpeg |
 | `53bfb85` | AGX and Vulkan on the host (GPT) | Indexed draws, `agx::surface`, resize and import, the Vulkan reference renderer, its workflow and the CTS report reader |
@@ -224,7 +226,7 @@ These files are touched by nearly every change. Agree who has them, and keep cha
 - `intl/src/words.rs`, `system.rs`, `menus.rs`: a row holds all five languages.
 - Numbers of interfaces: whoever changes a protocol in `abi/*ipc.rs` raises its `VERSION`, and `docs/IPC.md` and
   `docs/INTERFACES.md` with it. Two people who both take the next number will not see a conflict from git. As they stand: ABI
-  1.46, SDK 1.25, `deskipc` 31, `printipc` 7, `mediaipc` 5, `poweripc` 3, `pdfipc` 1, `gpuipc` 2.
+  1.46, SDK 1.25, `deskipc` 32, `printipc` 7, `mediaipc` 6, `poweripc` 3, `pdfipc` 1, `gpuipc` 2.
 
 ## What to keep to
 

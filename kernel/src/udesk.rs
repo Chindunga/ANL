@@ -611,6 +611,19 @@ impl Screen {
         };
         self.go(Cmd::Backdrop { size, why }, p).map_or(Redraw::None, |o| redraw_of(o.redraw))
     }
+    /// The picture for a quick look is there, or why it is not; `of`: how large it is in its file.
+    pub fn glanced(&mut self, pic: Result<Picture, String>, of: (u32, u32), p: &mut dyn Provider) -> Redraw {
+        if let Screen::Local(d) = self {
+            let got = pic.and_then(|pc| pc.read().map(|px| (px, pc.w, pc.h)));
+            return d.glanced(match &got { Ok((px, w, h)) => Ok((px.as_slice(), *w, *h)), Err(why) => Err(why.clone()) }, of);
+        }
+        let (size, why) = match (pic, &mut *self) {
+            (Ok(pc), Screen::Remote(r, _)) => if r.give_picture(pc, p) { (Some((pc.w as u32, pc.h as u32)), String::new()) } else { (None, String::from("there is no room for it")) },
+            (Ok(_), _) => return Redraw::None,
+            (Err(e), _) => (None, e),
+        };
+        self.go(Cmd::Glance { size, of, why }, p).map_or(Redraw::None, |o| redraw_of(o.redraw))
+    }
     /// One Player step; `pic` is the new picture, if any (`t.frame` is ignored).
     pub fn media_tick(&mut self, t: MediaTick, pic: Option<Picture>, p: &mut dyn Provider) -> MediaDraw {
         if let Screen::Local(d) = self {

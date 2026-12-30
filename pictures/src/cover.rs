@@ -1,6 +1,6 @@
-//! A picture that covers an area whole, as the desktop's background does: its middle, as much of it as has the area's
-//! shape, scaled to it.
-use crate::{Info, Job, Source, Turn, Want, Why, PIXELS_MAX};
+//! A picture made for an area: one that covers it whole, as the desktop's background does (its middle, as much of it as has
+//! the area's shape, scaled to it), or all of the picture, as large as the area lets it be.
+use crate::{room, Info, Job, Source, Turn, Want, Why, PIXELS_MAX};
 use alloc::vec::Vec;
 
 /// What is seen through a picture that is not opaque.
@@ -27,6 +27,33 @@ pub fn cover<S: Source>(src: S, w: u32, h: u32, out: &mut [u32]) -> Result<bool,
     let (turn, want, damaged) = (job.info.turn, job.want, job.damaged());
     stretch(&job.take(), (want.to_w, want.to_h), turn, w, h, out);
     Ok(damaged)
+}
+
+/// How large all of a picture is, as it is seen, in an area of `w` x `h`: in its own proportions, and never enlarged.
+fn inside((sw, sh): (u32, u32), w: u32, h: u32) -> (u32, u32) {
+    let (w, h) = (w.max(1), h.max(1));
+    if sw <= w && sh <= h { return (sw, sh); }
+    if sw as u64 * h as u64 > sh as u64 * w as u64 { (w, ((sh as u64 * w as u64 / sw as u64) as u32).clamp(1, h)) }
+    else { (((sw as u64 * h as u64 / sh as u64) as u32).clamp(1, w), h) }
+}
+
+/// All of a picture for an area.
+pub struct Whole { pub px: Vec<u32>, pub w: u32, pub h: u32, /** How large it is in the file, as it is seen. */ pub of: (u32, u32), /** Part of the file could not be read. */ pub damaged: bool }
+
+/// All of the picture, 0x00RRGGBB, in at most `w` x `h` pixels.
+pub fn whole<S: Source>(src: S, w: u32, h: u32) -> Result<Whole, Why> {
+    if w == 0 || h == 0 || w as u64 * h as u64 > PIXELS_MAX { return Err(Why::TooLarge); }
+    let mut job = Job::new(src, BEHIND, |i| {
+        let (tw, th) = inside(i.turn.size(i.w, i.h), w, h);
+        let (to_w, to_h) = i.turn.size(tw, th);
+        Want { x: 0, y: 0, w: i.w, h: i.h, to_w, to_h }
+    })?;
+    while !job.step()? {}
+    let (i, want, damaged) = (job.info, job.want, job.damaged());
+    let (w, h) = i.turn.size(want.to_w, want.to_h);
+    let mut px = room(w as usize * h as usize, 0u32)?;
+    stretch(&job.take(), (want.to_w, want.to_h), i.turn, w, h, &mut px);
+    Ok(Whole { px, w, h, of: i.turn.size(i.w, i.h), damaged })
 }
 
 /// The place of the middle of pixel `i` of `n` among `m`, in 256ths, counted from the middle of the first one: the two it is
@@ -73,6 +100,21 @@ mod tests {
                     assert!(pw == sw || ph == sh, "{i:?} {t:?}");
                     assert!((2 * t.x + t.w).abs_diff(w) <= 1 && (2 * t.y + t.h).abs_diff(h) <= 1, "{i:?} {t:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn all_of_it_keeps_its_shape_and_is_never_enlarged() {
+        for (w, h) in [(1u32, 1u32), (16, 16), (4000, 3000), (3000, 4000), (640, 20), (20, 640), (100_000, 90_000), (1, 5000), (100_000, 1)] {
+            for (aw, ah) in [(728, 448), (448, 728), (1, 1), (1456, 896)] {
+                let (tw, th) = inside((w, h), aw, ah);
+                assert!(tw > 0 && th > 0 && tw <= aw.min(w) && th <= ah.min(h), "{w}x{h} in {aw}x{ah}: {tw}x{th}");
+                // It is as large as it is, or reaches from edge to edge one way.
+                assert!((tw, th) == (w, h) || tw == aw || th == ah, "{w}x{h} in {aw}x{ah}: {tw}x{th}");
+                // The other way it is less than a pixel off.
+                let off = (tw as i64 * h as i64 - th as i64 * w as i64).unsigned_abs();
+                assert!(off < w.max(h) as u64 || tw == 1 || th == 1, "{w}x{h} in {aw}x{ah}: {tw}x{th}");
             }
         }
     }

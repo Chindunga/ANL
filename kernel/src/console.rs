@@ -38,8 +38,8 @@ pub(crate) static APP_DENIALS: AtomicU32 = AtomicU32::new(0);
 pub(crate) struct Console { pub(crate) s: Sess, pub(crate) queue: VecDeque<String>, pub(crate) shell: u32, pub(crate) fresh_cwd: bool, pub(crate) player: Option<player::Playback>,
     /// The file that the decoder with this pid reads.
     pub(crate) feed: Option<(u32, aush::files::Data)>,
-    /// The picture that is read for the wallpaper, and its file.
-    pub(crate) still: Option<(still::Still, aush::files::Data)>,
+    /// The pictures that are being read, one for the wallpaper and one for a quick look at most, and their files.
+    pub(crate) stills: Vec<(still::Still, aush::files::Data)>,
     pub(crate) resource: telemetry::Recorder, pub(crate) ram_total: u64, pub(crate) ram_fixed: u64, pub(crate) shell_restarts: apppkg::Restarts, pub(crate) init_restarts: apppkg::Restarts,
     /// App calls held while the person at the screen decides (the app waits in its call).
     pub(crate) pending: VecDeque<Pending>,
@@ -205,7 +205,19 @@ impl Provider for Console {
     fn file_stop(&mut self) { self.s.file_stop() }
     fn file_went(&self) -> String { self.s.file_went() }
     fn picture_part(&mut self, at: u32, data: &[u8], last: bool) -> Result<String, String> { self.s.picture_part(at, data, last) }
-    fn backdrop(&mut self, path: &str, w: u32, h: u32) -> Result<(), String> { self.open_still(path, w, h) }
+    fn backdrop(&mut self, path: &str, w: u32, h: u32) -> Result<(), String> {
+        self.drop_still(still::For::Wallpaper);
+        let abs = self.s.abs(path);
+        self.s.wallpaper_file(&abs)?;
+        self.open_still(&abs, w, h, still::For::Wallpaper)
+    }
+    fn glance(&mut self, path: &str, w: u32, h: u32) -> Result<aurora_gfx::provider::Glance, String> {
+        self.drop_still(still::For::Look);
+        // (The session looks at what the person may see.)
+        let g = self.s.glance(path, w, h)?;
+        if g == aurora_gfx::provider::Glance::Picture { let abs = self.s.abs(path); self.open_still(&abs, w, h, still::For::Look)?; }
+        Ok(g)
+    }
     fn set_volume(&mut self, percent: u8, muted: bool) { aush::Host::set_volume(&mut self.s.host, percent, muted); }
     fn next_keyboard(&mut self) { crate::keyboard::next_layout(); }
     fn keep(&mut self, key: &str, value: &str) -> Result<(), String> { self.s.keep_look(key, value) }
@@ -445,7 +457,7 @@ impl Provider for Console {
         let (uid, name) = (self.s.me.uid, self.s.me.name.clone());
         if uid != before && (real || returning) {
             self.end_recording();
-            self.drop_still();
+            self.drop_stills();
             let whose = over.map(|o| o.1);
             let keep = real && whose != Some(before) && self.shell != u32::MAX && proc::alive(self.shell);
             let q = core::mem::take(&mut self.queue);
@@ -472,7 +484,7 @@ impl Provider for Console {
             return Ok(());
         }
         // The same person, or the first one here since the start or since somebody signed out.
-        if uid != before { self.queue.clear(); self.drop_prompts(); self.drop_still(); }
+        if uid != before { self.queue.clear(); self.drop_prompts(); self.drop_stills(); }
         if self.shell != u32::MAX { proc::set_user(self.shell, uid, &name); }
         else { self.shell_restarts = apppkg::Restarts::new(SHELL_RESTART_LIMIT, SHELL_RESTART_WINDOW_MS); SHELL_GAVE_UP.store(false, Ordering::Relaxed); start_shell(self); }
         agents::signed_in(uid, &name, self.shell);
@@ -550,32 +562,34 @@ impl Console {
         }
     }
 
-    /// Starts reading a picture of the person's for the wallpaper (`Provider::backdrop`); `poll_still` has the end of it.
-    fn open_still(&mut self, path: &str, w: u32, h: u32) -> Result<(), String> {
-        self.drop_still();
-        let abs = self.s.abs(path);
-        self.s.wallpaper_file(&abs)?;
+    /// Starts reading a picture of the person's, whose right to it was looked at; `poll_still` has the end of it.
+    fn open_still(&mut self, abs: &str, w: u32, h: u32, what: still::For) -> Result<(), String> {
         let Some(image) = program("mediad") else { return Err(String::from("the media decoder is not installed")) };
-        let (size, data) = self.take_up(&abs)?;
-        match still::Still::open(size, &image, w, h) {
+        let (size, data) = self.take_up(abs)?;
+        match still::Still::open(size, &image, w, h, what) {
             Ok(st) => {
-                serial::write_line(&format!("[ ok ] wallpaper: a picture of {} KiB is read in mediad (pid {}, uid {}, console/memory/messages only) for {}x{}", size / 1024, st.pid(), player::MEDIA_UID, w, h));
-                self.still = Some((st, data));
+                let whose = if what == still::For::Look { "quick look" } else { "wallpaper" };
+                serial::write_line(&format!("[ ok ] {}: a picture of {} KiB is read in mediad (pid {}, uid {}, console/memory/messages only) for {}x{}", whose, size / 1024, st.pid(), player::MEDIA_UID, w, h));
+                self.stills.push((st, data));
                 Ok(())
             }
             Err(e) => { self.let_go(data); Err(e) }
         }
     }
-    /// Gives up the picture that is being read, if there is one.
-    pub(crate) fn drop_still(&mut self) { if let Some((_, d)) = self.still.take() { self.let_go(d); } }
+    /// Gives up the picture that is being read for this, if there is one.
+    fn drop_still(&mut self, what: still::For) { if let Some(i) = self.stills.iter().position(|s| s.0.what == what) { let (_, d) = self.stills.swap_remove(i); self.let_go(d); } }
+    /// Gives up all of them: another person comes.
+    pub(crate) fn drop_stills(&mut self) { for (_, d) in core::mem::take(&mut self.stills) { self.let_go(d); } }
 
-    /// The picture for the wallpaper goes on: brings its file, and once `mediad` has read it returns it with where the pixels are.
-    pub(crate) fn poll_still(&mut self) -> Option<(still::Still, Result<(u64, usize, usize), String>)> {
-        let (mut st, data) = self.still.take()?;
-        let r = match st.supply(|at, n| self.part(&data, at, n)) { Ok(()) => st.ready(), Err(e) => Some(Err(format!("it cannot be read: {e}"))) };
-        if r.is_none() { self.still = Some((st, data)); return None; }
-        self.let_go(data);
-        r.map(|r| (st, r))
+    /// The pictures go on: brings their files, and once `mediad` has read one returns it with where the pixels are.
+    pub(crate) fn poll_still(&mut self) -> Option<(still::Still, Result<still::Got, String>)> {
+        let mut over = None;
+        for (mut st, data) in core::mem::take(&mut self.stills) {
+            if over.is_some() { self.stills.push((st, data)); continue; }
+            let r = match st.supply(|at, n| self.part(&data, at, n)) { Ok(()) => st.ready(), Err(e) => Some(Err(format!("it cannot be read: {e}"))) };
+            match r { None => self.stills.push((st, data)), Some(r) => { self.let_go(data); over = Some((st, r)); } }
+        }
+        over
     }
 }
 
@@ -674,7 +688,7 @@ impl Console {
         let from = self.s.me.uid;
         if from == aush::NOBODY { return; }
         self.end_recording();
-        self.drop_still();
+        self.drop_stills();
         self.end_programs(from);
         let name = self.s.sign_out();
         serial::write_line(&format!("session: {} signed out, their files are locked", name));

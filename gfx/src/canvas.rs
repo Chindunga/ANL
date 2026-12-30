@@ -241,6 +241,14 @@ impl Canvas {
         }
     }
 
+    /// `src` in the middle of `r` (x, y, width, height), each of its pixels as it is. It stays the right way round.
+    pub fn centred(&mut self, src: &Canvas, r: (f32, f32, f32, f32)) {
+        if self.is_turned() { return self.upright(r.0, r.2, |cv, x| cv.centred(src, (x, r.1, r.2, r.3))); }
+        let ((x, y, w, h, _), _) = self.dots((r.0, r.1, r.2, r.3, 0.0));
+        let (x, y) = ((x + (w - src.pw as f32) * 0.5) as i32, (y + (h - src.ph as f32) * 0.5) as i32);
+        for (dy, row) in src.px.chunks_exact(src.pw.max(1)).enumerate() { for (dx, &c) in row.iter().enumerate() { self.dot(x + dx as i32, y + dy as i32, c, 1.0); } }
+    }
+
     /// `src`, `w` x `h` pixels, stretched over the pixels from (`x`, `y`) on, `tw` x `th` of them: each is mixed from the four nearest
     /// to its middle. `round`: corners of this radius are left out of the rectangle given with it. All of it in pixels.
     pub fn stretch(&mut self, src: &[u32], (w, h): (usize, usize), (x, y, tw, th): (usize, usize, usize, usize), round: Option<((f32, f32, f32, f32), f32)>) {

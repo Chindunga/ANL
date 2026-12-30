@@ -19,12 +19,12 @@
 //! the clock with it, does not start before the kernel says so (`go`): when the window is on the screen.
 //! Commands from the Player window (play or pause, go to a moment) go the other way (`cmd_seq`, `cmd`, `cmd_arg`, `cmd_ack`).
 //!
-//! A picture for the wallpaper starts with [`MSG_STILL`] in place of [`MSG_OPEN`]; the file is read the same way. In
-//! state [`STATE_OPENED`] the picture is in `slot_addr[0]`, `frame_w` x `frame_h` pixels: the kernel copies it and ends
-//! `mediad`.
+//! A single picture, for the wallpaper or a quick look in Files, starts with [`MSG_STILL`] in place of [`MSG_OPEN`]; the file
+//! is read the same way. In state [`STATE_OPENED`] the picture is in `slot_addr[0]`, `frame_w` x `frame_h` pixels: the kernel
+//! copies it and ends `mediad`. `of_w` x `of_h` is how large the picture in the file is.
 
 pub const MAGIC: u32 = 0x4D45_4449; // "MEDI"
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 pub const TEXT: usize = 160;
 pub const LOGS: usize = 4;
 pub const BARS: usize = 32;
@@ -42,8 +42,13 @@ pub const STILL_MAX_SIDE: u32 = 7680;
 pub const MSG_OPEN: u8 = 1;
 /// Something for `mediad` to look at: a part of the file, a command, or that the sound may start.
 pub const MSG_WAKE: u8 = 3;
-/// A picture is to cover so many pixels: file length (u64), then width and height (u32), little-endian.
+/// A picture for so many pixels: file length (u64), then width and height (u32), little-endian, and how it is made for them:
+/// [`STILL_COVER`] or [`STILL_WHOLE`].
 pub const MSG_STILL: u8 = 4;
+/// It has exactly that size: what does not fit its shape is left out.
+pub const STILL_COVER: u8 = 0;
+/// All of it, in its own proportions and never enlarged: at most that size.
+pub const STILL_WHOLE: u8 = 1;
 
 pub const STATE_STARTING: u32 = 0;
 /// The control block is filled in, and the file is being read.
@@ -95,6 +100,8 @@ pub struct Ctl {
     pub frame_w: u32,
     pub frame_h: u32,
     pub _pad4: u32,
+    pub of_w: u32,
+    pub of_h: u32,
     pub slot_addr: [u64; 2],
     // Written by the kernel.
     pub frame_taken: u32,

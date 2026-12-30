@@ -85,6 +85,7 @@ impl Desktop {
                     let bin = self.in_trash(&self.files.path);
                     v.push(Item::new("New Folder\u{2026}", Cmd::File(Ask::Folder)).keys("Ctrl+N").on(!bin));
                     v.push(Item::new("Open", Cmd::Open).keys("Enter").on(chosen).part());
+                    v.push(Item::new("Quick Look", Cmd::Glance).keys("Space").on(chosen));
                     v.push(Item::new("Edit in Text Editor", Cmd::EditFile).keys("Ctrl+E").on(self.files_text().is_some()));
                     v.push(Item::new("Rename\u{2026}", Cmd::File(Ask::Rename)).keys("F2").on(chosen && self.files.more.is_empty()));
                     v.push(Item::new("Print\u{2026}", Cmd::Print).keys("Ctrl+P").on(self.files.printable().is_some()));
@@ -231,7 +232,7 @@ impl Desktop {
     /// What can be done with what is there: items of the bar's menus, in parts.
     fn items_on(&self, on: On) -> Vec<Item> {
         let parts: &[(usize, &[&str])] = match on {
-            On::Items => &[(FILE, &["Open", "Edit in Text Editor", "Put Back"]), (EDIT, &["Cut", "Copy", "Copy Path"]), (FILE, &["Rename\u{2026}", "Print\u{2026}", "Use as Wallpaper"]), (FILE, &["Move to Trash", "Delete\u{2026}"])],
+            On::Items => &[(FILE, &["Open", "Quick Look", "Edit in Text Editor", "Put Back"]), (EDIT, &["Cut", "Copy", "Copy Path"]), (FILE, &["Rename\u{2026}", "Print\u{2026}", "Use as Wallpaper"]), (FILE, &["Move to Trash", "Delete\u{2026}"])],
             On::Folder => &[(FILE, &["New Folder\u{2026}", "New Text Document"]), (EDIT, &["Paste", "Select All", "Copy Path"]), (EDIT, &["Undo", "Redo"]), (FILE, &["Empty Trash\u{2026}"])],
             On::Terminal => &[(EDIT, &["Copy", "Paste", "Select All"]), (VIEW, &["Clear"])],
             On::Notes => &[(EDIT, &["Copy All"]), (FILE, &["Edit in Text Editor", "Print\u{2026}"])],
@@ -436,6 +437,7 @@ impl Desktop {
             Cmd::EditFile => if let Some(path) = self.files_text() { self.start_app(EDITOR, &path, p); },
             Cmd::Wallpaper => if let Some(path) = self.files_picture() { self.own_wall(&path, p); },
             Cmd::Print => { self.open_sheet(p); }
+            Cmd::Glance => { self.glance_turn(p); }
             Cmd::File(ask) => { self.file_ask(ask, p); }
             Cmd::Trash => { self.file_delete(false, p); }
             Cmd::PutBack => { self.files_put_back(p); }

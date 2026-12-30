@@ -893,6 +893,10 @@ A person's picture for the wallpaper goes the same way (`kernel/src/still.rs`): 
 screen, the file is asked for in the same way (32 MiB at most), and in the state "opened" the pixels are at `slot_addr[0]`. The kernel checks that they have the size it
 asked for, copies them page by page into `desktopd` (`Cmd::Backdrop`) and ends that `mediad`. It never looks into the file.
 
+A quick look at a picture in Files is the same with `STILL_WHOLE` (all of the picture in its own shape, not enlarged, instead of its middle over the
+whole size) and `Cmd::Glance`. Here the pixels may have any size up to the one asked for, and `of_w` and `of_h` say how large the picture is in its
+file. There is at most one `mediad` for the wallpaper and one for the look; a new request ends the one before.
+
 ## ACPI events
 
 `kernel/src/acpi_events.rs` handles the ACPI events the kernel sees; the firmware's methods for them run in `acpid`. Readings that need AML (batteries,

@@ -388,7 +388,7 @@ fn deleted_things_wait_in_the_trash() {
     t.choose("Trip");
     t.key(Key::FocusMenus);
     let items: Vec<&str> = t.d.menu.as_ref().unwrap().items.iter().map(|i| i.name).collect();
-    assert_eq!(items, ["New Text Document", "New Folder\u{2026}", "Open", "Edit in Text Editor", "Rename\u{2026}", "Print\u{2026}", "Put Back", "Delete\u{2026}", "Empty Trash\u{2026}"]);
+    assert_eq!(items, ["New Text Document", "New Folder\u{2026}", "Open", "Quick Look", "Edit in Text Editor", "Rename\u{2026}", "Print\u{2026}", "Put Back", "Delete\u{2026}", "Empty Trash\u{2026}"]);
     t.key(Key::Char('p'));
     if t.d.menu.is_some() { t.key(Key::Char('p')); }
     if t.d.menu.is_some() { t.key(Key::Enter); }

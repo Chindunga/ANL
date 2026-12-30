@@ -58,6 +58,13 @@ draws the sheet that asks for a name or whether to delete, and three `Provider` 
   second press turns it round. Folders stay together before the files. Names go by what a person reads: "file 2" before "file 10",
   capital and small letters alike. In a list the headings stay in sight. When a window has no room, the date goes first, then the
   kind. Each person's choice is kept (`files` in `~/.aura-prefs`). `gfx/src/filelist.rs` has the orders and the columns.
+- **A quick look** at what is chosen, with the space bar or from the File menu (`gfx/src/desktop/glance.rs`): a picture in its own shape,
+  how a text begins (the first 16 KiB, a heading and a list in Markdown drawn as such, programs with letters of one width), or for
+  everything else its icon, and always what it is, how large, from when and who can read it. The arrow keys go on in the folder and the
+  look follows; Page Up, Page Down and the wheel move the text; Enter or Open opens the file; Space, Escape or a click beside it end the
+  look. It is asked for with `Provider::glance`: the session decides whether the person may read the file, as for any other, and reads texts itself.
+  A picture is decoded by [a `mediad` of its own](KERNEL.md#the-media-decoder-process), once the keyboard has rested on it for an eighth of a second, and what is no longer waited
+  for is ended. Nothing is opened, no program gets a right by it, and the log has neither names nor contents. Locking the screen ends it.
 - **The way to a folder** in the title bar always ends with the folder itself. If there is no room, the first ones give way to three dots,
   which lead to the last of them.
 - **Dragging** onto a folder or a place at the side moves within a volume and copies to another one. The folder that would

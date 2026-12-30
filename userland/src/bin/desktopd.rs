@@ -174,9 +174,9 @@ extern "C" fn run() -> ! {
                 put!(pic_cap, pic.len() as u64);
                 desk.as_mut().map(|d| remote::apply(d, Cmd::PicRoom(px), &mut p, &pic))
             }
-            Some(c @ Cmd::Backdrop { .. }) => {
+            Some(c @ (Cmd::Backdrop { .. } | Cmd::Glance { .. })) => {
                 let o = desk.as_mut().map(|d| remote::apply(d, c, &mut p, &pic));
-                // As large as the screen, and not needed again soon.
+                // Large, and not needed again soon.
                 pic = Vec::new();
                 put!(pic_cap, 0);
                 o

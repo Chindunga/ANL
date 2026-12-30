@@ -22,6 +22,9 @@
 - Programs can draw on the graphics card, too (SDK 1.25): triangles with shaders of their own, depth, textures, one picture in another. Without a card that takes Vulkan the processor draws the same pictures.
 - Models is a new app in Software: it shows STL and OBJ files, turned, moved and enlarged with the mouse, the wheel or keys, with smooth edges, drawn by the graphics card where there is one. Such files have a sign of their own in Files.
 - Files sorts by name, date, kind or size with a press on the heading, a second press turns the order round. There is a column with the date of the last change, and a list in which folders are rows, too (the buttons in the title bar, or the View menu). Everybody's choice is kept. "file 2" comes before "file 10" now.
+- A quick look: the space bar in Files shows what is chosen without opening it, a picture in its own shape, how a text begins, or what kind of file it is, how large and from when. The arrow keys go on to the next one. It is in the File menu, too.
+- Notes keeps the spaces at the beginning of a line, so that programs and lists within lists look as they were written. With large text the lines have the room they need.
+- Why a picture cannot be shown is said in the chosen language.
 - Files: in a folder deep down, the title bar left out the name of the folder that is open. It leaves out the first ones on the way now.
 - On a small screen (1024x768 and less) Files, Settings and the other windows open with all of themselves on it. Their right side, with the button that closes them, was beyond the edge. The same when everything is drawn larger.
 - High contrast can be read everywhere. Panels such as Find, menus and the print sheet let the background through before, and windows, buttons and fields had no visible edges. Words are now at least 7 to 1 against what they are on, also in programs, and every window, card and button has an outline.

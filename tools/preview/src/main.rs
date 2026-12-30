@@ -268,6 +268,7 @@ fn main() {
     if only == "motion" { motion(&mut d, &mut s); return; }
     if only == "damage" { std::process::exit(damage(&mut d, &mut s)); }
     if only == "list" { return list(&mut d, &mut s); }
+    if only == "glance" { return glance(&mut d, &mut s); }
     if only == "scroll" { std::process::exit(scroll(&mut d, &mut s)); }
     if only == "shelf" { return shelf(&mut d); }
     if only == "extend" { std::process::exit(extend(&mut d, &mut s)); }
@@ -762,6 +763,34 @@ fn list(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.handle(Event::Key(Key::MaximizeWindow), s);
     for _ in 0..60 { d.tick(20_000, s); d.render(); }
     show(d, "list-wide");
+}
+
+/// A quick look at one of everything.
+fn glance(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
+    let letter = "# Trip to the coast\nDear Ada,\n\nall is well here, and the weather has been kind to us so far. We leave on Friday, and until then there is some packing to do:\n- tent and sleeping bags\n- the good lamp\n- something to read, for the evenings are long\n\nשלום לכולם, אנחנו בדרך.\n\nWrite when you can.\n".repeat(4);
+    let code = "// Says hello.\nfn main() {\n\tlet names = [\"Ada\", \"Grace\"];\n\tfor n in names {\n\t\tprintln!(\"Hello, {n}!\");\n\t}\n}\n".repeat(6);
+    for l in ["become alice 1111", "nest Trip", "nest Trip/Photos", "put Trip/plan.txt we leave on friday"] { s.exec(l); }
+    for (name, data) in [("a letter.md", letter.as_bytes()), ("hello.rs", code.as_bytes()), ("data.bin", &[0u8, 1, 2, 3]), ("Harbour in the evening.png", b"\0"), ("broken.jpg", b"\0"), ("song.mp3", b"\0")] {
+        s.fs.write_file(&s.cred(), &format!("{}/{name}", s.me.home), data, false).unwrap();
+    }
+    d.navigate("/home/alice", s);
+    d.ensure_open(aurora_gfx::App::Files, s);
+    let show = |d: &mut Desktop, name: &str| { d.render(); save(d.back(), name); };
+    d.files.sel = None;
+    let find = |d: &mut Desktop, n: &str| d.files.sel = Some(d.files.items.iter().position(|i| i.name == n).unwrap());
+    let (w, h) = (d.back().scale().px(728), d.back().scale().px(450));
+    for (n, name) in [("a letter.md", "glance-text"), ("hello.rs", "glance-code"), ("data.bin", "glance-file"), ("Trip", "glance-folder"), ("song.mp3", "glance-sound"), ("broken.jpg", "glance-broken"), ("Harbour in the evening.png", "glance-picture")] {
+        find(d, n);
+        d.handle(Event::Key(Key::Char(' ')), s);
+        if n == "broken.jpg" { d.glanced(Err("the file is damaged".into()), (0, 0)); }
+        if n.ends_with(".png") {
+            let (pw, ph) = (w * 9 / 10, h);
+            let px: Vec<u32> = (0..pw * ph).map(|i| { let (x, y) = (i % pw, i / pw); let sea = y * 5 > ph * 3; let t = (y * 255 / ph) as u32; if sea { 0x10_2040 + (t / 4) * 0x01_0101 + if (x * 7 + y * 13) % 97 < 3 { 0x40_3010 } else { 0 } } else { (t << 16 | (t / 2 + 40) << 8 | 90) & 0xFF_FFFF } }).collect();
+            d.glanced(Ok((&px, pw, ph)), (4032, 2268));
+        }
+        show(d, name);
+        d.handle(Event::Key(Key::Escape), s);
+    }
 }
 
 /// The wheel, scroll bars and keys in every window that holds more than it shows. Nonzero if something fails.

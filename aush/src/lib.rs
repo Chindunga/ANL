@@ -2506,7 +2506,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
     fn read_text(&mut self, path: &str) -> Result<String, String> {
         let c = self.cred();
         let p = self.abs(path);
-        if !self.mac_allows(&c, &p, false) { self.audit_denial(None, &format!("read refused: {} is above this account's clearance", p)); return Err(String::from("above your clearance")); }
+        self.cleared(&c, &p)?;
         let text = self.fs.read_small(&c, &p, TEXT_MOST).map(|b| String::from_utf8_lossy(&b).into_owned());
         match text {
             Ok(t) if t.len() <= TEXT_MOST => Ok(t),
@@ -2516,6 +2516,8 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
             Err(e) => Err(e.as_str().to_string()),
         }
     }
+
+    fn glance(&mut self, path: &str, _w: u32, _h: u32) -> Result<aurora_gfx::provider::Glance, String> { self.look_at(path) }
 
     fn printers(&mut self) -> Vec<PrinterRow> {
         let q = self.host.print_queue();

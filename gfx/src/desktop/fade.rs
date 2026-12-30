@@ -10,7 +10,7 @@ use super::*;
 
 /// What can appear and go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Over { Menu, Wifi, Notifications, Volume, Find, Keys, Print, Question, Note, Desk(u8), Dark(bool) }
+enum Over { Menu, Wifi, Notifications, Volume, Find, Keys, Look, Print, Question, Note, Desk(u8), Dark(bool) }
 impl Over {
     /// How long it takes, in milliseconds, to appear or to go.
     fn lasts(self, appears: bool) -> u64 {
@@ -19,7 +19,7 @@ impl Over {
     fn word(self) -> &'static str {
         match self {
             Over::Menu => "a menu", Over::Wifi => "the wifi panel", Over::Notifications => "the notifications", Over::Volume => "the volume panel", Over::Find => "find", Over::Keys => "the list of keys",
-            Over::Print => "the print sheet", Over::Question => "a question of files", Over::Note => "a note", Over::Desk(_) => "the desktop", Over::Dark(_) => "light and dark",
+            Over::Look => "the quick look", Over::Print => "the print sheet", Over::Question => "a question of files", Over::Note => "a note", Over::Desk(_) => "the desktop", Over::Dark(_) => "light and dark",
         }
     }
 }
@@ -72,6 +72,7 @@ impl Desktop {
         add(self.sound.open, Over::Volume, self.on_screen(crate::volume::panel_extent(w)));
         add(self.find_open, Over::Find, self.on_screen(Self::find_extent(w)));
         add(self.key_list.is_some(), Over::Keys, self.on_screen(crate::menubar::keys_extent(w, h)));
+        if let Some(r) = self.glance_on() { add(true, Over::Look, r); }
         add(self.sheet.is_some(), Over::Print, self.on_screen(printsheet::extent(w, h)));
         add(self.asking.is_some(), Over::Question, self.on_screen(crate::filesheet::extent(w, h)));
         let note = self.sound_there().or_else(|| self.typing_there()).or_else(|| self.desk_told.map(|_| self.desk_panel()));

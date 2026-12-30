@@ -158,6 +158,8 @@ These parts work without a pointer:
   Down scroll by a page. A letter goes to the next item that begins with it.
   - Tab comes to the way folders are shown (cards or a list) and to the headings to sort by; the arrows go along them and Enter
     chooses. The screen reader says which one is chosen and whether it is ascending or descending. The View menu has both, too.
+  - Space shows a quick look at what is chosen, and takes it away again. The arrows go on to the next one, Page Up and Page Down move the text,
+    Tab goes to Open and Close. The screen reader says the name, what it is, and reads how a text begins.
   - Ctrl+N makes a folder, F2 gives another name; Ctrl+C, Ctrl+X and Ctrl+V copy and move. Delete puts things into the
     trash can, Shift+Delete deletes for good after a question. Put Back and Empty Trash are in the File menu.
   - Shift with an arrow, Home or End chooses several items, Ctrl+A all. The screen reader says how many are chosen, and each

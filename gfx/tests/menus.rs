@@ -331,12 +331,12 @@ fn the_menu_of_the_other_button() {
     let (x, y) = spot(&t, "Work");
     t.at(x, y);
     t.ev(Event::Menu);
-    assert_eq!(items(&t), ["Open", "Cut", "Copy", "Copy Path", "Rename\u{2026}", "Move to Trash", "Delete\u{2026}"]);
+    assert_eq!(items(&t), ["Open", "Quick Look", "Cut", "Copy", "Copy Path", "Rename\u{2026}", "Move to Trash", "Delete\u{2026}"]);
     assert_eq!((t.d.files.sel.map(|i| t.d.files.items[i].name.as_str()), t.d.menu.as_ref().unwrap().name.as_str()), (Some("Work"), "Work"));
     let (x, y) = spot(&t, "list.txt");
     t.at(x, y);
     t.ev(Event::Menu);
-    assert_eq!(items(&t), ["Open", "Edit in Text Editor", "Cut", "Copy", "Copy Path", "Rename\u{2026}", "Print\u{2026}", "Move to Trash", "Delete\u{2026}"]);
+    assert_eq!(items(&t), ["Open", "Quick Look", "Edit in Text Editor", "Cut", "Copy", "Copy Path", "Rename\u{2026}", "Print\u{2026}", "Move to Trash", "Delete\u{2026}"]);
     let (x, y) = t.row("Edit in Text Editor");
     t.click(x, y);
     assert_eq!(t.p.started, [("edit".to_string(), "/home/alice/list.txt".to_string())]);

@@ -197,13 +197,14 @@ pub const ACTIONS: [Action; 51] = [
 ];
 
 /// Keys that belong to what is in a window, for the list: they cannot be changed.
-pub const PLAIN: [(&str, &str); 15] = [
+pub const PLAIN: [(&str, &str); 16] = [
     ("Super+Shift+Arrow", "Move the window to another display"),
     ("Super+1  to  Super+4", "Go to a desktop"),
     ("Tab  Shift+Tab", "The next control of a window, the one before"),
     ("Ctrl+Tab", "The next tab of a window"),
     ("Ctrl+X  Ctrl+C  Ctrl+V", "Cut, copy and paste in Files"),
     ("F2  Delete", "Rename or delete in Files"),
+    ("Space", "A quick look at what is chosen in Files, without opening it"),
     ("Ctrl+Z  Ctrl+Y", "Undo the last change in Files, or do it again"),
     ("Shift+Delete", "Delete for good in Files"),
     ("Shift+Arrow  Ctrl+A", "Choose several in Files, or all"),

@@ -1336,6 +1336,44 @@ fn backups_run_list_restore_and_verify_from_the_shell() {
 }
 
 #[test]
+fn a_quick_look_shows_how_a_text_begins_to_those_who_may_read_it() {
+    use aurora_gfx::provider::Glance;
+    let mut s = session("alice");
+    s.exec("become alice 1111");
+    let me = s.cred();
+    let mut look = |s: &mut Session<RamDisk, MockHost>, name: &str, data: &[u8]| {
+        let p = format!("/home/alice/{name}");
+        s.fs.write_file(&me, &p, data, false).unwrap();
+        s.glance(&p, 700, 400)
+    };
+    assert_eq!(look(&mut s, "a.txt", "Grüße,\nAda".as_bytes()), Ok(Glance::Text("Grüße,\nAda".into())));
+    assert_eq!(look(&mut s, "empty", b""), Ok(Glance::Text(String::new())));
+    // What is no text is not shown as one; old letters in a text are.
+    assert_eq!(look(&mut s, "x.bin", &[1, 2, 0, 4]), Ok(Glance::Nothing));
+    assert_eq!(look(&mut s, "y.bin", &[0xFF; 100]), Ok(Glance::Nothing));
+    assert!(matches!(look(&mut s, "old.txt", b"gr\xFC\xDFe und viele andere Worte"), Ok(Glance::Text(t)) if t.ends_with("andere Worte")));
+    // Of a long one it is the beginning, up to a whole letter, whether it is read in parts or not.
+    for n in [look::GLANCE_MOST + 1, 300_000, 3_000_000] {
+        let long = format!("a{}", "ü".repeat(n / 2));
+        let Ok(Glance::Text(t)) = look(&mut s, "long.txt", long.as_bytes()) else { panic!("{n}") };
+        assert!(t.len() < look::GLANCE_MOST + 4 && t.len() > look::GLANCE_MOST - 4 && t.ends_with("ü\u{2026}") && long.starts_with(t.trim_end_matches('\u{2026}')), "{n}: {}", t.len());
+    }
+    // A picture is for whoever draws the desktop to read, if the person may see it.
+    assert_eq!(look(&mut s, "p.PNG", b"no matter what"), Ok(Glance::Picture));
+    assert_eq!(s.glance("", 0, 0), Ok(Glance::Nothing));
+    for name in ["nothing.png", "nothing.txt"] { assert!(s.glance(&format!("/home/alice/{name}"), 700, 400).is_err()); }
+    assert!(s.glance("/home/alice", 700, 400).is_err());
+    s.exec("become admin 0000");
+    s.exec("nest /public/vault");
+    for f in ["x.txt", "x.png"] { s.exec(&format!("put /public/vault/{f} launch codes")); }
+    s.exec("label /public/vault confidential");
+    s.exec("become alice 1111");
+    for f in ["x.txt", "x.png"] { assert_eq!(s.glance(&format!("/public/vault/{f}"), 700, 400), Err("above your clearance".into())); }
+    s.exec("become bob 2222");
+    for f in ["a.txt", "p.PNG"] { assert!(s.glance(&format!("/home/alice/{f}"), 700, 400).is_err(), "of another person"); }
+}
+
+#[test]
 fn labels_keep_files_from_accounts_without_clearance() {
     let mut s = session("admin");
     s.exec("nest /public/vault");

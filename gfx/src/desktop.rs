@@ -45,6 +45,7 @@ pub mod look;
 mod menus;
 mod motion;
 mod fade;
+pub(crate) mod glance;
 mod notices;
 pub mod ownkeys;
 mod printers;
@@ -512,6 +513,8 @@ pub struct Desktop {
     pub sheet: Option<PrintSheet>,
     /// What Files asks (a name, or whether to delete), while it does. It takes every event too.
     pub asking: Option<crate::filesheet::Sheet>,
+    /// A quick look at what is chosen in Files.
+    glance: Option<glance::Look>,
     /// What was copied or cut in Files. The clipboard has text or this.
     carried: Option<filework::Carried>,
     /// The Alt+Tab overlay: windows in order, the one coming forward, and when it goes.
@@ -721,7 +724,7 @@ impl Desktop {
         let saved = vec![0u32; sprite.w * sprite.h];
         let home = p.home();
         let mut d = Self {
-            prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, motion: motion::Motion::new(w, h), fades: Default::default(), redrawn: Vec::new(), w, h, scale, screen: (pw, ph), screen_mm: None, outs_px: Vec::new(), fine: (0, 0), fonts, comp: Compositor::of_pixels(pw, ph, scale), clients: Vec::new(), aside: Vec::new(), client_room: 48 << 20, surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
+            prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, motion: motion::Motion::new(w, h), fades: Default::default(), redrawn: Vec::new(), w, h, scale, screen: (pw, ph), screen_mm: None, outs_px: Vec::new(), fine: (0, 0), fonts, comp: Compositor::of_pixels(pw, ph, scale), clients: Vec::new(), aside: Vec::new(), client_room: 48 << 20, surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, glance: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
             files: FilesState::at(home.clone()),
             notes: NotesState::default(),
@@ -2305,6 +2308,7 @@ impl Desktop {
         }
         if let Some(t) = self.motion_wake() { soon(t); }
         if let Some(t) = self.fade_wake() { soon(t); }
+        if let Some(t) = self.glance_wake() { soon(t); }
         if let Some(t) = self.shelf_wake() { soon(t); }
         if let Some(s) = &self.switcher { soon(s.2); }
         if let Some(t) = self.desk_told { soon(t); }
@@ -2388,6 +2392,7 @@ impl Desktop {
         self.shots_forget(true, p);
         self.sheet = None;
         self.asking = None;
+        self.glance_close(p);
         self.switcher = None;
         (self.file_drag, self.files.over, self.files.band) = (None, None, None);
         self.shelf_gives_up();
@@ -2434,6 +2439,7 @@ impl Desktop {
         if self.again_tick(p) { r = Redraw::Full; }
         if self.band_tick() { r = Redraw::Full; }
         if self.motion_tick() { r = Redraw::Full; }
+        if self.glance_follow(p) { r = Redraw::Full; }
         if self.fade_tick() { r = Redraw::Full; }
         if self.shelf_tick(p) { r = Redraw::Full; }
         if let Some(l) = self.locked.as_mut() {
@@ -2779,6 +2785,7 @@ impl Desktop {
         if self.sheet.is_some() { return self.sheet_event(ev, p); }
         if self.asking.is_some() { return self.asking_event(ev, p); }
         if let Some(r) = self.keys_event(ev, p) { return r; }
+        if let Some(r) = self.glance_event(ev, p) { return r; }
         if let Some(r) = self.menu_event(ev, p) { return r; }
         match ev {
             Event::Pointer { x, y } => {
@@ -3464,6 +3471,7 @@ impl Desktop {
                     (Key::Ctrl('z'), _) => return self.files_turn(apps::Turn::Undo, p),
                     (Key::Ctrl('y'), _) => return self.files_turn(apps::Turn::Redo, p),
                     (Key::Ctrl('a'), _) => { self.files.choose_all(); self.files_chose(); return Redraw::Full; }
+                    (Key::Char(' '), _) => return self.glance_turn(p),
                     // The next one that begins with this letter.
                     (Key::Char(c), pos) if n > 0 => {
                         let low = |c: char| c.to_lowercase().next();
@@ -4140,7 +4148,7 @@ impl Desktop {
     /// The accessibility tree of what is on the screen now (see `a11y.rs`).
     /// The window that has the keyboard, if nothing in front of the windows has it.
     fn keyboard_app(&self) -> Option<App> {
-        let other = self.locked.is_some() || self.sheet.is_some() || self.asking.is_some() || self.menu.is_some() || self.key_list.is_some() || self.wifi.is_some()
+        let other = self.locked.is_some() || self.sheet.is_some() || self.asking.is_some() || self.menu.is_some() || self.key_list.is_some() || self.glance.is_some() || self.wifi.is_some()
             || self.find_open || self.shelf_focus.is_some() || self.prompt.is_some() || self.elevate.is_some() || self.switcher.is_some() || self.centre.at.is_some();
         self.focused().filter(|_| !other)
     }
@@ -4179,7 +4187,7 @@ impl Desktop {
         if let Some(s) = self.sheet.as_ref().filter(|_| self.prompt.is_none() && self.elevate.is_none()) {
             return root.child(self.over_node(s.node(wf, hf)));
         }
-        if let Some(d) = self.asking_node().filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(self.over_node(d)); }
+        if let Some(d) = self.asking_node().or_else(|| self.glance_node()).filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(self.over_node(d)); }
         if let Some(m) = self.menu_node().filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(m); }
         if let Some(n) = self.sound_node().filter(|_| self.prompt.is_none() && self.elevate.is_none()) { return root.child(self.over_node(n)); }
         // The Wi-Fi menu has the keys while open: its rows, or its passphrase field (how many characters, never which).
@@ -4938,7 +4946,7 @@ impl Desktop {
 
     /// Something is drawn over the windows (a panel, a menu, a question, a caption), besides a toast.
     fn covered(&self) -> bool {
-        self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.label.is_some() || self.key_list.is_some() || self.placing.is_some() || self.shots.picking() || self.sheet.is_some() || self.asking.is_some()
+        self.locked.is_some() || self.find_open || self.centre.open || self.wifi.is_some() || self.menu.is_some() || self.label.is_some() || self.key_list.is_some() || self.glance.is_some() || self.placing.is_some() || self.shots.picking() || self.sheet.is_some() || self.asking.is_some()
             || self.switcher.is_some() || self.desk_told.is_some() || self.typing.told.is_some() || self.sound_covers() || self.prompt.is_some() || self.elevate.is_some() || self.ime.is_some() || !self.ime_caption.is_empty()
             || (self.access.reader && !self.caption.is_empty())
     }
@@ -5254,6 +5262,7 @@ impl Desktop {
             self.comp.back.turn(over);
         }
         self.draw_keys();
+        self.draw_glance();
         if let Some(s) = &self.sheet { printsheet::panel(&mut self.comp.back, &mut self.fonts, s, self.accent, self.w as f32, self.h as f32); }
         if let Some(s) = &self.asking { crate::filesheet::panel(&mut self.comp.back, &mut self.fonts, s, self.accent, self.w as f32, self.h as f32); }
         if let Some((order, sel, _)) = &self.switcher {

@@ -152,6 +152,10 @@ impl Wire for TaskRow {
         Some(TaskRow { pid: r.get()?, name: r.get()?, owner: r.get()?, state: STATES.get(r.u8()? as usize)?, cpu_ms: r.get()?, pages: r.get()?, files: r.get()?, net: r.get()?, can_end: r.get()? })
     }
 }
+impl Wire for Glance {
+    fn put(&self, w: &mut W) { match self { Glance::Text(t) => { w.u8(0); t.put(w); } Glance::Picture => { w.u8(1); } Glance::Nothing => { w.u8(2); } } }
+    fn get(r: &mut R) -> Option<Self> { match r.u8()? { 0 => Some(Glance::Text(r.get()?)), 1 => Some(Glance::Picture), 2 => Some(Glance::Nothing), _ => None } }
+}
 impl Wire for Visibility {
     fn put(&self, w: &mut W) { match self { Visibility::Private(u) => { w.u8(0); u.put(w); } Visibility::Public => { w.u8(1); } Visibility::System => { w.u8(2); } } }
     fn get(r: &mut R) -> Option<Self> { match r.u8()? { 0 => Some(Visibility::Private(r.get()?)), 1 => Some(Visibility::Public), 2 => Some(Visibility::System), _ => None } }
@@ -379,6 +383,7 @@ calls! {
     76 mut next_keyboard() -> ();
     77 mut app_face(app: &str => String) -> Option<AppFace>;
     78 mut sign_out() -> Result<(), String>;
+    79 mut glance(path: &str => String, w: u32 => u32, h: u32 => u32) -> Result<Glance, String>;
 }
 
 /// The command words whose arguments the Terminal never echoes or keeps (PINs, passphrases). A private

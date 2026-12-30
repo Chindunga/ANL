@@ -143,10 +143,10 @@ memory plus a doorbell message. Each such protocol has a version:
 
 | Protocol | Defined in | How the version is carried | Version |
 |---|---|---|---|
-| Desktop (`desktopd`) | `abi/deskipc.rs` | `VERSION` in the control block | 31 |
+| Desktop (`desktopd`) | `abi/deskipc.rs` | `VERSION` in the control block | 32 |
 | File systems (`fsd`) | `abi/fsipc.rs` | `VERSION` in the control block | 2 |
 | Network (`netd`) | `abi/netipc.rs` | `VERSION` in the control block | 4 |
-| Media decoder (`mediad`) | `abi/mediaipc.rs` | `VERSION` in the control block | 5 |
+| Media decoder (`mediad`) | `abi/mediaipc.rs` | `VERSION` in the control block | 6 |
 | Documents (`pdfd`, and the program that has the document) | `abi/pdfipc.rs` | with the ABI (call `helper_open`, 1.40) | 1 |
 | GPU workers (`gpud`, and the program it computes for) | `abi/gpuipc.rs` | with the ABI (call `helper_open`, 1.46) | 2 (images and drawing; requests are only added) |
 | Messages to the GPU (`gpud`, `virtio-gpu` and the kernel) | `abi/gpubox.rs` | with the ABI (call `gpu_kick`, 1.46); the three are built together | - |

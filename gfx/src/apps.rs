@@ -291,7 +291,7 @@ pub fn bar_handle(track: Rect, total: f32, shown: f32, at: f32) -> Option<Rect> 
     Some(Rect::new(track.x, track.y + (track.h - h) * (at / (total - shown)).clamp(0.0, 1.0), track.w, h))
 }
 
-fn draw_handle(cv: &mut Canvas, handle: Option<Rect>, c: Color) {
+pub(crate) fn draw_handle(cv: &mut Canvas, handle: Option<Rect>, c: Color) {
     if let Some(b) = handle { cv.fill_rrect(b.x, b.y, b.w, b.h, 3.0, c, 0.45); }
 }
 
@@ -1062,17 +1062,18 @@ pub fn client(cv: &mut Canvas, f: &mut Fonts, sign: &icons::Sign, title: &str, p
 /// Above a document's text: its path, and who can read it.
 const NOTES_HEAD: f32 = 46.0;
 
-/// How high a line of a document is: a heading's more.
-fn note_line(l: &str) -> f32 { if l.starts_with("# ") { 36.0 } else { 22.0 } }
+/// How high a line of a document is with letters of size `s` (1: as they are made): a heading's more.
+fn note_line(l: &str, s: f32) -> f32 { s * if l.starts_with("# ") { 36.0 } else { 22.0 } }
 
 /// The lines of the document as a window `w` wide breaks them, and the first line of the last screenful.
 pub fn notes_extent(f: &mut Fonts, s: &NotesState, w: f32, h: f32) -> (usize, usize) {
     let lines = f.wrap(Face::Regular, 14.0, &s.text, w - 56.0);
-    (lines.len(), last_screen(&lines, s, h))
+    (lines.len(), last_screen(&lines, s, h, f.scale))
 }
-fn last_screen(lines: &[String], s: &NotesState, h: f32) -> usize {
-    let mut room = h - 20.0 - TITLE_H - 26.0 - if s.path.is_empty() { 0.0 } else { NOTES_HEAD };
-    let fit = lines.iter().rev().take_while(|l| { room -= note_line(l); room >= -22.0 }).count();
+fn last_screen(lines: &[String], s: &NotesState, h: f32, scale: f32) -> usize { last_first(lines, h - 20.0 - TITLE_H - 26.0 - if s.path.is_empty() { 0.0 } else { NOTES_HEAD }, scale) }
+/// The line that is first when the last one just shows in so much room.
+pub(crate) fn last_first(lines: &[String], mut room: f32, s: f32) -> usize {
+    let fit = lines.iter().rev().take_while(|l| { room -= note_line(l, s); room >= -22.0 * s }).count();
     lines.len() - fit.max(1).min(lines.len())
 }
 
@@ -1102,27 +1103,33 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
         y += 28.0;
     }
     let lines = f.wrap(Face::Regular, 14.0, &s.text, w - 56.0);
-    let (total, last) = (lines.len(), last_screen(&lines, s, h));
+    let (total, last) = (lines.len(), last_screen(&lines, s, h, f.scale));
     let first = s.scroll.min(last);
     draw_handle(cv, bar_handle(notes_track(w, h), total as f32, (total - last) as f32, first as f32), pal.ink3);
+    written(cv, f, &lines, first, Rect::new(0.0, 0.0, w, h - 16.0), y, acc, pal);
+}
+
+/// A document's lines from the `first` on, across `r` and down to its end, the first of them standing on `y`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn written(cv: &mut Canvas, f: &mut Fonts, lines: &[String], first: usize, r: Rect, mut y: f32, acc: Color, pal: &Pal) {
+    let (w, s) = (r.w, f.scale);
     // Each line is on the side its own language begins, one without letters where the lines before it are.
     let mut right = lines.iter().take(first + 1).rev().find_map(|l| direction(l)).unwrap_or(cv.is_turned());
-    cv.upright(0.0, w, |cv, _| for l in lines.iter().skip(first) {
-        if y > h - 20.0 { break; }
+    cv.upright(r.x, w, |cv, left| for l in lines.iter().skip(first) {
+        if y > r.y + r.h - 4.0 { break; }
         right = direction(l).unwrap_or(right);
-        let line = |cv: &mut Canvas, f: &mut Fonts, face, size, x: f32, base, s: &str, c| { if right { f.draw_right(cv, face, size, w - x, base, s, c, 1.0); } else { f.draw(cv, face, size, x, base, s, c, 1.0, 0.0); } };
+        let line = |cv: &mut Canvas, f: &mut Fonts, face, size, x: f32, base, s: &str, c| { if right { f.draw_right(cv, face, size, left + w - x, base, s, c, 1.0); } else { f.draw(cv, face, size, left + x, base, s, c, 1.0, 0.0); } };
         if let Some(hd) = l.strip_prefix("# ") {
-            y += 6.0;
-            line(cv, f, Face::Semibold, 19.0, 24.0, y + 4.0, hd, pal.ink);
-            y += 30.0;
-        } else if let Some(item) = l.strip_prefix("- ") {
-            cv.fill_circle(if right { w - 30.0 } else { 30.0 }, y - 4.5, 2.6, acc, 1.0);
-            line(cv, f, Face::Regular, 14.0, 42.0, y, item, pal.ink2);
-            y += 22.0;
+            line(cv, f, Face::Semibold, 19.0, 24.0, y + 10.0 * s, hd, pal.ink);
+        } else if let Some(item) = l.trim_start_matches(' ').strip_prefix("- ") {
+            // (One in another begins further in.)
+            let x = 30.0 + (l.len() - item.len() - 2).min(24) as f32 * 7.0;
+            cv.fill_circle(left + if right { w - x } else { x }, y - 4.5 * s, 2.6 * s, acc, 1.0);
+            line(cv, f, Face::Regular, 14.0, x + 12.0, y, item, pal.ink2);
         } else {
             line(cv, f, Face::Regular, 14.0, 24.0, y, l, pal.ink2);
-            y += 22.0;
         }
+        y += note_line(l, s);
     });
 }
 

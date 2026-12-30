@@ -141,8 +141,8 @@ synchronization and isolation tests.
 - [ ] Refine native desktop with macOS-inspired global menu bar, dock, native
   window controls and Finder/Explorer fusion for Files; Android-inspired
   expressive icon motion; original visual assets only. Preserve Aurora identity.
-  (Done in Files: folders as cards or in a list, sorted by any column, dates.
-  Open: a quick look at a file without opening it, small pictures of pictures.)
+  (Done in Files: folders as cards or in a list, sorted by any column, dates,
+  a quick look with the space bar. Open: small pictures of pictures.)
 - [ ] Verify screenshots at multiple sizes, light/dark/high contrast, input
   hit-testing, window resize, multi-display, damage/full redraw equivalence
   and accessibility. Test keyboard navigation and screen reader integration.

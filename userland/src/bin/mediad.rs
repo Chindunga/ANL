@@ -239,16 +239,26 @@ fn failed(why: &str) -> ! {
     exit(0)
 }
 
-/// Makes a picture that covers `w` x `h` pixels, and waits for the kernel to take it (it ends this process then).
-fn picture(file: &File, w: u32, h: u32) -> ! {
+/// Makes a picture for `w` x `h` pixels (`how`: `STILL_COVER` or `STILL_WHOLE`), and waits for the kernel to take it (it ends
+/// this process then).
+fn picture(file: &File, w: u32, h: u32, how: u8) -> ! {
     if file.len > ipc::STILL_FILE_MAX { failed("the file is too large"); }
-    let Some(n) = ipc::frame_pixels(w, h, ipc::STILL_MAX_SIDE) else { failed("the screen is too large for a wallpaper picture"); };
-    let px = map(n * 4, false) as *mut u32;
-    let out = unsafe { core::slice::from_raw_parts_mut(px, n) };
-    match pictures::cover::cover(file, w, h, out) {
-        Ok(damaged) => if damaged { Line::new().s("mediad: the picture is damaged; what could be read of it is shown").say(); },
-        Err(e) => failed(e.text()),
-    }
+    let Some(n) = ipc::frame_pixels(w, h, ipc::STILL_MAX_SIDE) else { failed("the screen is too large for such a picture"); };
+    let (px, w, h, damaged) = if how == ipc::STILL_WHOLE {
+        match pictures::cover::whole(file, w, h) {
+            Ok(p) => {
+                put!(of_w, p.of.0);
+                put!(of_h, p.of.1);
+                (alloc::boxed::Box::leak(p.px.into_boxed_slice()).as_mut_ptr(), p.w, p.h, p.damaged)
+            }
+            Err(e) => failed(e.text()),
+        }
+    } else {
+        let px = map(n * 4, false) as *mut u32;
+        let out = unsafe { core::slice::from_raw_parts_mut(px, n) };
+        match pictures::cover::cover(file, w, h, out) { Ok(damaged) => (px, w, h, damaged), Err(e) => failed(e.text()) }
+    };
+    if damaged { Line::new().s("mediad: the picture is damaged; what could be read of it is shown").say(); }
     unsafe { wv(addr_of_mut!((*ctl()).slot_addr[0]), px as u64) };
     put!(frame_w, w);
     put!(frame_h, h);
@@ -260,13 +270,13 @@ fn picture(file: &File, w: u32, h: u32) -> ! {
 
 extern "C" fn run() -> ! {
     let mut b: Msg = [0; s::MSG_MAX + 4];
-    // The open message: file length (u64, little-endian), then the name, or the size a picture is to have.
+    // The open message: file length (u64, little-endian), then the name, or the size a picture is to have and how.
     let mut still = None;
     let (len, name) = loop {
         let (k, n) = wait_kernel(1000, &mut b);
-        if k == ipc::MSG_STILL && n >= 17 {
+        if k == ipc::MSG_STILL && n >= 18 {
             let at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
-            still = Some((at(13), at(17)));
+            still = Some((at(13), at(17), b[21]));
             break (u64::from_le_bytes(b[5..13].try_into().unwrap()), ([0u8; s::MSG_MAX], 0));
         }
         if k == ipc::MSG_OPEN && n >= 9 {
@@ -289,7 +299,7 @@ extern "C" fn run() -> ! {
     put!(magic, ipc::MAGIC);
     Line::new().s("mediad: ctl ").h(ctl() as u64).say();
     let file: &'static File = alloc::boxed::Box::leak(alloc::boxed::Box::new(File::new(len)));
-    if let Some((w, h)) = still { picture(file, w, h) }
+    if let Some((w, h, how)) = still { picture(file, w, h, how) }
     let path = core::str::from_utf8(&name.0[..name.1]).unwrap_or("media");
     let mut pb = match Playback::open(path, file) { Ok(p) => p, Err(e) => failed(&e) };
     publish_text(unsafe { addr_of_mut!((*ctl()).video_text) }, &pb.video_text());

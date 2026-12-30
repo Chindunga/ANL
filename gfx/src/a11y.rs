@@ -16,7 +16,7 @@ use intl::{msg, Locale, Msg};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role { Desktop, MenuBar, Toolbar, Button, Window, Search, List, ListItem, Dialog, TextField, Status, Tab, CheckBox, Slider,
-    /// In program windows only.
+    /// In program windows, and the first two in a quick look.
     Label, Image, Menu, MenuItem, Choice }
 
 impl Role {

@@ -85,6 +85,13 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         ok
     }
 
+    /// The same for something the desktop shows a person: a refusal is noted.
+    pub(crate) fn cleared(&mut self, c: &Cred, path: &str) -> Result<(), String> {
+        if self.mac_allows(c, path, false) { return Ok(()); }
+        self.audit_denial(None, &format!("read refused: {} is above this account's clearance", path));
+        Err(String::from("above your clearance"))
+    }
+
     /// The check made before every call: None to go on, or why it is refused.
     pub(crate) fn mac_check(&mut self, c: &Cred, id: u8, a: &[&str]) -> Option<String> {
         use apppkg::{Need, Perms};

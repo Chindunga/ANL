@@ -2,9 +2,25 @@
 use crate::*;
 use aurora_gfx::desktop::look;
 use aurora_gfx::keys::{self, written, Own, Stroke, What, ACTIONS};
+use aurora_gfx::provider::Glance;
 
 /// The largest picture that is read for the wallpaper (`mediad` takes no more).
 pub const WALLPAPER_MOST: u64 = 32 << 20;
+
+/// So much of a text is shown in a quick look.
+pub const GLANCE_MOST: usize = 16 << 10;
+
+/// What a file begins with, if that is a text. `more`: the file goes on.
+fn beginning(d: &[u8], more: bool) -> Option<String> {
+    if d.contains(&0) { return None; }
+    // (The last letter may be cut in two.)
+    let d = match core::str::from_utf8(d) { Err(e) if more && e.error_len().is_none() => &d[..e.valid_up_to()], _ => d };
+    let mut t = String::from_utf8_lossy(d).into_owned();
+    // A few letters of another alphabet's old encoding are still a text.
+    if t.chars().filter(|&c| c == '\u{FFFD}' || c.is_control() && !c.is_whitespace()).count() * 8 > t.chars().count() { return None; }
+    if more { t.push_str("\u{2026}"); }
+    Some(t)
+}
 
 impl<D: BlockDevice, H: Host> Session<D, H> {
     /// See `Provider::keep`.
@@ -32,6 +48,35 @@ impl<D: BlockDevice, H: Host> Session<D, H> {
         if l > 0 { return Err(format!("it is marked {}, and a wallpaper is seen by whoever is near", mac::name(l))); }
         if st.size > WALLPAPER_MOST { return Err(format!("it is larger than {} MiB", WALLPAPER_MOST >> 20)); }
         Ok(st.size)
+    }
+
+    /// Whether the signed-in person can look at this picture: whoever draws the desktop reads it then.
+    fn picture_file(&mut self, path: &str) -> Result<Glance, String> {
+        let (c, p) = (self.cred(), self.abs(path));
+        self.cleared(&c, &p)?;
+        let st = self.fs.stat(&c, &p).map_err(|e| String::from(e.as_str()))?;
+        if st.size > WALLPAPER_MOST { return Err(format!("it is larger than {} MiB", WALLPAPER_MOST >> 20)); }
+        Ok(Glance::Picture)
+    }
+    /// What a quick look at this file has to show.
+    pub(crate) fn look_at(&mut self, path: &str) -> Result<Glance, String> {
+        if path.is_empty() { Ok(Glance::Nothing) } else if aurora_gfx::is_picture(path) { self.picture_file(path) } else { self.text_start(path) }
+    }
+
+    /// The beginning of a text, for a quick look (however long it is), or word that it is none.
+    fn text_start(&mut self, path: &str) -> Result<Glance, String> {
+        let (c, p) = (self.cred(), self.abs(path));
+        self.cleared(&c, &p)?;
+        let (data, more) = match self.fs.read_small(&c, &p, GLANCE_MOST) {
+            Err(FsError::TooLarge) => (match self.fs.hold(&c, &p) {
+                Ok(h) => { let d = self.fs.held_read(&h, 0, GLANCE_MOST); self.fs.release(h); d }
+                // (Its volume, or that a program has it open, lets it be read only whole.)
+                Err(FsError::Unsupported) => self.fs.read_small(&c, &p, TEXT_MOST).map(|mut d| { d.truncate(GLANCE_MOST); d }),
+                Err(e) => Err(e),
+            }, true),
+            r => (r, false),
+        };
+        Ok(beginning(&data.map_err(|e| String::from(e.as_str()))?, more).map_or(Glance::Nothing, Glance::Text))
     }
 
     /// `keys`: which keys do what on the desktop. What is chosen is kept for the person (`aurora_gfx::keys`).
