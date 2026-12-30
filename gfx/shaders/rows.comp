@@ -1,0 +1,21 @@
+#version 450
+// Matrices that lie in buffers row by row, reached in every way: whole, by column and by number, in arrays and structures, beside one
+// that lies there column by column.
+layout(local_size_x = 4) in;
+struct One { mat3 turn; vec2 rest; };
+struct Row { mat3x4 m; vec4 v; vec4 w; };
+layout(std140, set = 0, binding = 0, row_major) uniform Block { mat4 a; mat3x2 b; layout(column_major) mat2x3 c; mat2x4 d[3]; One ones[2]; };
+layout(std430, set = 0, binding = 1, row_major) buffer Out { mat4x2 first; Row rows[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    vec4 x = vec4(1.0, 0.5, -0.25, float(i));
+    if (i == 0) { first = mat4x2(a); first[3] = b[2]; first[1][0] = c[1][2]; }
+    rows[i].m = mat3x4(a[0] * x, a[1], a[i & 3]);
+    rows[i].m[i % 3] += d[i % 3][i & 1];
+    rows[i].m[1][i & 3] = a[i & 3][(i >> 1) & 3];
+    One o = ones[i & 1];
+    rows[i].v = a * x + vec4(b * x.xyz, c[i & 1].yz);
+    rows[i].w = vec4(o.turn * x.yzw + ones[1].turn[i % 3], o.rest.y + ones[i & 1].turn[2][1]);
+    rows[i].w.x += dot(rows[i].m[2], x) + d[2][1][i & 3];
+}

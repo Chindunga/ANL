@@ -77,7 +77,7 @@ pub struct Port { pub location: u32, pub component: u32, pub count: u32, pub num
 /// Values the pipeline itself gives to a shader or takes from it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BuiltIn {
-    Position, PointSize, VertexIndex, InstanceIndex,
+    Position, PointSize, VertexIndex, InstanceIndex, /** The first corner and the first copy of the draw: both are in the two before. */ BaseVertex, BaseInstance,
     FragCoord, FrontFacing, FragDepth,
     NumWorkgroups, WorkgroupId, LocalInvocationId, GlobalInvocationId, LocalInvocationIndex,
 }

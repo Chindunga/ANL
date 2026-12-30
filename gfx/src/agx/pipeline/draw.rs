@@ -260,6 +260,8 @@ impl Canvas {
                 }
                 if let Some(r) = vs.takes(BuiltIn::VertexIndex) { m.put(r, [i as u32]); }
                 if let Some(r) = vs.takes(BuiltIn::InstanceIndex) { m.put(r, [copy]); }
+                if let Some(r) = vs.takes(BuiltIn::BaseVertex) { m.put(r, [if d.indices.is_some() { d.base_vertex as u32 } else { d.range.start }]); }
+                if let Some(r) = vs.takes(BuiltIn::BaseInstance) { m.put(r, [d.copies.start]); }
                 *left = left.saturating_sub(32);
                 some(&mut m, vs, &mut Eye { view, map: &p.slots[0], looks: false }, left).map_err(|fault| RunError::Shader { draw: n, fault })?;
                 to.at = m.get_f(p.position);

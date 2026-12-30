@@ -640,7 +640,7 @@ for what is no valid SPIR-V, with the place in both cases. Nothing is skipped.
 | | In profile 1 |
 | --- | --- |
 | Stages | vertex, fragment (origin at the upper left), compute; `Logical` addressing, `GLSL450` memory model |
-| Capabilities | `Matrix`, `Shader`, `ImageQuery`, `DerivativeControl`, `StorageImageReadWithoutFormat`, `StorageImageWriteWithoutFormat` |
+| Capabilities | `Matrix`, `Shader`, `ImageQuery`, `DerivativeControl`, `StorageImageReadWithoutFormat`, `StorageImageWriteWithoutFormat`, `DrawParameters` (`gl_BaseVertex`, `gl_BaseInstance`) |
 | Values | 32-bit floats and whole numbers, booleans, vectors, matrices, arrays, structures |
 | Resources | uniform buffers, storage buffers (with an open array at the end), push constants, 2D textures in one or several sizes, samplers, both together, storage images, shared memory with atomics |
 | Slopes | `dFdx`, `dFdy`, `fwidth`, fine and coarse, in fragment shaders |
@@ -648,7 +648,10 @@ for what is no valid SPIR-V, with the place in both cases. Nothing is skipped.
 | Functions | GLSL.std.450 but for the matrix functions and most of the packed ones |
 | Between stages | 32 locations, smooth, `flat` and `noperspective` |
 
-Not in it: 8, 16 and 64-bit numbers, `textureQueryLod` and what keeps a sampler off some sizes (`MinLod`), arrays of textures, geometry
+Matrices may lie in buffers column by column or row by row (`row_major`). What lies in a buffer may not lie on something else: the rows or columns
+of a matrix, the things in an array, the members of a structure; no device says what it would make of that.
+
+Not in it: 8, 16 and 64-bit numbers, `gl_DrawID`, `textureQueryLod` and what keeps a sampler off some sizes (`MinLod`), arrays of textures, geometry
 and tessellation, pointers kept in variables, subgroups.
 
 Limits, so that no module costs much more than its size: 65536 identifiers and registers, 131072 steps, 4096 words for one
@@ -721,7 +724,7 @@ says) and every invocation 2^22 of them.
 
 ### How it is checked
 
-`scripts/test-agx-shaders.sh` runs 25 jobs, each with the shaders as `glslang` makes them and after `spirv-opt -O`, on the
+`scripts/test-agx-shaders.sh` runs 32 jobs, each with the shaders as `glslang` or Slang makes them and after `spirv-opt -O`, on the
 interpreter and on the machine's Vulkan 1.3 device through `tools/agx-vulkan/shade.cpp`, with the validation layers, and
 compares numbers, pixels, light, depths and marks. `--keep` writes what the device made to `gfx/shaders/expected`, which the host test
 `shaders` compares with where there is no Vulkan. `--compile` makes the SPIR-V anew. With lavapipe (Mesa 25.2.8) all agree.
@@ -742,6 +745,28 @@ leaves the right pixels when it is done again. What takes layers away (`Scene::c
 
 The host tests `pipelines` and `shader_rules` have the rules of drawing and of what is refused. `a_module_with_wrong_words_does_no_harm`
 and the fuzz target `spirv` change words of these shaders and run what still passes the checks.
+
+### Shaders in Slang
+
+`scripts/slang.py file.slang` makes the SPIR-V: every shader of the file a module of its own with the entry point `main`, beside it, `lit.slang` for example
+`lit.vert.spv` and `lit.frag.spv`. `--whole` makes one module in which the shaders keep their names. Without a file it goes through `gfx/shaders`; `--check`
+writes nothing and says what is not as the sources give it, which CI asks after every change to AGX.
+
+- **One compiler.** The version (2026.12) and the SHA-256 of what is fetched are in the script. It comes from the Slang project's own Python package on
+  PyPI (`slangpy`), which carries the compiler as a library with its headers, for Linux on x86-64 and ARM; `tools/slang/slangc.cpp` is the small
+  program around it. Everything is in `target/slang`. Slang is under the Apache licence 2.0 with the LLVM exception. Nothing of it is in the image, and
+  building the image does not need it, because the modules are in the repository like those from GLSL.
+- **The same words everywhere.** The options are the same for every file (SPIR-V 1.3, `-O2`, no names of files or folders), and the
+  same source gives the same bytes in another folder.
+- **What is wrong is shown** as Slang writes it, with the line and the place; warnings are errors.
+- **Only what changed is made again.** What a file gave is kept by the compiler, the options and the SHA-256 of the file and of every file it reads.
+
+What Slang writes needed two things that the profile had not: it numbers copies from the first of the draw (`SV_InstanceID` is `gl_InstanceIndex` less
+`gl_BaseInstance`), and its matrices lie row by row in the words of SPIR-V, which are the other way round than its own. For a program nothing changes:
+`mul(m, v)` in Slang takes the same sixteen numbers as `m * v` in GLSL. A device has to have `shaderDrawParameters` for the first; it is asked for
+(`vkGetPhysicalDeviceFeatures2`), `Abilities::draw_places` tells programs, and without it such shaders are refused as unsupported
+(`SV_VulkanInstanceID` and `SV_VulkanVertexID` need nothing). The jobs `blur`, `tent`, `lit` and `lit_slopes` are in Slang: a function for any kind of weight, both
+stages in one file, loops, `switch` and slopes. `rows`, `places` and `places_listed` have the two things by themselves.
 
 ### What is open here
 

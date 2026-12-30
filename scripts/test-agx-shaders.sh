@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shaders on the AGX interpreter and on this machine's Vulkan 1.3 device (lavapipe will do), and what they made compared.
 # `--keep`: what the device made is what the host tests compare with from now on (gfx/shaders/expected).
-# `--compile`: first makes the SPIR-V again from the GLSL, as the repository has it.
+# `--compile`: first makes the SPIR-V again from the GLSL and the Slang, as the repository has it.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 keep=; compile=
@@ -13,6 +13,7 @@ if [ -n "$compile" ]; then
         glslangValidator -V --target-env vulkan1.1 -g0 -o "$f.spv" "$f" >/dev/null
         spirv-opt -O --strip-debug "$f.spv" -o "$f.o.spv"
     done
+    python3 -B scripts/slang.py | while read -r f _; do spirv-opt -O --strip-debug "$f" -o "${f%.spv}.o.spv"; done
 fi
 for f in gfx/shaders/*.spv; do spirv-val --target-env vulkan1.1 "$f"; done
 "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -Wno-missing-field-initializers tools/agx-vulkan/shade.cpp -l:libvulkan.so.1 -o "$out/shade"

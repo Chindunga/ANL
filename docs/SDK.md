@@ -296,7 +296,7 @@ None of these calls waits. Everything is done in the order it was asked for, and
 | Call | Does |
 |---|---|
 | `gpu::start()` | Starts a worker. `Errno::Again` if too many are at work (an app may have two); `Errno::NoSys` before ABI 1.46. |
-| `.pipeline(module, entry)` | A compute shader in SPIR-V, as `glslangValidator -V` makes it, up to 250 KiB. What it may use is in [AGX.md](AGX.md#profile-1). |
+| `.pipeline(module, entry)` | A compute shader in SPIR-V, as `glslangValidator -V` makes it of GLSL and `scripts/slang.py` of [Slang](AGX.md#shaders-in-slang), up to 250 KiB. What it may use is in [AGX.md](AGX.md#profile-1). |
 | `.buffer(bytes, kind)`, `.group(pipeline, …)` | A buffer of zeros, and what goes to which binding: buffers, or images and samplers (`Bound`, 1.25). |
 | `.write(…)`, `.run(group, push, count)`, `.read(…)` | Data into a buffer, work, data out of one; in whole words of 4 bytes. |
 | `.drop_buffer(…)`, `.drop_pipeline(…)`, `.drop_group(…)` | Lets go of something. What still needs it keeps it. |
@@ -306,7 +306,7 @@ None of these calls waits. Everything is done in the order it was asked for, and
 `Said::Ready` comes first and says whether it is the graphics card and how many bytes all buffers may have (48 MiB, less on a small computer);
 `gpu.images()` says the same of images from then on (1.25). `gpu.abilities()` tells what can be asked for here (`Abilities`, 1.25): how large images, buffers and
 workgroups may be, how many of each thing a pipeline may have, and what only some graphics cards do: marks, shaders for corners or pixels that write, a shader that gives colours for some
-images of a pass and none for others. What is in `Abilities::BASE` works on every computer, so an app that needs no more need not ask; one that does can choose another way instead of
+images of a pass and none for others, one that asks for the first corner or copy of its draw. What is in `Abilities::BASE` works on every computer, so an app that needs no more need not ask; one that does can choose another way instead of
 being refused: `if gpu.abilities().is_some_and(|a| a.marks) { … }`. The same app gets other answers on another computer, or after the card was taken away.
 `Said::Refused` names what could not be done and why, with the word of the module for a shader; the rest goes on. After `Said::Lost` everything
 is gone, because the card's driver was started again or a piece of work took more than 5 seconds: start another worker. A long picture is

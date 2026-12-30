@@ -12,6 +12,8 @@ on:
       - 'gfx/tests/venus/**'
       - 'tools/agx-vulkan/**'
       - 'scripts/test-agx-*.sh'
+      - 'scripts/slang.py'
+      - 'tools/slang/**'
       - '.github/workflows/agx-vulkan.yml'
 permissions:
   contents: read
@@ -38,6 +40,7 @@ jobs:
         run: |
           cargo test --locked -p aurora-gfx --lib agx
           python3 -B tools/agx-vulkan/test_cts.py
+          python3 -B scripts/slang.py --check
           bash scripts/test-agx-vulkan.sh 1.3 cpu
           bash scripts/test-agx-vulkan.sh 1.4 cpu
           bash scripts/test-agx-shaders.sh

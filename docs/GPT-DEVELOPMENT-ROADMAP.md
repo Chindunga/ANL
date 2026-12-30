@@ -66,7 +66,7 @@ See [AGX.md](AGX.md) for the supported subset and native deployment limits.
 
 - [x] (Done 2026-12-30, on the processor and on a Vulkan device, see AGX.md, "Pipelines, groups and passes".) Define immutable pipeline layouts, bind groups/descriptors, shader stages,
   push constants, vertex input, rasterization, depth/stencil and blend state.
-- [ ] Integrate pinned Slang compiler in host build tools, emitting SPIR-V;
+- [x] (Done 2026-12-30: `scripts/slang.py`, see AGX.md, "Shaders in Slang".) Integrate pinned Slang compiler in host build tools, emitting SPIR-V;
   verify license, reproducibility, diagnostics and cache keys.
 - [x] (Done 2026-12-29 for profile 1: `gfx/src/agx/shader/check.rs` checks types, dominance, layouts and limits of all that an entry point reaches; the shaders of the repository also pass `spirv-val`.) Use reviewed SPIR-V validation/toolchain components; enforce limits,
   stage/resource compatibility and feature requirements. Structural checks

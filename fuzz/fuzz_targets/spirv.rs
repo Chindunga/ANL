@@ -9,12 +9,13 @@ use std::sync::{Arc, OnceLock};
 mod any;
 
 macro_rules! ours { ($($n:literal)*) => { [$(include_bytes!(concat!("../../gfx/shaders/", $n, ".spv")), include_bytes!(concat!("../../gfx/shaders/", $n, ".o.spv")),)*] } }
-static OURS: [&[u8]; 40] = ours!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "world.vert" "world.frag" "plain.vert" "plain.frag" "marks.frag" "slopes.frag" "edges.frag" "levels.frag" "fitting.frag" "split.frag" "bright.frag" "halves.comp" "counts.comp" "pair.frag");
+static OURS: [&[u8]; 52] = ours!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "world.vert" "world.frag" "plain.vert" "plain.frag" "marks.frag" "slopes.frag" "edges.frag" "levels.frag" "fitting.frag" "split.frag" "bright.frag" "halves.comp" "counts.comp" "pair.frag" "rows.comp" "places.vert" "places.frag" "blur.comp" "lit.vert" "lit.frag");
 
 fn run(bytes: &[u8]) {
-    static OTHERS: OnceLock<[Arc<Shader>; 2]> = OnceLock::new();
-    let [vertex, fragment] = OTHERS.get_or_init(|| [(12, Stage::Vertex), (14, Stage::Fragment)].map(|(i, stage)| Arc::new(Shader::parse(OURS[i], stage, "main").unwrap())));
-    any::run(bytes, vertex, fragment);
+    // The other half of a pipeline: of world, of plain and of lit, until one fits.
+    static OTHERS: OnceLock<[[Arc<Shader>; 2]; 3]> = OnceLock::new();
+    let others = OTHERS.get_or_init(|| [[12, 14], [16, 18], [48, 50]].map(|w| [(w[0], Stage::Vertex), (w[1], Stage::Fragment)].map(|(i, stage)| Arc::new(Shader::parse(OURS[i], stage, "main").unwrap()))));
+    let _ = others.iter().find(|[vertex, fragment]| any::run(bytes, vertex, fragment) != any::Done::NoPipeline);
 }
 
 fuzz_target!(|data: &[u8]| {

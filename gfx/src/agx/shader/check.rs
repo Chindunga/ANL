@@ -70,9 +70,24 @@ struct Ptr {
     class: Class, to: u32, place: Place,
     /// The register with the address, and the address if it is always the same.
     at: u32, known: Option<u32>,
-    /// From one column to the next, of a matrix (or an array of them) in a buffer.
-    columns: Option<u32>,
+    lies: Lies,
     read: bool, write: bool,
+}
+
+/// How a matrix (or an array of them) lies in a buffer: the bytes from one column to the next, or with `rows` from one row to the next.
+#[derive(Clone, Copy)]
+struct Mat { stride: u32, rows: bool }
+/// How that which is not a structure or an array lies in a buffer. `apart`: the bytes from one number of a vector to the next, which are more than 4 in a
+/// column of a matrix that lies there row by row.
+#[derive(Clone, Copy)]
+struct Lies { matrix: Option<Mat>, apart: u32 }
+impl Lies {
+    const PLAIN: Lies = Lies { matrix: None, apart: 4 };
+    fn of(matrix: Option<Mat>) -> Lies { Lies { matrix, apart: 4 } }
+}
+impl Mat {
+    /// How the columns lie, and the bytes from one to the next.
+    fn column(self) -> (Lies, u32) { if self.rows { (Lies { matrix: None, apart: self.stride }, 4) } else { (Lies::PLAIN, self.stride) } }
 }
 
 enum Def {
@@ -230,7 +245,7 @@ impl<'a> Checker<'a> {
         let ty = match i.op {
             // Names, lines, the text a shader was made from; and what was gone through already.
             0 | 2..=8 | 15 | 16 | 71 | 72 | 317 | 330 | 331 | 332 => return Ok(()),
-            17 => return match i.at(0)? { 0 | 1 | 50 | 51 | 55 | 56 => Ok(()), _ => Err(i.no()) },
+            17 => return match i.at(0)? { 0 | 1 | 50 | 51 | 55 | 56 | 4427 => Ok(()), _ => Err(i.no()) },
             // An extension only matters by what it allows, which is refused where it is used.
             10 => return Ok(()),
             11 => {
@@ -380,40 +395,59 @@ impl<'a> Checker<'a> {
     }
 
     /// Where each word of a `ty` is in a buffer, from `at` on.
-    fn layout(&self, i: Ins, ty: u32, at: u32, columns: Option<u32>, out: &mut Vec<u32>) -> Res {
+    fn layout(&self, i: Ins, ty: u32, at: u32, lies: Lies, out: &mut Vec<u32>) -> Res {
         let step = |k: u32, stride: u32| k.checked_mul(stride).and_then(|o| o.checked_add(at)).ok_or(Error::Limit);
         match self.ty(ty).ok_or(i.bad())? {
             Ty::Int { .. } | Ty::Float => { i.wants(at.is_multiple_of(4))?; out.push(at); }
-            Ty::Vec { of, n } => { for k in 0..*n { self.layout(i, *of, step(k, 4)?, None, out)?; } }
-            Ty::Mat { of, n } => { let stride = columns.ok_or(i.bad())?; for k in 0..*n { self.layout(i, *of, step(k, stride)?, None, out)?; } }
-            Ty::Array { of, n } => { let stride = self.stride(i, ty)?; for k in 0..*n { self.layout(i, *of, step(k, stride)?, columns, out)?; } }
+            Ty::Vec { of, n } => { for k in 0..*n { self.layout(i, *of, step(k, lies.apart)?, Lies::PLAIN, out)?; } }
+            Ty::Mat { of, n } => { let (lies, stride) = lies.matrix.ok_or(i.bad())?.column(); for k in 0..*n { self.layout(i, *of, step(k, stride)?, lies, out)?; } }
+            Ty::Array { of, n } => { let stride = self.stride(i, ty)?; for k in 0..*n { self.layout(i, *of, step(k, stride)?, lies, out)?; } }
             Ty::Struct(m) => for (k, &m) in m.iter().enumerate() {
-                let (offset, columns) = self.member(i, ty, k as u32)?;
-                self.layout(i, m, at.checked_add(offset).ok_or(Error::Limit)?, columns, out)?;
+                let (offset, matrix) = self.member(i, ty, k as u32)?;
+                self.layout(i, m, at.checked_add(offset).ok_or(Error::Limit)?, Lies::of(matrix), out)?;
             },
             _ => return Err(i.bad()),
         }
         Ok(())
     }
     fn stride(&self, i: Ins, array: u32) -> Res<u32> { self.deco(array, WHOLE).stride.filter(|&s| s > 0 && s.is_multiple_of(4)).ok_or(i.bad()) }
-    fn member(&self, i: Ins, ty: u32, k: u32) -> Res<(u32, Option<u32>)> {
+    /// Where a member of a structure begins, and how the matrices in it lie.
+    fn member(&self, i: Ins, ty: u32, k: u32) -> Res<(u32, Option<Mat>)> {
         let d = self.deco(ty, k);
-        if d.row_major { return Err(i.no()); }
-        Ok((d.offset.filter(|o| o.is_multiple_of(4)).ok_or(i.bad())?, d.columns.filter(|c| c.is_multiple_of(4))))
+        let matrix = d.columns.filter(|&c| c > 0 && c.is_multiple_of(4)).map(|stride| Mat { stride, rows: d.row_major });
+        Ok((d.offset.filter(|o| o.is_multiple_of(4)).ok_or(i.bad())?, matrix))
     }
-    /// The bytes a `ty` takes in a buffer, but for an open array at the end.
-    fn span(&self, i: Ins, ty: u32, columns: Option<u32>) -> Res<u32> {
+    /// The bytes a `ty` takes in a buffer, but for an open array at the end. Nothing in it may lie on something else: what a device makes of that is
+    /// not defined.
+    fn span(&self, i: Ins, ty: u32, matrix: Option<Mat>) -> Res<u32> {
         self.spend(1)?;
-        let many = |n: u32, stride: u32, last: u32| (n - 1).checked_mul(stride).and_then(|b| b.checked_add(last)).ok_or(Error::Limit);
+        let many = |n: u32, stride: u32, each: u32| {
+            if n > 1 && stride < each { return Err(i.bad()); }
+            (n - 1).checked_mul(stride).and_then(|b| b.checked_add(each)).ok_or(Error::Limit)
+        };
         Ok(match self.ty(ty).ok_or(i.bad())? {
             Ty::Int { .. } | Ty::Float => 4,
             Ty::Vec { n, .. } => 4 * n,
-            Ty::Mat { of, n } => many(*n, columns.ok_or(i.bad())?, 4 * self.size(*of))?,
-            Ty::Array { of, n } => many(*n, self.stride(i, ty)?, self.span(i, *of, columns)?)?,
-            Ty::Open { of } => { self.stride(i, ty)?; self.span(i, *of, columns)?; 0 }
+            Ty::Mat { of, n } => {
+                let (m, high) = (matrix.ok_or(i.bad())?, self.size(*of));
+                if m.rows { many(high, m.stride, 4 * n)? } else { many(*n, m.stride, 4 * high)? }
+            }
+            Ty::Array { of, n } => many(*n, self.stride(i, ty)?, self.span(i, *of, matrix)?)?,
+            Ty::Open { of } => { many(2, self.stride(i, ty)?, self.span(i, *of, matrix)?)?; 0 }
             Ty::Struct(m) => {
-                let mut end = 0;
-                for (k, &m) in m.iter().enumerate() { let (o, c) = self.member(i, ty, k as u32)?; end = end.max(o.checked_add(self.span(i, m, c)?).ok_or(Error::Limit)?); }
+                // Where a member begins and ends. (An open array ends nowhere: nothing may come after it.)
+                let place = |k: usize| -> Res<(u32, u32)> { let (o, lies) = self.member(i, ty, k as u32)?; Ok((o, o.checked_add(self.span(i, m[k], lies)?).ok_or(Error::Limit)?)) };
+                let taken = |k: usize, (o, e): (u32, u32)| (o, if matches!(self.ty(m[k]), Some(Ty::Open { .. })) { u32::MAX } else { e });
+                let (mut end, mut last, mut order) = (0, 0, true);
+                for k in 0..m.len() { let p = place(k)?; order &= p.0 >= last; (last, end) = (taken(k, p).1, end.max(p.1)); }
+                // (Nearly always they lie there in their order.)
+                if !order {
+                    let mut all = Vec::new();
+                    all.try_reserve(m.len()).map_err(|_| Error::Allocation)?;
+                    for k in 0..m.len() { all.push(taken(k, place(k)?)); }
+                    all.sort_unstable();
+                    if all.windows(2).any(|w| w[1].0 < w[0].1) { return Err(i.bad()); }
+                }
                 end
             }
             _ => return Err(i.bad()),
@@ -521,7 +555,7 @@ impl<'a> Checker<'a> {
         let v = self.vars[n];
         let own = ins(self.words, v.word).0;
         let d = self.deco(id, WHOLE);
-        let ptr = |place, at, known, read, write| Ptr { class: v.class, to: v.to, place, at, known: Some(known), columns: None, read, write };
+        let ptr = |place, at, known, read, write| Ptr { class: v.class, to: v.to, place, at, known: Some(known), lies: Lies::PLAIN, read, write };
         let words = self.size(v.to);
         let made = match v.class {
             Class::Input | Class::Output => {
@@ -641,6 +675,8 @@ impl<'a> Checker<'a> {
             (Stage::Vertex, false, 3 | 4) => return Ok(()),
             (Stage::Vertex, true, 42) => (B::VertexIndex, (Kind::Int, 1)),
             (Stage::Vertex, true, 43) => (B::InstanceIndex, (Kind::Int, 1)),
+            (Stage::Vertex, true, 4424) => (B::BaseVertex, (Kind::Int, 1)),
+            (Stage::Vertex, true, 4425) => (B::BaseInstance, (Kind::Int, 1)),
             (Stage::Fragment, true, 15) => (B::FragCoord, (Kind::Float, 4)),
             (Stage::Fragment, true, 17) => (B::FrontFacing, (Kind::Bool, 1)),
             (Stage::Fragment, false, 22) => (B::FragDepth, (Kind::Float, 1)),
@@ -773,7 +809,7 @@ impl<'a> Checker<'a> {
         for (k, &(ty, id)) in self.funs[f].takes.clone().iter().enumerate() {
             let (i, at) = (ins(self.words, self.funs[f].word).0, self.funs[f].regs[k]);
             let def = match self.ty(ty) {
-                Some(&Ty::Ptr { class, to }) => Def::Ptr { ptr: Ptr { class, to, place: Place::Regs, at, known: None, columns: None, read: true, write: true }, block: base },
+                Some(&Ty::Ptr { class, to }) => Def::Ptr { ptr: Ptr { class, to, place: Place::Regs, at, known: None, lies: Lies::PLAIN, read: true, write: true }, block: base },
                 _ => Def::Value { ty, at, block: base, known: false },
             };
             *self.new_id(i, id)? = def;
@@ -1005,7 +1041,7 @@ impl<'a> Checker<'a> {
                     None => Step::Zero { to: at, n },
                     Some(&v) => { let (have, from) = self.value(i, v)?; i.wants(have == to)?; Step::Copy { to: at, from, n } }
                 })?;
-                let ptr = Ptr { class: Class::Function, to, place: Place::Regs, at: self.word(at)?, known: Some(at), columns: None, read: true, write: true };
+                let ptr = Ptr { class: Class::Function, to, place: Place::Regs, at: self.word(at)?, known: Some(at), lies: Lies::PLAIN, read: true, write: true };
                 let block = self.now();
                 *self.new_id(i, i.at(1)?)? = Def::Ptr { ptr, block };
                 Ok(())
@@ -1292,7 +1328,7 @@ impl<'a> Checker<'a> {
         if p.place == Place::Mem(Space::Shared) { return Ok(NONE); }
         if self.size(p.to) > MAX_VALUE { return Err(Error::Limit); }
         let mut map = Vec::new();
-        self.layout(i, p.to, 0, p.columns, &mut map)?;
+        self.layout(i, p.to, 0, p.lies, &mut map)?;
         if map.iter().enumerate().all(|(k, &o)| o == 4 * k as u32) { return Ok(NONE); }
         self.map(&map)
     }
@@ -1334,12 +1370,12 @@ impl<'a> Checker<'a> {
                 Ty::Struct(m) => {
                     let k = known.ok_or(i.bad())?;
                     let to = *m.get(k as usize).ok_or(i.bad())?;
-                    let off = if buffer { let (o, c) = self.member(i, p.to, k)?; p.columns = c; o } else { unit * self.part(p.to, k).ok_or(i.bad())?.1 };
+                    let off = if buffer { let (o, m) = self.member(i, p.to, k)?; p.lies = Lies::of(m); o } else { unit * self.part(p.to, k).ok_or(i.bad())?.1 };
                     (p.to, add) = (to, add.checked_add(off).ok_or(Error::Limit)?);
                     continue;
                 }
-                &Ty::Vec { of, n } => (of, n, unit),
-                &Ty::Mat { of, n } => (of, n, if buffer { p.columns.take().ok_or(i.bad())? } else { unit * self.size(of) }),
+                &Ty::Vec { of, n } => (of, n, if buffer { core::mem::replace(&mut p.lies, Lies::PLAIN).apart } else { unit }),
+                &Ty::Mat { of, n } => (of, n, if buffer { let (lies, stride) = p.lies.matrix.ok_or(i.bad())?.column(); p.lies = lies; stride } else { unit * self.size(of) }),
                 &Ty::Array { of, n } => (of, n, if buffer { self.stride(i, p.to)? } else { unit * self.size(of) }),
                 &Ty::Open { of } => (of, u32::MAX, self.stride(i, p.to)?),
                 _ => return Err(i.bad()),

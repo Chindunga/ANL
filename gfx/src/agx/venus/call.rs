@@ -80,6 +80,7 @@ mod kind {
     pub const BEGIN: i32 = 42;
     pub const MEMORY_BARRIER: i32 = 46;
     pub const VULKAN_1_3: i32 = 53;
+    pub const DRAW_PLACES: i32 = 1_000_063_000;
     pub const EXTERNAL_BUFFER_INFO: i32 = 1_000_071_002;
     pub const EXTERNAL_BUFFER: i32 = 1_000_071_003;
     pub const SHAREABLE_BUFFER: i32 = 1_000_072_000;
@@ -310,18 +311,24 @@ pub const FRAGMENT_STORAGE: u32 = 26;
 pub const EACH_ITS_OWN: u32 = 3;
 pub const READ_ANY_FORMAT: u32 = 31;
 pub const WRITE_ANY_FORMAT: u32 = 32;
+/// Vertex shaders may ask for the first vertex and copy of their draw. (Not one of `VkPhysicalDeviceFeatures`: see [`draw_places`].)
+pub const DRAW_PLACES: u32 = 63;
 /// A device with one queue and these features (a bit for each). `robustBufferAccess`, which every device has, is always among
 /// them: a shader that reads or writes past a buffer reaches nothing of anyone else's. With Vulkan 1.3 (`newest`) the same
 /// holds for images, and a fragment shader may take less than the vertex shader gives.
 pub fn create_device(s: &mut Stream, d: PhysicalDevice, family: u32, features: u64, newest: bool, id: Device) {
     create(s, CREATE_DEVICE, d.0, id.0, |s| {
         s.i32(kind::DEVICE);
+        // (What follows a structure stands before its own members.)
+        let places = features >> DRAW_PLACES & 1 != 0;
+        if places { s.some(); s.i32(kind::DRAW_PLACES); }
         if newest {
             s.some();
             s.plain(kind::VULKAN_1_3);
             // robustImageAccess is the first of fifteen, maintenance4 the last.
             for f in 0..15 { s.u32((f == 0 || f == 14) as u32); }
         } else { s.none(); }
+        if places { s.u32(1); }
         s.u32(0);
         s.list(&[()], |s, _| { s.plain(kind::DEVICE_QUEUE); s.u32(0); s.u32(family); s.list(&[1.0], |s, p| s.f32(*p)) });
         for _ in 0..2 { s.u32(0); s.none(); }

@@ -154,7 +154,7 @@ impl Adapter {
         let sizes = draw::HOLDS.iter().zip(&self.image_ways[0]).filter(|(h, _)| matches!(h, draw::Holds::Color(_))).filter_map(|(_, w)| w.map(|w| w.1)).min().unwrap_or(u32::MAX);
         Abilities {
             spirv: (1, self.newest_spirv()), marks: self.marks, vertex_writes: has(call::VERTEX_STORAGE), fragment_writes: has(call::FRAGMENT_STORAGE),
-            unnamed_reads: has(call::READ_ANY_FORMAT), unnamed_writes: has(call::WRITE_ANY_FORMAT), some_images: has(call::EACH_ITS_OWN),
+            unnamed_reads: has(call::READ_ANY_FORMAT), unnamed_writes: has(call::WRITE_ANY_FORMAT), some_images: has(call::EACH_ITS_OWN), draw_places: has(call::DRAW_PLACES),
             side: [p.image, p.frame[0], p.frame[1], p.viewport[0], p.viewport[1]].into_iter().min().unwrap_or(0), sizes,
             uniform_bytes: whole(p.uniform_range), storage_bytes: whole(p.storage_range), push_bytes: p.push_bytes,
             groups: p.groups, group: p.group_size, group_invocations: p.group_invocations, group_bytes: p.shared_bytes,
@@ -240,8 +240,10 @@ impl<H: Host> Device<H> {
                     }
                 }
             }
+            let places = ask(&mut host, &mut s, Until::Called, |s| call::draw_places(s, d), call::draw_places_answer)?;
+            let features = features & FEATURES | u64::from(places) << call::DRAW_PLACES;
             let rank = match properties.kind { 2 => 4, 1 => 3, 3 => 2, 4 => 1, _ => 0 };
-            let a = Adapter { properties, memories, family: family as u32, draws, marks, features: features & FEATURES, way, image_ways: ways, version };
+            let a = Adapter { properties, memories, family: family as u32, draws, marks, features, way, image_ways: ways, version };
             // (Less than Vulkan demands: something is wrong with it, or with what it says.)
             if a.abilities().covers(&Abilities::BASE) && best.as_ref().is_none_or(|b| rank > b.0) { best = Some((rank, d, a)); }
         }
@@ -376,8 +378,8 @@ impl<H: Host> Device<H> {
     fn takes(&self, module: &Module, shader: &Shader) -> Result<(), Error> {
         if module.version() > (1, self.adapter.newest_spirv()) { return Err(Error::Unsupported); }
         let has = |f: u32| self.adapter.features >> f & 1 != 0;
-        // Capabilities StorageImageReadWithoutFormat and StorageImageWriteWithoutFormat.
-        if module.needs(55) && !has(call::READ_ANY_FORMAT) || module.needs(56) && !has(call::WRITE_ANY_FORMAT) { return Err(Error::Unsupported); }
+        // Capabilities StorageImageReadWithoutFormat, StorageImageWriteWithoutFormat and DrawParameters.
+        if module.needs(55) && !has(call::READ_ANY_FORMAT) || module.needs(56) && !has(call::WRITE_ANY_FORMAT) || module.needs(4427) && !has(call::DRAW_PLACES) { return Err(Error::Unsupported); }
         let stores = shader.bindings().iter().any(|b| matches!(b.resource, Resource::Storage { .. } | Resource::Image { .. }));
         let may = match shader.stage() { Stage::Vertex => has(call::VERTEX_STORAGE), Stage::Fragment => has(call::FRAGMENT_STORAGE), _ => true };
         if stores && !may { return Err(Error::Unsupported); }

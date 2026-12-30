@@ -150,7 +150,8 @@ int main(int argc, char **argv) try {
     require(qi.queueFamilyIndex < families, "No queue");
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     f13.dynamicRendering = VK_TRUE;
-    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13, {}};
+    VkPhysicalDeviceShaderDrawParametersFeatures places{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES, &f13, VK_TRUE};
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &places, {}};
     f2.features.fragmentStoresAndAtomics = VK_TRUE;
     f2.features.independentBlend = VK_TRUE;
     f2.features.shaderStorageImageReadWithoutFormat = f2.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
@@ -181,7 +182,7 @@ int main(int argc, char **argv) try {
     vector<Buffer> vertices;
     Buffer indices{};
     VkIndexType index_type = VK_INDEX_TYPE_UINT32;
-    uint32_t count = 0, copies = 1, first = 0, topology = 0, cull = 0, front = 0, blend = 0;
+    uint32_t count = 0, copies = 1, first = 0, first_copy = 0, topology = 0, cull = 0, front = 0, blend = 0;
     uint32_t marks = 0, samples = 1;
     VkStencilOpState faces[2]{};
     int32_t base = 0, compare = -1, depth_write = 0;
@@ -288,7 +289,7 @@ int main(int argc, char **argv) try {
             auto bytes = file(name);
             index_type = bits == 16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
             indices = make_buffer(bytes.size(), VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &bytes);
-        } else if (what == "draw") in >> count >> copies >> first >> base;
+        } else if (what == "draw") in >> count >> copies >> first >> base >> first_copy;
         else if (what == "state") in >> topology >> cull >> front >> compare >> depth_write >> blend;
         else if (what == "stencil") {
             uint32_t mark, read, write;
@@ -483,8 +484,8 @@ int main(int argc, char **argv) try {
         vkCmdBeginRendering(c, &rn);
         vkCmdBindPipeline(c, point, pipeline);
         for (uint32_t k = 0; k < vertices.size(); k++) { VkDeviceSize zero = 0; vkCmdBindVertexBuffers(c, k, 1, &vertices[k].buffer, &zero); }
-        if (indices.buffer) { vkCmdBindIndexBuffer(c, indices.buffer, 0, index_type); vkCmdDrawIndexed(c, count, copies, first, base, 0); }
-        else vkCmdDraw(c, count, copies, first, 0);
+        if (indices.buffer) { vkCmdBindIndexBuffer(c, indices.buffer, 0, index_type); vkCmdDrawIndexed(c, count, copies, first, base, first_copy); }
+        else vkCmdDraw(c, count, copies, first, first_copy);
         vkCmdEndRendering(c);
         to_layout(c, color, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         to_layout(c, depth, both, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);

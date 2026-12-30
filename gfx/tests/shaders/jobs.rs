@@ -16,14 +16,14 @@ pub enum Res {
 pub struct Vertices { pub stride: u32, pub per_copy: bool, pub attributes: Vec<(u32, u32, VertexFormat)>, pub data: Vec<u8> }
 pub struct Picture {
     pub shaders: [&'static str; 2], pub size: (u32, u32), pub clear: [f32; 4], pub depth: Option<Depth>, /** With the mark of the draw, and the marks at first. */ pub stencil: Option<(Stencil, u8, u8)>, pub vertices: Vec<Vertices>, pub indices: Option<(IndexFormat, Vec<u8>)>,
-    pub count: u32, pub copies: u32, pub first: u32, pub base: i32, pub topology: Topology, pub cull: Cull, pub front: Front, pub blend: ColorBlend, pub space: ColorSpace,
+    pub count: u32, pub copies: u32, pub first: u32, pub base: i32, pub first_copy: u32, pub topology: Topology, pub cull: Cull, pub front: Front, pub blend: ColorBlend, pub space: ColorSpace,
     pub viewport: Option<Viewport>, pub scissor: Option<(u32, u32, u32, u32)>, pub samples: Samples, pub format: Format,
     /// The images beside the first, and what they are cleared to.
     pub others: Vec<(Format, ColorSpace, [f32; 4])>,
 }
 impl Default for Picture {
     fn default() -> Self {
-        Self { shaders: ["world.vert", "world.frag"], size: (96, 72), clear: [0.0, 0.0, 0.0, 1.0], depth: None, stencil: None, vertices: Vec::new(), indices: None, count: 0, copies: 1, first: 0, base: 0, topology: Topology::Triangles,
+        Self { shaders: ["world.vert", "world.frag"], size: (96, 72), clear: [0.0, 0.0, 0.0, 1.0], depth: None, stencil: None, vertices: Vec::new(), indices: None, count: 0, copies: 1, first: 0, base: 0, first_copy: 0, topology: Topology::Triangles,
             cull: Cull::None, front: Front::CounterClockwise, blend: ColorBlend::Replace, space: ColorSpace::Encoded, viewport: None, scissor: None, samples: Samples::One, format: Format::Rgba8, others: Vec::new() }
     }
 }
@@ -40,7 +40,7 @@ pub fn words(v: &[u32]) -> Vec<u8> { bytes(v.iter().copied(), u32::to_le_bytes) 
 
 pub fn spirv(name: &str) -> &'static [u8] {
     macro_rules! all { ($($n:literal)*) => { match name { $($n => include_bytes!(concat!("../../shaders/", $n, ".spv")), concat!($n, ".o") => include_bytes!(concat!("../../shaders/", $n, ".o.spv")),)* _ => panic!("no {name}") } } }
-    all!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "world.vert" "world.frag" "plain.vert" "plain.frag" "marks.frag" "show.frag" "slopes.frag" "edges.frag" "levels.frag" "split.frag" "bright.frag" "halves.comp" "pair.frag" "fitting.frag" "counts.comp")
+    all!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "world.vert" "world.frag" "plain.vert" "plain.frag" "marks.frag" "show.frag" "slopes.frag" "edges.frag" "levels.frag" "split.frag" "bright.frag" "halves.comp" "pair.frag" "fitting.frag" "counts.comp" "rows.comp" "places.vert" "places.frag" "blur.comp" "lit.vert" "lit.frag")
 }
 pub fn shader(name: &str, stage: Stage) -> Arc<Shader> {
     let m = Module::parse(spirv(name)).unwrap();
@@ -138,7 +138,7 @@ impl Job {
                     for (location, offset, f) in &v.attributes { writeln!(t, "attribute {location} {k} {} {offset}", vulkan(*f)).unwrap(); }
                 }
                 if let Some((f, data)) = &p.indices { writeln!(t, "indices {} {n}.indices", if *f == IndexFormat::U16 { 16 } else { 32 }).unwrap(); files.push((format!("{n}.indices"), data.clone())); }
-                writeln!(t, "draw {} {} {} {}", p.count, p.copies, p.first, p.base).unwrap();
+                writeln!(t, "draw {} {} {} {} {}", p.count, p.copies, p.first, p.base, p.first_copy).unwrap();
                 let how = |c| match c { Compare::Never => 0, Compare::Less => 1, Compare::Equal => 2, Compare::LessEqual => 3, Compare::Greater => 4, Compare::NotEqual => 5, Compare::GreaterEqual => 6, Compare::Always => 7 };
                 let compare = p.depth.map_or(-1, |d| how(d.compare));
                 if let Some((s, mark, first)) = &p.stencil {
@@ -199,7 +199,7 @@ impl Job {
                 let vertex_buffers = p.vertices.iter().map(|v| (buffer(Usage::VERTEX, &v.data), 0)).collect();
                 let indices = p.indices.as_ref().map(|(f, data)| (buffer(Usage::INDEX, data), 0, *f));
                 let d = Draw {
-                    groups: groups(&layout, &buffers), pipeline: Arc::new(RenderPipeline::new(layout, vs, fs, how).unwrap()), push: self.push.clone(), vertex_buffers, indices, range: p.first..p.first + p.count, copies: 0..p.copies, base_vertex: p.base,
+                    groups: groups(&layout, &buffers), pipeline: Arc::new(RenderPipeline::new(layout, vs, fs, how).unwrap()), push: self.push.clone(), vertex_buffers, indices, range: p.first..p.first + p.count, copies: p.first_copy..p.first_copy + p.copies, base_vertex: p.base,
                     viewport: p.viewport.unwrap_or(Viewport::whole(p.size.0, p.size.1)), scissor: p.scissor.map(|s| Area::new(s.0 as usize, s.1 as usize, s.2 as usize, s.3 as usize).unwrap()), mark: p.stencil.map_or(0, |s| s.1),
                 };
                 let mut on = |format| {
@@ -443,5 +443,40 @@ pub fn all() -> Vec<Job> {
         Res::Image { at: (0, 2), size: (17, 13), format: Format::Rgba8, data: vec![0; 17 * 13 * 4] },
         Res::Buffer { at: (0, 3), uniform: false, data: vec![0; 17 * 13 * 16] },
     ] });
+    // Matrices that lie row by row.
+    let block: Vec<f32> = (0..112).map(|_| (r.float(4.0) * 16.0).round() / 16.0).collect();
+    jobs.push(Job { name: "rows", push: vec![], res: vec![Res::Buffer { at: (0, 0), uniform: true, data: floats(&block) }, write(32 + 8 * 96)], work: Work::Compute("rows.comp", [2, 1, 1]), near: Near::Float(3.0e-6) });
+    // Where a draw begins, without and with a list of corners.
+    let places = |name, change: fn(&mut Picture)| {
+        let mut p = Picture { shaders: ["places.vert", "places.frag"], size: (72, 56), first: 6, count: 9, copies: 2, first_copy: 5, ..Picture::default() };
+        change(&mut p);
+        Job { name, push: words(&[72, 56]), near: Near::Exact, work: Work::Draw(Box::new(p)), res: vec![] }
+    };
+    jobs.push(places("places", |_| {}));
+    jobs.push(places("places_listed", |p| (p.first, p.base, p.indices) = (3, 40, Some((IndexFormat::U16, bytes((0..12u16).map(|i| i.saturating_sub(3)), u16::to_le_bytes))))));
+    // Written in Slang (*.slang): a function that takes any kind of weight, by each of the two; and a thing that is lit, with its copies numbered
+    // from the first of the draw. (They do not touch: it would be chance whose side is seen where two lie in one plane.)
+    for (name, bell) in [("blur", 1), ("tent", 0)] {
+        jobs.push(Job { name, push: words(&[3, bell]), near: Near::Pixels(1, 4), work: Work::Compute("blur.comp", [3, 2, 1]), res: vec![
+            Res::Texture { at: (0, 0), size: (21, 13), format: Format::Rgba8, data: texture(21, 13, &mut r), space: ColorSpace::Encoded, sampler: None },
+            Res::Image { at: (0, 1), size: (21, 13), format: Format::Rgba8, data: vec![0; 21 * 13 * 4] },
+            Res::Buffer { at: (0, 2), uniform: false, data: vec![0; 16] },
+        ] });
+    }
+    for (name, which, space) in [("lit", 1u32, ColorSpace::Encoded), ("lit_slopes", 2, ColorSpace::Srgb)] {
+        let mut j = world(name, &mut r, [0.0; 4], view(0.5, 0.6, 0.5, 7.0), 0.0, space, |p| {
+            (p.shaders, p.copies, p.first_copy) = (["lit.vert", "lit.frag"], 3, 5);
+            p.vertices.truncate(1);
+            p.vertices[0].attributes = vec![(0, 0, VertexFormat::Float(3)), (1, 12, VertexFormat::Float(3)), (2, 24, VertexFormat::Unorm16x2)];
+        });
+        // (`mul(turn, v)` with the numbers of a matrix as they always lie here: Slang says of them that they are row by row, of its own matrix.)
+        let all = [&view(0.5, 0.6, 0.5, 7.0)[..], &[0.48, 0.6, 0.64, 0.7, -0.6, 0.0, 0.8, 0.5], &[1.0, 0.9, 0.8, 1.0]].concat();
+        j.push = [words(&[which]), floats(&[2.2])].concat();
+        j.res[0] = Res::Buffer { at: (0, 0), uniform: true, data: floats(&all) };
+        let Res::Texture { at, data, .. } = &mut j.res[1] else { unreachable!() };
+        *at = (0, 1);
+        data.iter_mut().skip(3).step_by(4).for_each(|a| *a |= 0xC0);
+        jobs.push(j);
+    }
     jobs
 }

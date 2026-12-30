@@ -20,6 +20,8 @@ pub struct Abilities {
     pub unnamed_writes: bool,
     /// A shader for pixels may give colours for some images of a pass and none for the others.
     pub some_images: bool,
+    /// A shader for corners may ask for the first corner and the first copy of its draw. (`SV_InstanceID` and `SV_VertexID` in Slang do.)
+    pub draw_places: bool,
     /// Pixels along a side of an image, and in how many sizes a texture can be.
     pub side: u32,
     pub sizes: u32,
@@ -55,12 +57,13 @@ const FRAGMENT_WRITES: u32 = 4;
 const UNNAMED_READS: u32 = 8;
 const UNNAMED_WRITES: u32 = 16;
 const SOME_IMAGES: u32 = 32;
+const DRAW_PLACES: u32 = 64;
 
 impl Abilities {
     /// What every place can do: a program that asks for no more than this runs everywhere. (A Vulkan device that can do less is not used; most
     /// of it is what Vulkan itself demands.)
     pub const BASE: Abilities = Abilities {
-        profile: 1, spirv: (1, 3), marks: false, vertex_writes: false, fragment_writes: false, unnamed_reads: false, unnamed_writes: false, some_images: false,
+        profile: 1, spirv: (1, 3), marks: false, vertex_writes: false, fragment_writes: false, unnamed_reads: false, unnamed_writes: false, some_images: false, draw_places: false,
         side: 4096, sizes: 1, targets: 4, uniform_bytes: 16 << 10, storage_bytes: 1 << 20, push_bytes: 128,
         groups: [MAX_GROUPS; 3], group: [128, 128, 64], group_invocations: 128, group_bytes: 16 << 10,
         sets: 4, uniforms: 12, storages: 4, images: 4, textures: 16, samplers: 16,
@@ -71,7 +74,7 @@ impl Abilities {
         let bytes = if bytes > (u32::MAX & !3) as u64 { u32::MAX & !3 } else { bytes as u32 & !3 };
         const MOST: u32 = MAX_BINDINGS as u32;
         Abilities {
-            profile: 1, spirv: (1, 6), marks: true, vertex_writes: true, fragment_writes: true, unnamed_reads: true, unnamed_writes: true, some_images: true,
+            profile: 1, spirv: (1, 6), marks: true, vertex_writes: true, fragment_writes: true, unnamed_reads: true, unnamed_writes: true, some_images: true, draw_places: true,
             side: MAX_SIDE, sizes: MAX_SIDE.ilog2() + 1, targets: MAX_TARGETS as u32, uniform_bytes: bytes, storage_bytes: bytes, push_bytes: MAX_PUSH,
             groups: [MAX_GROUPS; 3], group: [MAX_GROUP; 3], group_invocations: MAX_GROUP, group_bytes: MAX_SHARED,
             sets: MAX_SETS, uniforms: MOST, storages: MOST, images: MOST, textures: MOST, samplers: MOST,
@@ -90,7 +93,7 @@ impl Abilities {
 
     /// Written down between a program and its worker. (More words come at the end, if there are to be more.)
     pub fn words(&self) -> [u32; WORDS] {
-        let yes = [(self.marks, MARKS), (self.vertex_writes, VERTEX_WRITES), (self.fragment_writes, FRAGMENT_WRITES), (self.unnamed_reads, UNNAMED_READS), (self.unnamed_writes, UNNAMED_WRITES), (self.some_images, SOME_IMAGES)];
+        let yes = [(self.marks, MARKS), (self.vertex_writes, VERTEX_WRITES), (self.fragment_writes, FRAGMENT_WRITES), (self.unnamed_reads, UNNAMED_READS), (self.unnamed_writes, UNNAMED_WRITES), (self.some_images, SOME_IMAGES), (self.draw_places, DRAW_PLACES)];
         [self.profile, u32::from(self.spirv.0) << 8 | u32::from(self.spirv.1), yes.iter().map(|y| u32::from(y.0) * y.1).sum(),
             self.side, self.sizes, self.targets, self.uniform_bytes, self.storage_bytes, self.push_bytes,
             self.groups[0], self.groups[1], self.groups[2], self.group[0], self.group[1], self.group[2], self.group_invocations, self.group_bytes,
@@ -102,7 +105,7 @@ impl Abilities {
         let is = |y: u32| w[AT_YES] & y != 0;
         Some(Abilities {
             profile: w[0], spirv: ((w[1] >> 8) as u8, w[1] as u8), marks: is(MARKS), vertex_writes: is(VERTEX_WRITES), fragment_writes: is(FRAGMENT_WRITES),
-            unnamed_reads: is(UNNAMED_READS), unnamed_writes: is(UNNAMED_WRITES), some_images: is(SOME_IMAGES),
+            unnamed_reads: is(UNNAMED_READS), unnamed_writes: is(UNNAMED_WRITES), some_images: is(SOME_IMAGES), draw_places: is(DRAW_PLACES),
             side: w[3], sizes: w[4], targets: w[5], uniform_bytes: w[6], storage_bytes: w[7], push_bytes: w[8],
             groups: [w[9], w[10], w[11]], group: [w[12], w[13], w[14]], group_invocations: w[15], group_bytes: w[16],
             sets: w[17], uniforms: w[18], storages: w[19], images: w[20], textures: w[21], samplers: w[22], attributes: w[23], vertex_buffers: w[24], between: w[25], fragment_gives: w[26],

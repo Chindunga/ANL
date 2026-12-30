@@ -106,3 +106,23 @@ fn a_lying_device_does_no_harm() {
     }
     assert!(fine > 100 && not > 100, "{fine} went well, {not} did not");
 }
+
+/// A device that does not tell shaders where a draw begins: programs learn that, and such a shader is refused before the device hears of it.
+#[test]
+fn a_device_that_does_not_say_where_a_draw_begins() {
+    let there = |p: Parrot| {
+        let mut w = Worker::on_device(Device::open(Parrot { most: limits().bytes, ..p }, limits()).unwrap(), compute::Limits::default());
+        let said = w.abilities().draw_places;
+        let at = w.device().unwrap().host().at;
+        let r = w.render((jobs::spirv("places.vert"), "main"), (jobs::spirv("places.frag"), "main"), aurora_gfx::agx::pipeline::Drawing::new(aurora_gfx::agx::Format::Rgba8));
+        (said, r.err(), w.device().unwrap().host().at - at)
+    };
+    let (said, _, asked) = there(Parrot::default());
+    assert!(said && asked > 0);
+    // vkGetPhysicalDeviceFeatures2, its structure and the one that follows it: the answer is its last word before the plain features.
+    let (n, answer) = talk().into_iter().map(|t| t.1).enumerate().find(|(_, a)| a.starts_with(&147u32.to_le_bytes())).unwrap();
+    let mut answer = answer.to_vec();
+    assert_eq!(answer[36..40], [1, 0, 0, 0]);
+    answer[36] = 0;
+    assert_eq!(there(Parrot { spoil: Some((n, answer)), ..Parrot::default() }), (false, Some(compute::Error::Unsupported), 0));
+}

@@ -33,11 +33,14 @@ mod number {
     pub const CLEAR_DEPTH: u32 = 120;
     pub const BEGIN_PASS: u32 = 133;
     pub const END_PASS: u32 = 135;
+    pub const DEVICE_FEATURES_2: u32 = 147;
     pub const IMAGE_FORMAT_PROPERTIES: u32 = 150;
 }
 use number::*;
 
 mod kind {
+    pub const FEATURES_2: i32 = 1_000_059_000;
+    pub const DRAW_PLACES: i32 = super::super::kind::DRAW_PLACES;
     pub const IMAGE_FORMAT: i32 = 1_000_059_003;
     pub const IMAGE_FORMAT_INFO: i32 = 1_000_059_004;
     pub const EXTERNAL_IMAGE_INFO: i32 = 1_000_071_000;
@@ -102,6 +105,27 @@ pub fn features_answer(r: &mut Reply) -> Result<u64, Garbled> {
     let mut all = 0;
     for f in 0..FEATURES { if r.u32()? != 0 { all |= 1 << f; } }
     Ok(all)
+}
+
+/// Whether the device has `shaderDrawParameters` ([`DRAW_PLACES`]). It takes one with Vulkan 1.1.
+pub fn draw_places(s: &mut Stream, d: PhysicalDevice) {
+    call(s, DEVICE_FEATURES_2, ANSWER);
+    s.u64(d.0);
+    s.some();
+    s.i32(kind::FEATURES_2);
+    s.some();
+    s.plain(kind::DRAW_PLACES);
+}
+pub fn draw_places_answer(r: &mut Reply) -> Result<bool, Garbled> {
+    if r.u32()? != DEVICE_FEATURES_2 { return Err(Garbled); }
+    r.some()?;
+    if r.i32()? != kind::FEATURES_2 { return Err(Garbled); }
+    r.some()?;
+    if r.i32()? != kind::DRAW_PLACES { return Err(Garbled); }
+    r.exactly(0)?;
+    let there = r.u32()? != 0;
+    r.skip(FEATURES)?;
+    Ok(there)
 }
 
 /// What images of a format can be used for.

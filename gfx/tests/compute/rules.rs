@@ -68,6 +68,9 @@ fn abilities<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
         s.is("a buffer that is too long", w.buffer(u64::from(most) + 4, what), Err(Error::Limit));
     }
     match w.image(4, 4, Holds::DepthStencil) { Ok(i) => { w.drop(i)?; s.is("marks", a.marks, true) } Err(e) => s.is("no marks", (a.marks, e), (false, Error::Unsupported)) }
+    // A shader that asks where its draw begins.
+    let p = w.render((spirv("places.vert"), "main"), (spirv("places.frag"), "main"), Drawing::new(Format::Rgba8));
+    s.is("where a draw begins", p.map(|p| w.drop(p)), if a.draw_places { Ok(Ok(())) } else { Err(Error::Unsupported) });
     // A texture in as many sizes as it says, of every format.
     let long = 1u32 << (a.sizes - 1).min(11);
     for format in [Format::Rgba8, Format::Bgra8, Format::Rgba16F] {

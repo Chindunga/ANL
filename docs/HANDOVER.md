@@ -22,7 +22,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
-| (the commit with this line) | Switches that slide (claude) | GRAPHICS.md, "Switches that slide": `gfx/src/knobs.rs`; test `switches_slide` in `gfx/tests/motion.rs` |
+| (the commit with this line) | Shaders in Slang (claude) | AGX.md, "Shaders in Slang": `scripts/slang.py`, `tools/slang/slangc.cpp`, `gfx/shaders/*.slang`; `Lies`, `Mat` and `span` in `gfx/src/agx/shader/check.rs`, `draw_places` in `gfx/src/agx/venus/call/draw.rs`; jobs `rows`, `places*`, `blur`, `tent`, `lit*` |
+| `8e29561` | Switches that slide (claude) | GRAPHICS.md, "Switches that slide": `gfx/src/knobs.rs`; test `switches_slide` in `gfx/tests/motion.rs` |
 | `7d28c22` | What a graphics card can do (claude) | AGX.md, "Programs compute and draw on the GPU": `gfx/src/agx/abilities.rs`, `OF_ABILITIES` in `abi/gpuipc.rs`, `Queue::abilities` in SDK 1.25; tests in `gfx/tests/compute/rules.rs`, `gputest` |
 | `04645b1` | Panels come to their place (claude) | GRAPHICS.md, "Panels that come to their place": `Desktop::coming`, `Canvas::lift`; test `panels_come_to_their_place` |
 | `35ced57` | Windows on their way on a GPU layer (claude) | GRAPHICS.md, "Windows on a GPU layer": `abi/gpulayer.rs`, `How` in `gfx/src/desktop/motion.rs`, `Desktop::floating`, `video::layer`, `blend_part` in `virtio-gpu.rs`; tests in `gfx/tests/motion.rs` and `gpu-compose` |
