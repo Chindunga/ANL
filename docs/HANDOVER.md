@@ -22,13 +22,14 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
+| (the commit with this line) | Files sorted and as a list (claude) | GRAPHICS.md, "Working with files in Files". `gfx/src/filelist.rs`: orders, columns, dates; `aurora-preview list` draws it |
 | `e07acf3` | AGX and shell (GPT) | Checked SPIR-V framing, solid triangles, virtio fences and capset discovery, shelf counts, icons, motion |
 | `14b1ffc` | Media tests (GPT) | The clip with uneven frame times keeps all 18 samples and its 1.15 s with every FFmpeg |
 | `53bfb85` | AGX and Vulkan on the host (GPT) | Indexed draws, `agx::surface`, resize and import, the Vulkan reference renderer, its workflow and the CTS report reader |
 | `a1cf569` | Icons (claude) | `gfx/src/icons.rs`, `icons/sign.rs`; `cargo run -p aurora-preview signs` writes a sheet of all of them |
 | `266a31d`, `48f27d8` | Display driver, Vulkan (claude) | GRAPHICS.md, "stage 5": one wait for a frame, going on without 3D. AGX.md, "A Vulkan device behind messages (Venus)" |
 | `3b902ff`, `9858c1a` | Vulkan for programs (claude) | AGX.md, "Programs compute and draw on the GPU"; ADR 0015: `gpud`, `gpuport.rs`, `virtio-gpu/vulkan.rs`, `gputest`, suite `gpu-vulkan`; `aurora_sdk::gpu`, `apps/fractals` |
-| (the commit with this line) | High contrast, words that can be read (claude) | `gfx/src/surface.rs` draws panels, cards, buttons and rows for all looks: use it, not `fill_rrect` with a colour of your own. `gfx/tests/legible.rs` names every word that is too faint; `LOOK=contrast aurora-preview` draws the pictures |
+| `e333bd1` | High contrast, words that can be read (claude) | `gfx/src/surface.rs` draws panels, cards, buttons and rows for all looks: use it, not `fill_rrect` with a colour of your own. `gfx/tests/legible.rs` names every word that is too faint; `LOOK=contrast aurora-preview` draws the pictures |
 | `ac7ba6a` | Models (claude) | `apps/models`: `logic/` reads STL and OBJ (fuzz target `models`), `src/scene.rs` draws; suites `apps` and `gpu-vulkan`. `Queue::images` in SDK 1.25 |
 | `40215d1` | Programs draw (claude) | The same place: `venus/call/draw.rs`, `venus/device/draw.rs`, `compute/draw.rs`, `compute/wire.rs`, `gpuipc` 2, SDK 1.25 |
 | `655a981` | Shaders and pipelines (claude) | AGX.md, "Shaders and pipelines of a program's own" |
@@ -223,8 +224,7 @@ These files are touched by nearly every change. Agree who has them, and keep cha
 - `intl/src/words.rs`, `system.rs`, `menus.rs`: a row holds all five languages.
 - Numbers of interfaces: whoever changes a protocol in `abi/*ipc.rs` raises its `VERSION`, and `docs/IPC.md` and
   `docs/INTERFACES.md` with it. Two people who both take the next number will not see a conflict from git. As they stand: ABI
-  1.46, SDK 1.25, `deskipc` 30, `printipc` 7, `mediaipc` 5, `poweripc` 3, `pdfipc` 1, `gpuipc` 2. `sign_out` (method 78) was added to
-  `deskipc` 30 without a new number, so the next change should make it 31.
+  1.46, SDK 1.25, `deskipc` 31, `printipc` 7, `mediaipc` 5, `poweripc` 3, `pdfipc` 1, `gpuipc` 2.
 
 ## What to keep to
 

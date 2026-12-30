@@ -12,12 +12,12 @@ const BIN: &str = "/home/alice/Library/Trash";
 
 /// A small file system. Work on names with "big" in them goes on for some questions about it. Those with "system" in them are
 /// not the person's.
-struct Disk { all: BTreeMap<String, bool>, was: BTreeMap<String, String>, user: &'static str, late: Option<(FileDo, String, String)>, left: usize, stopped: bool, fails: &'static str, went: String, told_of: Vec<String>, reads: usize }
+struct Disk { all: BTreeMap<String, bool>, was: BTreeMap<String, String>, user: &'static str, late: Option<(FileDo, String, String)>, left: usize, stopped: bool, fails: &'static str, went: String, told_of: Vec<String>, reads: usize, /** Size and time of files that have one of their own. */ facts: BTreeMap<String, (u64, u64)>, kept: Vec<(String, String)> }
 impl Disk {
     fn new() -> Disk {
         let all = ["/", "/home", "/home/alice", "/home/alice/Documents", "/home/alice/Trip", "/home/alice/Trip/in", "/media", "/media/stick"].map(|d| (d.to_string(), true)).into_iter()
             .chain(["/home/alice/letter.txt", "/home/alice/big.bin", "/home/alice/Trip/a.txt"].map(|f| (f.to_string(), false))).collect();
-        Disk { all, was: BTreeMap::new(), user: "alice", late: None, left: 0, stopped: false, fails: "", went: String::new(), told_of: Vec::new(), reads: 0 }
+        Disk { all, was: BTreeMap::new(), user: "alice", late: None, left: 0, stopped: false, fails: "", went: String::new(), told_of: Vec::new(), reads: 0, facts: BTreeMap::new(), kept: Vec::new() }
     }
     fn has(&self, p: &str) -> bool { self.all.contains_key(p) }
     fn done(&mut self, what: FileDo, from: &str, to: &str) {
@@ -36,7 +36,10 @@ impl Provider for Disk {
     fn list(&mut self, at: &str) -> Result<Vec<Item>, String> {
         if !self.has(at) { return Err("not found".into()); }
         let base = format!("{}/", at.trim_end_matches('/'));
-        Ok(self.all.iter().filter_map(|(p, d)| p.strip_prefix(&base).filter(|n| !n.is_empty() && !n.contains('/')).map(|n| Item { name: n.into(), folder: *d, public: false, size: 10, encrypted: true, system: false })).collect())
+        Ok(self.all.iter().filter_map(|(p, d)| p.strip_prefix(&base).filter(|n| !n.is_empty() && !n.contains('/')).map(|n| {
+            let (size, changed) = self.facts.get(p).copied().unwrap_or((10, 0));
+            Item { name: n.into(), folder: *d, public: false, size, encrypted: true, system: false, changed }
+        })).collect())
     }
     fn read_text(&mut self, _: &str) -> Result<String, String> { Err("no".into()) }
     fn is_dir(&mut self, p: &str) -> Option<bool> { self.all.get(p).copied() }
@@ -82,6 +85,8 @@ impl Provider for Disk {
         self.done(w, &a, &b);
         Ok(None)
     }
+    fn keep(&mut self, k: &str, v: &str) -> Result<(), String> { self.kept.push((k.into(), v.into())); Ok(()) }
+    fn config(&mut self) -> Vec<(String, String)> { vec![("now".into(), "1798564800".into()), ("timezone".into(), "Europe/Berlin".into())] }
     fn file_stop(&mut self) { self.stopped = true; }
     fn file_went(&self) -> String { self.went.clone() }
 }
@@ -110,7 +115,7 @@ impl T {
     /// Where an item is on the screen.
     fn spot(&self, name: &str) -> (f32, f32) {
         let (r, f) = (self.window(), &self.d.files);
-        let g = apps::files_layout(&f.items, r.w, r.h, f.scroll);
+        let g = apps::files_layout(f, r.w, r.h, f.scroll);
         let s = g.slots.iter().find(|s| f.items[s.item].name == name).unwrap();
         (r.x + s.x + s.w * 0.5, r.y + s.y + s.h * 0.5)
     }
@@ -753,4 +758,108 @@ fn places_have_signs_of_their_own() {
             assert!(other > 0.15, "{:?} and {:?} at {side}: {other}", all[i], all[j]);
         } }
     }
+}
+
+/// Folders are cards or in a list with the files, and it is sorted by what a person presses: a heading, a button, the menu or
+/// with the keyboard. It is kept for them, what is chosen stays chosen, and every change shows.
+#[test]
+fn sorted_and_shown_as_a_person_wants() {
+    use aurora_gfx::filelist::{self, By, View};
+    let mut t = T::new();
+    for (n, size, changed) in [("file10.txt", 5, 1_798_560_000), ("File2.txt", 900, 1_798_000_000), ("budget.csv", 70_000, 1_600_000_000)] {
+        t.p.all.insert(format!("/home/alice/{n}"), false);
+        t.p.facts.insert(format!("/home/alice/{n}"), (size, changed));
+    }
+    t.d.navigate("/home/alice", &mut t.p);
+    t.d.set_verify(true);
+    t.show();
+    let order = |t: &T| t.d.files.items.iter().map(|i| i.name.clone()).collect::<Vec<_>>().join(" ");
+    assert_eq!(order(&t), "Documents Trip big.bin budget.csv File2.txt file10.txt letter.txt");
+    assert_eq!([1, 3, 4, 5].map(|i| t.d.files.when(t.d.files.items[i].changed)), ["\u{2013}", "13/09/2020", "23 Dec", "17:00"]);
+    // What has a name is pressed in its middle.
+    fn node(t: &T, name: &str) -> aurora_gfx::a11y::Node {
+        fn find(n: &aurora_gfx::a11y::Node, name: &str) -> Option<aurora_gfx::a11y::Node> { if n.name == name { Some(n.clone()) } else { n.children.iter().find_map(|c| find(c, name)) } }
+        find(&t.d.a11y_tree(), name).unwrap_or_else(|| panic!("no {name}: {:#?}", t.d.a11y_tree().lines()))
+    }
+    let press = |t: &mut T, name: &str| { let b = node(t, name).bounds; t.click(b.x + b.w * 0.5, b.y + b.h * 0.5); t.show(); t.tick(); };
+    // (With the reader on, everything a person can press has its name and place.)
+    t.d.access_command("reader", "on");
+    t.choose("letter.txt");
+    t.tick();
+    press(&mut t, "Sort by Size");
+    assert_eq!(order(&t), "Trip Documents budget.csv File2.txt big.bin letter.txt file10.txt");
+    assert_eq!((t.chosen(), node(&t, "Sort by Size").value.as_str(), node(&t, "Sort by Name").value.as_str()), ("letter.txt", "descending", ""));
+    press(&mut t, "Sort by Size");
+    assert_eq!(order(&t), "Documents Trip file10.txt big.bin letter.txt File2.txt budget.csv");
+    press(&mut t, "Everything as a List");
+    assert!(t.d.files.view.rows && t.chosen() == "letter.txt");
+    press(&mut t, "Sort by Date Changed");
+    assert_eq!(order(&t), "Documents Trip file10.txt File2.txt budget.csv big.bin letter.txt");
+    assert_eq!(t.p.kept.iter().map(|k| format!("{} {}", k.0, k.1)).collect::<Vec<_>>(), ["files size down", "files size", "files size rows", "files changed down rows"]);
+    // The menu says how it is, and does the same.
+    let ticked = |t: &T| t.d.menu.as_ref().unwrap().items.iter().filter(|i| i.tick).map(|i| i.name).collect::<Vec<_>>();
+    press(&mut t, "View");
+    assert_eq!(ticked(&t)[..2], ["Everything as a List", "Sort by Date Changed"]);
+    press(&mut t, "The Other Way Round");
+    assert_eq!(order(&t), "Documents Trip big.bin letter.txt budget.csv File2.txt file10.txt");
+    // The one it is sorted by already changes nothing.
+    press(&mut t, "View");
+    press(&mut t, "Sort by Date Changed");
+    assert_eq!((t.d.files.view.text().as_str(), t.p.kept.len()), ("changed rows", 5));
+    // From the list the keyboard goes back to the headings, along them, and presses one.
+    t.key(Key::BackTab);
+    for k in [Key::Right, Key::Enter] { t.key(k); }
+    assert_eq!(t.d.files.view, View { by: By::Kind, down: false, rows: true }, "{:?}", t.d.trace);
+    assert_eq!(order(&t), "Documents Trip big.bin budget.csv File2.txt file10.txt letter.txt");
+    // In a list the headings stay where they are when it scrolls, and one can be pressed there.
+    for i in 0..40 { t.p.all.insert(format!("/home/alice/more {i}.txt"), false); }
+    t.d.navigate("/home/alice", &mut t.p);
+    for k in [Key::Tab, Key::End] { t.key(k); }
+    t.tick();
+    assert!(t.d.files.scroll > 500.0);
+    let place = node(&t, "Sort by Name").bounds;
+    let name = t.chosen().to_string();
+    press(&mut t, "Sort by Name");
+    assert_eq!((t.chosen(), node(&t, "Sort by Name").bounds), (name.as_str(), place));
+    let (_, y) = t.spot(&name);
+    let r = t.window();
+    assert!(y > r.y + 76.0 && y < r.y + r.h - 34.0, "{y}");
+    // More that comes is where it belongs, and what was chosen is.
+    t.p.all.insert("/home/alice/more 7b.txt".into(), false);
+    t.d.files_changed();
+    for _ in 0..5 { t.tick(); }
+    let at = |t: &T, n: &str| t.d.files.items.iter().position(|i| i.name == n).unwrap();
+    assert_eq!((at(&t, "more 7b.txt"), at(&t, "more 10.txt")), (at(&t, "more 7.txt") + 1, at(&t, "more 9.txt") + 1));
+    assert_eq!(t.chosen(), name);
+    // The pointer draws its box and opens what it is on in a list, too.
+    t.key(Key::Home);
+    let (x, y) = t.spot("Trip");
+    t.click(x, y);
+    t.click(x, y);
+    assert_eq!(t.d.files.path, "/home/alice/Trip");
+    // For somebody else it is as it was made.
+    assert!(filelist::View::default() == View { by: By::Name, down: false, rows: false });
+}
+
+/// The folder that is open is always in the title bar; when there is no room, the first ones on the way give way to it.
+#[test]
+fn a_long_way_in_the_title_bar() {
+    let mut f = common::fonts();
+    let path = "/home/alice/Work/A project with a long name/Second quarter/Reports";
+    let shown = |f: &mut _, end: f32| apps::trail(f, path, "/home/alice", &[], end);
+    let all = shown(&mut f, 2000.0);
+    assert_eq!(all.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["Home", "Work", "A project with a long name", "Second quarter", "Reports"]);
+    let mut had = all.len();
+    for end in (330..2000).rev().step_by(3) {
+        let v = shown(&mut f, end as f32);
+        let last = v.last().unwrap();
+        assert!(last.path == path && last.name == "Reports" && last.x.1 <= end as f32 + 0.5, "{end}: {:?}", last.x);
+        assert!(v.windows(2).all(|w| w[0].x.1 < w[1].x.0 && w[1].path.starts_with(&w[0].path)));
+        // Three dots lead to the folder right before the first that shows.
+        if v.len() > 1 && v[0].text == "\u{2026}" { assert!(v[1].path.rsplit_once('/').unwrap().0 == v[0].path && v[0].name != v[0].text); }
+        let n = v.iter().filter(|c| c.text != "\u{2026}").count();
+        assert!(n <= had);
+        had = n;
+    }
+    assert_eq!(had, 1);
 }

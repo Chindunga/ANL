@@ -2458,7 +2458,7 @@ impl<D: BlockDevice, H: Host> Provider for Session<D, H> {
         self.fs.list(&c, &p).map_err(|e| e.as_str().to_string()).map(|v| v.into_iter().map(|l| Item {
             folder: l.kind == NodeKind::Dir, public: l.sphere == Sphere::Public,
             encrypted: l.sphere == Sphere::Private && l.kind != NodeKind::Dir, system: l.sphere == Sphere::System,
-            size: l.size, name: l.name,
+            size: l.size, name: l.name, changed: l.mtime,
         }).collect())
     }
 

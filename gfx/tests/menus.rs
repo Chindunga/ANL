@@ -13,7 +13,7 @@ impl Provider for Sys {
     fn home(&self) -> String { "/home/alice".into() }
     fn prompt(&self) -> String { "$".into() }
     fn list(&mut self, path: &str) -> Result<Vec<Item>, String> {
-        let it = |name: &str, folder| Item { name: name.into(), folder, public: false, size: 7, encrypted: false, system: false };
+        let it = |name: &str, folder| Item { name: name.into(), folder, public: false, size: 7, encrypted: false, system: false, changed: 0 };
         Ok(if path == "/home/alice" { vec![it("Work", true), it("list.txt", false)] } else { Vec::new() })
     }
     fn read_text(&mut self, _: &str) -> Result<String, String> { Ok("one\ntwo".into()) }
@@ -324,7 +324,7 @@ fn the_menu_of_the_other_button() {
     // On a folder and on a file, which it chooses; beside them, for the folder that is open.
     let spot = |t: &T, name: &str| {
         let (r, f) = (t.d.wins.last().unwrap().r, &t.d.files);
-        let g = aurora_gfx::apps::files_layout(&f.items, r.w, r.h, f.scroll);
+        let g = aurora_gfx::apps::files_layout(f, r.w, r.h, f.scroll);
         let s = g.slots.iter().find(|s| f.items[s.item].name == name).unwrap();
         (r.x + s.x + s.w * 0.5, r.y + s.y + s.h * 0.5)
     };

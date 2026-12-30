@@ -14,7 +14,7 @@ impl Provider for Sys {
     fn home(&self) -> String { format!("/home/{}", self.who) }
     fn prompt(&self) -> String { "$".into() }
     fn list(&mut self, path: &str) -> Result<Vec<Item>, String> {
-        let it = |name: &str| Item { name: name.into(), folder: false, public: false, size: 7, encrypted: false, system: false };
+        let it = |name: &str| Item { name: name.into(), folder: false, public: false, size: 7, encrypted: false, system: false, changed: 0 };
         if path == "/home/alice/Pictures" { return Ok(vec![it("sea.jpg"), it("words.txt")]); }
         if path == "/home/bob/Pictures" { return Err("no such folder".into()); }
         Ok(Vec::new())
@@ -125,6 +125,20 @@ fn choices_come_back_for_the_person_who_made_them() {
     assert_eq!((t.look(), t.p.kept == before), ((1, Some(3), true), true));
     t.d.shell_effects(vec![say("wallpaper", "own")], &mut t.p);
     assert!(t.look().0 == 1 && t.p.asked.is_empty(), "none was chosen");
+}
+
+/// How Files shows folders is each person's own.
+#[test]
+fn files_shows_folders_as_the_person_wants() {
+    let mut t = T::new();
+    let view = |t: &T| t.d.files.view.text();
+    assert_eq!(view(&t), "name");
+    t.p.kept.insert(("alice", "files".into()), "size down rows".into());
+    for (who, is) in [("bob", "name"), ("alice", "size down rows")] {
+        t.sign_in(who);
+        assert_eq!(view(&t), is, "{who}");
+    }
+    for (v, good) in [("name", true), ("changed rows", true), ("size down rows", true), ("rows size", false), ("size up", false), ("", false), ("name name", false)] { assert_eq!(aurora_gfx::desktop::look::known("files", v), good, "{v}"); }
 }
 
 #[test]

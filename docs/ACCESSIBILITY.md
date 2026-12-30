@@ -156,6 +156,8 @@ These parts work without a pointer:
 - **Escape:** closes Settings, Notes and Files (in Files, the first Escape clears the selection).
 - **Files:** Home and End jump to the first and last item, and what is chosen is scrolled into view. Page Up and Page
   Down scroll by a page. A letter goes to the next item that begins with it.
+  - Tab comes to the way folders are shown (cards or a list) and to the headings to sort by; the arrows go along them and Enter
+    chooses. The screen reader says which one is chosen and whether it is ascending or descending. The View menu has both, too.
   - Ctrl+N makes a folder, F2 gives another name; Ctrl+C, Ctrl+X and Ctrl+V copy and move. Delete puts things into the
     trash can, Shift+Delete deletes for good after a question. Put Back and Empty Trash are in the File menu.
   - Shift with an arrow, Home or End chooses several items, Ctrl+A all. The screen reader says how many are chosen, and each

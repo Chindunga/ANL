@@ -43,8 +43,8 @@ pub const MAGIC: u32 = 0x4B53_4544; // "DESK"
 /// magnifier's edges), and an outcome of `Render` without rectangles says that nothing changed. 27: `SurfaceScale` and
 /// `SURF_EV_SCALE` (ABI 1.45). 28: the provider's `app_face` (what an app is called and its icon), and the icons in the lists of
 /// packages and grants. 29: `app_face` also says which files the app opens. 30: `Init` says how large the screen is in millimetres, and
-/// `ScreenSize` when that changes.
-pub const VERSION: u32 = 30;
+/// `ScreenSize` when that changes. 31: what is in a folder comes with when it was changed.
+pub const VERSION: u32 = 31;
 /// Messages from the kernel (the first byte; sender pid 0).
 pub const MSG_HELLO: u8 = 1;
 pub const MSG_WAKE: u8 = 2;

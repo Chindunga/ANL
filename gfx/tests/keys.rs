@@ -13,7 +13,7 @@ impl Provider for Sys {
     fn home(&self) -> String { format!("/home/{}", self.user) }
     fn prompt(&self) -> String { "$".into() }
     fn list(&mut self, path: &str) -> Result<Vec<Item>, String> {
-        let it = |name: &str, folder| Item { name: name.into(), folder, public: false, size: 7, encrypted: false, system: false };
+        let it = |name: &str, folder| Item { name: name.into(), folder, public: false, size: 7, encrypted: false, system: false, changed: 0 };
         Ok(match path { "/System/Applications" => vec![it("Text Editor.app", true), it("Files.app", true), it("Find.app", true)], "/Applications" => vec![it("chess.app", true), it("odd;name.app", true)], "/home/alice" => vec![it("Work", true), it("list.txt", false)], _ => Vec::new() })
     }
     fn read_text(&mut self, path: &str) -> Result<String, String> {

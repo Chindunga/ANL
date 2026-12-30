@@ -34,6 +34,8 @@ pub(super) const NEARBY: u8 = 22;
 pub(super) const ADD: u8 = 23;
 pub(super) const WHEN: u8 = 24;
 const SET: u8 = 25;
+const VIEW: u8 = 26;
+const HEADS: u8 = 27;
 const SWITCHES: u8 = 32;
 
 /// Where the keyboard is in a window: a control, the item of it, and whether to outline it.
@@ -110,10 +112,15 @@ impl Desktop {
                 // The folders on the way to this one.
                 let way = s.trail.len().saturating_sub(1);
                 if way > 0 {
-                    let path = s.trail.iter().take(way).enumerate().fold(Node::new(Role::List, tr("Path"), area), |l, (k, (name, r))| l.child(Node::new(Role::ListItem, name.clone(), *r).pos(k, way)));
+                    let path = s.trail.iter().take(way).enumerate().fold(Node::new(Role::List, tr("Path"), area), |l, (k, c)| l.child(Node::new(Role::ListItem, c.name.clone(), c.rect()).pos(k, way)));
                     v.push(Control::new(PATH, Kind::Items(at), path));
                 }
-                if s.printable().is_some() { v.push(Control::button(PRINT, tr("Print"), printsheet::title_button(w), true)); }
+                if s.printable().is_some() { v.push(Control::button(PRINT, tr("Print"), printsheet::title_button(w - filelist::view_room(w)), true)); }
+                if let Some(b) = filelist::view_buttons(w) {
+                    let views = ["Folders as Cards", "Everything as a List"].into_iter().zip(b).enumerate().fold(Node::new(Role::List, tr("View"), area), |l, (k, (name, r))|
+                        l.child(Node::new(Role::ListItem, tr(name), r).pos(k, 2).states(if (k == 1) == s.view.rows { SELECTED } else { 0 })));
+                    v.push(Control::new(VIEW, Kind::Items(at), views));
+                }
                 let (x, y, sw, sh) = apps::RAIL_SEARCH;
                 v.push(Control::button(SEARCH, tr("Search"), Rect::new(x, y, sw, sh), true));
                 let rows = apps::rail_rows(&s.devices, h);
@@ -123,7 +130,15 @@ impl Desktop {
                     l.child(Node::new(Role::ListItem, r.name.clone(), r.rect()).pos(k, n).states(if here { SELECTED } else { 0 }))
                 });
                 v.push(Control::new(PLACES, Kind::Items(at), places));
-                let geo = apps::files_layout(&s.items, w, h, s.scroll);
+                if !s.heads.is_empty() {
+                    let n = s.heads.len();
+                    let heads = s.heads.iter().enumerate().fold(Node::new(Role::List, tr("Sort"), area), |l, (k, (by, r))| {
+                        let on = *by == s.view.by;
+                        l.child(Node::new(Role::ListItem, tr(by.choice()), *r).pos(k, n).states(if on { SELECTED } else { 0 }).value(if !on { "" } else if s.view.down { tr("descending") } else { tr("ascending") }))
+                    });
+                    v.push(Control::new(HEADS, Kind::Items(at), heads));
+                }
+                let geo = apps::files_layout(s, w, h, s.scroll);
                 let mut list = Node::new(Role::List, s.path.clone(), area);
                 for (k, it) in s.items.iter().enumerate().take(200) {
                     let r = geo.slots.iter().find(|s| s.item == k).map_or(area, |s| Rect::new(s.x, s.y, s.w, s.h));

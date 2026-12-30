@@ -16,7 +16,7 @@ impl Provider for Sys {
     fn home(&self) -> String { format!("/home/{}", self.who) }
     fn prompt(&self) -> String { "$".into() }
     fn list(&mut self, dir: &str) -> Result<Vec<Item>, String> {
-        let of = |n: &&str| Item { name: n.trim_end_matches('/').into(), folder: n.ends_with('/'), public: false, size: 5, encrypted: false, system: false };
+        let of = |n: &&str| Item { name: n.trim_end_matches('/').into(), folder: n.ends_with('/'), public: false, size: 5, encrypted: false, system: false, changed: 0 };
         Ok(if dir == self.home() { self.files.iter().map(of).collect() } else { Vec::new() })
     }
     fn read_text(&mut self, p: &str) -> Result<String, String> {

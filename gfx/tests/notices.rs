@@ -14,7 +14,7 @@ impl Provider for Sys {
     fn home(&self) -> String { "/home/alice".into() }
     fn prompt(&self) -> String { "$".into() }
     fn list(&mut self, p: &str) -> Result<Vec<Item>, String> {
-        let file = |n: &str| Item { name: n.into(), folder: false, public: false, size: 5, encrypted: false, system: false };
+        let file = |n: &str| Item { name: n.into(), folder: false, public: false, size: 5, encrypted: false, system: false, changed: 0 };
         Ok(if p == "/home/alice/Pictures" { vec![file("a.txt"), file("shot.txt"), file("z.txt")] } else { Vec::new() })
     }
     fn read_text(&mut self, p: &str) -> Result<String, String> { if p.ends_with("/.aura-prefs") { return Ok(self.prefs.clone()); } self.opened.push(p.into()); Ok("words".into()) }

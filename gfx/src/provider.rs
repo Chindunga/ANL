@@ -10,6 +10,8 @@ pub struct Item {
     pub name: String, pub folder: bool, pub public: bool,
     /// Plaintext size in bytes (files) and whether it is encrypted at rest.
     pub size: u64, pub encrypted: bool, pub system: bool,
+    /// When it was changed last, in seconds since 1970; 0: nobody knows.
+    pub changed: u64,
 }
 
 /// An account offered on the sign-in screen.

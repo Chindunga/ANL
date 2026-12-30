@@ -1,6 +1,6 @@
 //! A desktop that runs from the right does what the other does: everything over the windows stands at the mirrored place,
 //! says the same and answers a press there, a wheel, and the arrow keys the other way round.
-use aurora_gfx::a11y::{Node, Role};
+use aurora_gfx::a11y::Role;
 use aurora_gfx::{chrome, centre, Event, Key};
 mod common;
 #[path = "common/full.rs"]

@@ -15,7 +15,7 @@ impl Provider for Machine {
     fn is_admin(&self) -> bool { self.admin }
     fn home(&self) -> String { "/home/alice".into() }
     fn prompt(&self) -> String { "$".into() }
-    fn list(&mut self, _: &str) -> Result<Vec<Item>, String> { Ok(vec![Item { name: "page.txt".into(), folder: false, public: false, size: 9, encrypted: false, system: false }]) }
+    fn list(&mut self, _: &str) -> Result<Vec<Item>, String> { Ok(vec![Item { name: "page.txt".into(), folder: false, public: false, size: 9, encrypted: false, system: false, changed: 0 }]) }
     fn read_text(&mut self, _: &str) -> Result<String, String> { Ok("page".into()) }
     fn is_dir(&mut self, _: &str) -> Option<bool> { Some(true) }
     fn search(&mut self, _: &str, _: usize) -> Vec<Found> { Vec::new() }

@@ -76,10 +76,10 @@ impl Desktop {
     /// or Shift what was before.
     pub(super) fn band_moved(&mut self) -> Redraw {
         let Some(r) = self.wins.iter().find(|w| w.app == App::Files).map(|w| w.r) else { self.files.band = None; return Redraw::Full };
-        let g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll);
+        let g = apps::files_layout(&self.files, r.w, r.h, self.files.scroll);
         let (lx, ly) = self.point_in(App::Files, r, self.cursor.0 as f32, self.cursor.1 as f32);
         let Some(b) = self.files.band.as_mut() else { return Redraw::None };
-        let (x, y) = (lx.clamp(RAIL_W + 1.0, r.w - 1.0), ly.clamp(TITLE_H + 1.0, TITLE_H + g.view - 1.0));
+        let (x, y) = (lx.clamp(RAIL_W + 1.0, r.w - 1.0), ly.clamp(g.top + 1.0, g.top + g.view - 1.0));
         let to = (x, y + g.scroll);
         if to == b.to || !b.moved && (to.0 - b.from.0).abs() <= DRAG_START as f32 && (to.1 - b.from.1).abs() <= DRAG_START as f32 { return Redraw::Cursor; }
         (b.to, b.moved) = (to, true);
@@ -98,9 +98,9 @@ impl Desktop {
     pub(super) fn band_pull(&self) -> f32 {
         if !self.button || !self.files.band.as_ref().is_some_and(|b| b.moved) { return 0.0; }
         let Some(r) = self.wins.iter().find(|w| w.app == App::Files).map(|w| w.r) else { return 0.0 };
-        let g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll);
+        let g = apps::files_layout(&self.files, r.w, r.h, self.files.scroll);
         let y = self.cursor.1 as f32 - r.y;
-        let over = if y < TITLE_H { y - TITLE_H } else { (y - TITLE_H - g.view).max(0.0) };
+        let over = if y < g.top { y - g.top } else { (y - g.top - g.view).max(0.0) };
         // The further beyond, the faster; none where it ends.
         let by = (over * 0.4).clamp(-60.0, 60.0);
         (g.scroll + by).clamp(0.0, (g.height - g.view).max(0.0)) - g.scroll
@@ -221,9 +221,28 @@ impl Desktop {
         self.files.choose(first);
         self.files.more = on;
         let r = self.wins.iter().find(|w| w.app == App::Files).map_or(Rect::new(0.0, 0.0, 770.0, 486.0), |w| w.r);
-        let g = apps::files_layout(&self.files.items, r.w, r.h, scroll);
+        let g = apps::files_layout(&self.files, r.w, r.h, scroll);
         let at = self.files.sel.and_then(|i| g.slots.iter().position(|s| s.item == i));
         self.files.scroll = at.map_or(g.scroll, |i| g.reveal(i));
+    }
+
+    /// Shows folders another way, and keeps that for the person.
+    pub(super) fn files_view(&mut self, view: filelist::View, p: &mut dyn Provider) {
+        if view == self.files.view { return; }
+        self.files_shown(view);
+        self.keep("files", &view.text(), p);
+    }
+    pub(super) fn files_shown(&mut self, view: filelist::View) {
+        if view == self.files.view { return; }
+        let turned = view.rows != self.files.view.rows;
+        self.files.show(view);
+        // What the keyboard is on is in sight; without it the folder begins at its beginning.
+        if let Some(r) = self.wins.iter().find(|w| w.app == App::Files).map(|w| w.r) {
+            let g = apps::files_layout(&self.files, r.w, r.h, if turned { 0.0 } else { self.files.scroll });
+            self.files.scroll = self.files.sel.and_then(|i| g.slots.iter().position(|s| s.item == i)).map_or(0.0, |i| g.reveal(i));
+        }
+        self.trace.push(format!("files: view {}", view.text()));
+        self.mark(App::Files);
     }
 
     /// Something in the folder that shows, or in one that is counted, is not as it was. A program that goes on writing there
@@ -262,7 +281,7 @@ impl Desktop {
         (f.more, f.from) = (on, from.or(f.sel));
         let other = had.0 != f.items || had.1 != f.sub || had.2 != f.devices || had.3 != f.rail_counts || said.0 != f.error;
         if !other && said.1 == f.free && said.2 == f.note { return false; }
-        if let Some(r) = self.wins.iter().find(|w| w.app == App::Files).map(|w| w.r) { self.files.scroll = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll).scroll; }
+        if let Some(r) = self.wins.iter().find(|w| w.app == App::Files).map(|w| w.r) { self.files.scroll = apps::files_layout(&self.files, r.w, r.h, self.files.scroll).scroll; }
         if other { self.trace.push(format!("files: read again ({} items)", self.files.items.len())); }
         self.mark(App::Files);
         true
@@ -338,7 +357,7 @@ impl Desktop {
         let w = self.wins.iter().rev().find(|w| !w.min && w.r.contains(x, y)).filter(|w| w.app == App::Files)?;
         let (lx, ly) = self.point_in(w.app, w.r, x, y);
         if lx < RAIL_W { return apps::rail_rows(&self.files.devices, w.r.h).iter().find(|r| r.rect().contains(lx, ly)).map(|r| (apps::expand(&r.path, &self.home), r.rect())); }
-        let g = apps::files_layout(&self.files.items, w.r.w, w.r.h, self.files.scroll);
+        let g = apps::files_layout(&self.files, w.r.w, w.r.h, self.files.scroll);
         let i = g.at(lx, ly).filter(|&i| self.files.items[i].folder)?;
         g.slots.iter().find(|s| s.item == i).map(|s| (Self::join(&self.files.path, &self.files.items[i].name), Rect::new(s.x, s.y, s.w, s.h)))
     }

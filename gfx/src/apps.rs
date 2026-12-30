@@ -3,6 +3,7 @@
 use crate::canvas::{mix, rgb, Canvas, Color};
 use crate::chrome::controls;
 use crate::desktop::Rect;
+use crate::filelist::{self, By, View};
 use crate::icons;
 use crate::provider::{style, Item, Vol, TRASH};
 use crate::text::{direction, Face, Fonts};
@@ -295,7 +296,6 @@ fn draw_handle(cv: &mut Canvas, handle: Option<Rect>, c: Color) {
 }
 
 pub fn term_track(w: f32, h: f32) -> Rect { bar_track(w, TITLE_H, h - 8.0) }
-pub fn files_track(w: f32, h: f32) -> Rect { bar_track(w, TITLE_H, h - FOOT) }
 pub fn notes_track(w: f32, h: f32) -> Rect { bar_track(w, TITLE_H + NOTES_HEAD, h - 8.0) }
 
 /// The title is the prompt's first word: who works on which computer.
@@ -392,9 +392,16 @@ fn term_text(cv: &mut Canvas, f: &mut Fonts, t: &TermState, accent: Color) {
 
 pub struct FilesState {
     pub path: String,
-    /// The folders on the way to it and itself, as the title bar names them, and where they are.
-    pub trail: Vec<(String, Rect)>,
+    /// The folders on the way to it and itself, as the title bar shows them.
+    pub trail: Vec<Crumb>,
     pub items: Vec<Item>,
+    /// In which order they are and how they show; what kinds of file there are; and the time and the time zone they were read in.
+    pub view: View,
+    pub kinds: Vec<&'static str>,
+    pub now: i64,
+    pub zone: String,
+    /// The headings of its columns, where they are in the window.
+    pub heads: Vec<(By, Rect)>,
     /// The item the keyboard is on; it is chosen, and with it those in `more`. With Shift, all from `from` on are.
     pub sel: Option<usize>,
     pub more: Vec<usize>,
@@ -422,6 +429,22 @@ pub struct FilesState {
     pub stale: Option<u64>,
     pub read_at: u64,
 }
+
+impl FilesState {
+    /// At a folder of which nothing is known yet.
+    pub fn at(path: String) -> FilesState {
+        FilesState { path, trail: Vec::new(), items: Vec::new(), view: View::default(), kinds: Vec::new(), now: 0, zone: String::new(), heads: Vec::new(), sel: None, more: Vec::new(), from: None,
+            error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, stale: None, read_at: 0 }
+    }
+}
+
+/// A folder in the title bar: what it is called and what is written for it, where it is, and from where to where that stands.
+pub struct Crumb { pub name: String, pub text: String, pub path: String, pub x: (f32, f32) }
+
+impl Crumb { pub fn rect(&self) -> Rect { Rect::new(self.x.0 - 4.0, TITLE_H * 0.5 - 13.0, self.x.1 - self.x.0 + 8.0, 26.0) } }
+
+/// Who can read a file, in full and in short.
+pub(crate) const ACCESS: [(&str, &str); 3] = [("System", "System"), ("Public", "Public"), ("Private · encrypted", "Private")];
 
 /// A box drawn with the pointer: from where to where in the folder's content (not scrolled), and what was chosen before.
 pub struct Band { pub from: (f32, f32), pub to: (f32, f32), pub was: Vec<usize>, pub moved: bool }
@@ -533,6 +556,8 @@ pub struct FilesGeo {
     pub cols: usize,
     pub folders_y: Option<f32>,
     pub files_y: Option<f32>,
+    /// Where what scrolls begins, and before that the headings of a list that has them always in sight.
+    pub top: f32,
     /// How high all of it is, how much of that the window shows, and how far it is scrolled.
     pub height: f32, pub view: f32, pub scroll: f32,
 }
@@ -540,15 +565,18 @@ pub struct FilesGeo {
 impl FilesGeo {
     /// The item at (x, y), if that is where the folder's content shows.
     pub fn at(&self, x: f32, y: f32) -> Option<usize> {
-        self.slots.iter().find(|s| y > TITLE_H && y < TITLE_H + self.view && s.contains(x, y)).map(|s| s.item)
+        self.slots.iter().find(|s| y > self.top && y < self.top + self.view && s.contains(x, y)).map(|s| s.item)
     }
     /// How far to scroll so that slot `i` shows whole; the first ones bring their heading along.
     pub fn reveal(&self, i: usize) -> f32 {
         let Some(s) = self.slots.get(i) else { return self.scroll };
-        let head = if s.card { if i < self.cols { 46.0 } else { 0.0 } } else if i == self.cards { 52.0 } else { 0.0 };
-        let (top, bottom) = (s.y - TITLE_H - 8.0 - head, s.y + s.h - TITLE_H - self.view + 8.0);
+        let head = if s.card { if i < self.cols { 46.0 } else { 0.0 } } else if i == self.cards && self.files_y.is_some() { 52.0 } else { 0.0 };
+        let (top, bottom) = (s.y - self.top - 8.0 - head, s.y + s.h - self.top - self.view + 8.0);
         if top < 0.0 { (self.scroll + top).max(0.0) } else if bottom > 0.0 { self.scroll + bottom } else { self.scroll }
     }
+    /// The line with the headings of the columns, if there is one: where its upper edge is.
+    pub fn heads_y(&self) -> Option<f32> { self.files_y.map(|y| y + 30.0).or((self.top > TITLE_H).then_some(TITLE_H + 6.0)) }
+    pub fn track(&self, w: f32) -> Rect { bar_track(w, self.top, self.top + self.view) }
 }
 
 /// The status line at the bottom of Files.
@@ -558,16 +586,21 @@ pub const CARD_H: f32 = 128.0;
 pub const CARD_GAP: f32 = 12.0;
 pub const ROW_H: f32 = 32.0;
 
+/// How high the headings are over a list.
+const LIST_HEAD: f32 = 30.0;
+
 /// Lays out every item; `scroll` is brought back to what there is to scroll.
-pub fn files_layout(items: &[Item], w: f32, h: f32, scroll: f32) -> FilesGeo {
+pub fn files_layout(s: &FilesState, w: f32, h: f32, scroll: f32) -> FilesGeo {
+    let (items, rows) = (&s.items, s.view.rows && !s.items.is_empty());
     let x0 = RAIL_W + 20.0;
     let cw = w - RAIL_W - 40.0;
-    let folders: Vec<usize> = (0..items.len()).filter(|&i| items[i].folder).collect();
-    let files: Vec<usize> = (0..items.len()).filter(|&i| !items[i].folder).collect();
+    let folders: Vec<usize> = (0..items.len()).filter(|&i| items[i].folder && !rows).collect();
+    let files: Vec<usize> = (0..items.len()).filter(|&i| !items[i].folder || rows).collect();
+    let top = TITLE_H + if rows { LIST_HEAD } else { 0.0 };
     let cols = (((cw + CARD_GAP) / (118.0 + CARD_GAP)) as usize).max(1);
     let card_w = (cw - (cols - 1) as f32 * CARD_GAP) / cols as f32;
-    let mut g = FilesGeo { slots: Vec::new(), cards: folders.len(), cols, folders_y: None, files_y: None, height: 0.0, view: (h - FOOT - TITLE_H).max(1.0), scroll: 0.0 };
-    let mut y = TITLE_H + 16.0;
+    let mut g = FilesGeo { slots: Vec::new(), cards: folders.len(), cols, folders_y: None, files_y: None, top, height: 0.0, view: (h - FOOT - top).max(1.0), scroll: 0.0 };
+    let mut y = if rows { top + 4.0 } else { TITLE_H + 16.0 };
     if !folders.is_empty() {
         g.folders_y = Some(y);
         y += 30.0;
@@ -578,14 +611,16 @@ pub fn files_layout(items: &[Item], w: f32, h: f32, scroll: f32) -> FilesGeo {
         y += folders.len().div_ceil(cols) as f32 * (CARD_H + CARD_GAP) + 4.0;
     }
     if !files.is_empty() {
-        g.files_y = Some(y);
-        y += 30.0 + 22.0;
+        if !rows {
+            g.files_y = Some(y);
+            y += 30.0 + 22.0;
+        }
         for (k, &i) in files.iter().enumerate() {
             g.slots.push(Slot { item: i, x: x0, y: y + k as f32 * ROW_H, w: cw, h: ROW_H, card: false });
         }
         y += files.len() as f32 * ROW_H + 8.0;
     }
-    g.height = y - TITLE_H;
+    g.height = y - top;
     g.scroll = scroll.clamp(0.0, (g.height - g.view).max(0.0));
     for s in &mut g.slots { s.y -= g.scroll; }
     for y in [&mut g.folders_y, &mut g.files_y].into_iter().flatten() { *y -= g.scroll; }
@@ -691,27 +726,33 @@ pub const CRUMB_GAP: f32 = 26.0;
 /// The button to the folder this one is in.
 pub fn up_button() -> Rect { Rect::new(RAIL_W + 16.0, TITLE_H * 0.5 - 14.0, 30.0, 28.0) }
 
-/// The breadcrumbs for the reader and for clicks: what each is called, and where it is.
-pub fn trail(f: &mut Fonts, path: &str, home: &str, devs: &[Vol]) -> Vec<(String, Rect)> {
-    let spans = crumb_spans(f, path, home, devs);
-    crumbs(path, home, devs).into_iter().zip(spans).map(|((name, _), (a, b, _))| (name, Rect::new(a - 4.0, TITLE_H * 0.5 - 13.0, b - a + 8.0, 26.0))).collect()
-}
-
-/// x ranges of the breadcrumb segments (window-local).
-pub fn crumb_spans(f: &mut Fonts, path: &str, home: &str, devs: &[Vol]) -> Vec<(f32, f32, String)> {
-    let mut x = CRUMB_X;
+/// The breadcrumbs as the title bar shows them, up to `end`. The folder that is open always shows; when there is no room for
+/// all before it, three dots stand for the first ones and lead to the last of them.
+pub fn trail(f: &mut Fonts, path: &str, home: &str, devs: &[Vol], end: f32) -> Vec<Crumb> {
     let cs = crumbs(path, home, devs);
     let n = cs.len();
-    let mut out = Vec::new();
-    for (i, (label, p)) in cs.into_iter().enumerate() {
-        let face = if i + 1 == n { Face::Semibold } else { Face::Regular };
-        let size = if i + 1 == n { T_TITLE } else { T_BODY + 0.5 };
-        let wd = f.measure(face, size, &label, 0.0);
-        out.push((x, x + wd, p));
-        x += wd + CRUMB_GAP;
+    let mut wide = |t: &str, last: bool| if last { f.measure(Face::Semibold, T_TITLE, t, 0.0) } else { f.measure(Face::Regular, T_BODY + 0.5, t, 0.0) };
+    let each: Vec<f32> = cs.iter().enumerate().map(|(i, c)| wide(&c.0, i + 1 == n)).collect();
+    let (dots, room) = (wide(DOTS, false), end - CRUMB_X);
+    let mut from = n - 1;
+    let mut all = each[from];
+    while from > 0 {
+        let more = each[from - 1] + CRUMB_GAP;
+        if all + more + if from > 1 { dots + CRUMB_GAP } else { 0.0 } > room { break; }
+        (from, all) = (from - 1, all + more);
+    }
+    let mut out: Vec<Crumb> = Vec::new();
+    let mut x = CRUMB_X;
+    for (i, (name, path)) in cs.into_iter().enumerate().skip(from.saturating_sub(1)) {
+        let (text, w) = if i < from { (String::from(DOTS), dots) } else if i + 1 == n && x + each[i] > end { let t = f.fit(Face::Semibold, T_TITLE, &name, (end - x).max(40.0), DOTS); (t, end - x) } else { (name.clone(), each[i]) };
+        out.push(Crumb { name, text, path, x: (x, x + w) });
+        x += w + CRUMB_GAP;
     }
     out
 }
+const DOTS: &str = "\u{2026}";
+/// How far to the right they can go, before the buttons.
+pub fn trail_end(w: f32, printable: bool) -> f32 { w - 120.0 - crate::filelist::view_room(w) - if printable { 68.0 } else { 0.0 } }
 
 pub(crate) fn size_text(n: u64) -> String {
     if n < 1024 { format!("{} B", n) } else if n < 1024 * 1024 { format!("{}.{} KB", n / 1024, (n % 1024) * 10 / 1024) }
@@ -747,6 +788,51 @@ fn chevron(cv: &mut Canvas, x: f32, y: f32, c: Color, right: bool) {
     let d = if right { 1.0 } else { -1.0 };
     cv.line(x - 2.5 * d, y - 4.0, x + 1.5 * d, y, 1.5, c, 1.0);
     cv.line(x + 1.5 * d, y, x - 2.5 * d, y + 4.0, 1.5, c, 1.0);
+}
+
+/// Folders as cards, or everything as a list: the one in use is in the accent colour.
+fn draw_view_buttons(cv: &mut Canvas, both: [Rect; 2], rows: bool, acc: Color, pal: &Pal) {
+    let (a, b) = (both[0], both[1]);
+    if cv.strong { cv.raised(a.x, a.y, a.w + b.w, a.h, 9.0, 0.07); } else { cv.fill_rrect(a.x, a.y, a.w + b.w, a.h, 9.0, pal.ink, 0.07); }
+    let on = both[rows as usize];
+    let ink = cv.accented(on.x + 2.0, on.y + 2.0, on.w - 4.0, on.h - 4.0, 7.0, acc, 0.30);
+    let c = |k: bool| if k == rows { ink } else { pal.ink2 };
+    let (mx, my) = (a.x + a.w * 0.5, a.y + a.h * 0.5);
+    for (dx, dy) in [(-5.5, -5.5), (0.8, -5.5), (-5.5, 0.8), (0.8, 0.8)] { cv.fill_rrect(mx + dx, my + dy, 4.7, 4.7, 1.4, c(false), 1.0); }
+    let mx = b.x + b.w * 0.5;
+    for k in [-1.0, 0.0, 1.0] {
+        cv.fill_rrect(mx - 6.0, my + k * 4.4 - 0.8, 2.2, 1.6, 0.8, c(true), 1.0);
+        cv.fill_rrect(mx - 2.2, my + k * 4.4 - 0.8, 8.2, 1.6, 0.8, c(true), 1.0);
+    }
+}
+
+/// The headings of the columns, and at the one the folder is sorted by which way.
+fn draw_heads(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, cols: &filelist::Columns, g: &FilesGeo, pal: &Pal) {
+    let Some(y) = g.heads_y() else { return };
+    let (x0, base) = (RAIL_W + 20.0, y + 14.0);
+    let mark = |cv: &mut Canvas, x: f32| {
+        let d = if s.view.down { -1.0 } else { 1.0 };
+        cv.lines(&[[x - 3.0, base - 3.5 + 1.8 * d, x, base - 3.5 - 1.8 * d], [x, base - 3.5 - 1.8 * d, x + 3.0, base - 3.5 + 1.8 * d]], 1.4, pal.ink, 1.0);
+    };
+    for by in By::ALL {
+        let (on, t) = (s.view.by == by, tr(by.title()));
+        let c = if on { pal.ink } else { pal.ink3 };
+        let x = match by {
+            By::Name => filelist::NAME_X,
+            By::Changed => match cols.changed { Some(x) => x, None => continue },
+            By::Kind => match cols.kind { Some(x) => x, None => continue },
+            By::Size => {
+                let w = f.draw_right(cv, Face::Semibold, T_LABEL, x0 + cols.end, base, t, c, 1.0);
+                if on { mark(cv, x0 + cols.end - w - 8.0); }
+                continue;
+            }
+        };
+        let w = f.draw(cv, Face::Semibold, T_LABEL, x0 + x, base, t, c, 1.0, 0.8);
+        if on { mark(cv, x0 + x + w + 7.0); }
+    }
+    f.draw(cv, Face::Semibold, T_LABEL, x0 + cols.access, base, tr("ACCESS"), pal.ink3, 1.0, 0.8);
+    let w = cols.end + filelist::END;
+    cv.fill_rect(x0 as i32, (base + 7.0) as i32, w as i32, 1, pal.hairline, 1.0);
 }
 
 pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: bool, home: &str, acc: Color, pal: &Pal) {
@@ -798,18 +884,16 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
     cv.fill_rrect(cx0 + 16.0, hy - 14.0, 60.0, 28.0, 14.0, pal.ink, 0.06);
     chevron(cv, cx0 + 33.0, hy, if can_up { pal.ink2 } else { pal.ink3 }, false);
     chevron(cv, cx0 + 59.0, hy, pal.ink3, true);
-    let spans = crumb_spans(f, &s.path, home, &s.devices);
-    let cs = crumbs(&s.path, home, &s.devices);
-    let n = cs.len();
-    for (i, ((x, x1, _), (label, _))) in spans.iter().zip(cs.iter()).enumerate() {
-        if *x1 > w - if s.printable().is_some() { 188.0 } else { 120.0 } { break; }
-        if i + 1 == n { f.draw(cv, Face::Semibold, T_TITLE, *x, hy + 5.5, label, pal.ink, 1.0, 0.0); }
+    let trail = trail(f, &s.path, home, &s.devices, trail_end(w, s.printable().is_some()));
+    for (i, c) in trail.iter().enumerate() {
+        if i + 1 == trail.len() { f.draw(cv, Face::Semibold, T_TITLE, c.x.0, hy + 5.5, &c.text, pal.ink, 1.0, 0.0); }
         else {
-            f.draw(cv, Face::Regular, T_BODY + 0.5, *x, hy + 5.0, label, pal.ink3, 1.0, 0.0);
-            chevron(cv, x1 + CRUMB_GAP * 0.5, hy + 0.5, pal.ink3, true);
+            f.draw(cv, Face::Regular, T_BODY + 0.5, c.x.0, hy + 5.0, &c.text, pal.ink3, 1.0, 0.0);
+            chevron(cv, c.x.1 + CRUMB_GAP * 0.5, hy + 0.5, pal.ink3, true);
         }
     }
-    if s.printable().is_some() { crate::printsheet::draw_title_button(cv, f, w, pal); }
+    if s.printable().is_some() { crate::printsheet::draw_title_button(cv, f, w - filelist::view_room(w), pal); }
+    if let Some(both) = filelist::view_buttons(w) { draw_view_buttons(cv, both, s.view.rows, acc, pal); }
     controls(cv, w - 8.0, hy, pal.dark);
     cv.fill_rect(cx0 as i32, TITLE_H as i32, (w - RAIL_W) as i32, 1, pal.hairline, 1.0);
 
@@ -823,10 +907,12 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         f.draw_centered(cv, Face::Regular, T_BODY, mid, 200.0, if s.path == expand(TRASH, home) { crate::theme::tr("The Trash is empty") } else { tr("This folder is empty") }, pal.ink3, 1.0);
     }
 
-    let g = files_layout(&s.items, w, h, s.scroll);
+    let g = files_layout(s, w, h, s.scroll);
+    let cols = filelist::columns(f, s, w - RAIL_W - 40.0);
+    if g.top > TITLE_H { draw_heads(cv, f, s, &cols, &g, pal); }
     // What is scrolled stays between the header and the status line.
     let clip = cv.clip();
-    let (y0, y1) = (TITLE_H as usize + 1, (TITLE_H + g.view) as usize);
+    let (y0, y1) = (g.top as usize + 1, (g.top + g.view) as usize);
     cv.set_clip(Some((clip.0, y0.clamp(clip.1, clip.3), clip.2, y1.clamp(clip.1, clip.3))));
     let x0 = RAIL_W + 20.0;
     let cw = w - RAIL_W - 40.0;
@@ -837,16 +923,11 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
     }
     if let Some(y) = g.files_y {
         f.draw(cv, Face::Semibold, T_SECTION, x0, y + 16.0, crate::theme::tr("Files"), pal.ink, 1.0, 0.0);
-        let hy2 = y + 44.0;
-        for (label, cx, right) in [(tr("NAME"), x0 + 36.0, false), (tr("KIND"), x0 + cw * 0.46, false), (tr("ACCESS"), x0 + cw * 0.64, false), (tr("SIZE"), x0 + cw - 12.0, true)] {
-            if right { f.draw_right(cv, Face::Semibold, T_LABEL, cx, hy2, label, pal.ink3, 1.0); }
-            else { f.draw(cv, Face::Semibold, T_LABEL, cx, hy2, label, pal.ink3, 1.0, 0.8); }
-        }
-        cv.fill_rect(x0 as i32, (hy2 + 7.0) as i32, cw as i32, 1, pal.hairline, 1.0);
+        draw_heads(cv, f, s, &cols, &g, pal);
     }
     let in_public = s.path.starts_with("/public") || s.path == "/tmp"
         || device_of(&s.path, &s.devices).map(|d| d.shared).unwrap_or(false);
-    for sl in g.slots.iter().filter(|s| s.y + s.h > TITLE_H && s.y < TITLE_H + g.view) {
+    for sl in g.slots.iter().filter(|s| s.y + s.h > g.top && s.y < g.top + g.view) {
         let it = &s.items[sl.item];
         let sel = s.is_chosen(sl.item);
         if sl.card {
@@ -882,23 +963,30 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
             let cy = sl.y + sl.h * 0.5;
             if sel { cv.fill_rrect(sl.x, sl.y + 1.0, sl.w, sl.h - 2.0, 9.0, acc, if pal.dark { 0.22 } else { 0.14 }); }
             else { cv.fill_rect(sl.x as i32, (sl.y + sl.h) as i32 - 1, sl.w as i32, 1, pal.hairline, 0.7); }
-            let (file_icon, label_kind) = icons::FileIcon::for_name(&it.name, s.path == "/bin");
-            if let Some(icon) = icons::AppIcon::launcher(&it.name).filter(|_| s.path.ends_with("/Applications")) {
+            let inside = s.sub.get(sl.item).copied().flatten();
+            let what = filelist::kind(&it.name, it.folder, s.path == "/bin");
+            if it.folder { let (top, deep) = icons::folder_hue(&it.name, acc); icons::folder(cv, sl.x + 11.5, cy - 10.5, 19.0, top, deep); }
+            else if let Some(icon) = icons::AppIcon::launcher(&it.name).filter(|_| s.path.ends_with("/Applications")) {
                 icons::app(cv, icon, sl.x + 21.0, cy, 19.0);
             } else {
-                icons::file(cv, file_icon, sl.x + 21.0, cy, 20.0);
+                icons::file(cv, icons::FileIcon::for_name(&it.name, s.path == "/bin").0, sl.x + 21.0, cy, 20.0);
             }
-            let mut label = it.name.clone();
-            while f.measure(Face::Regular, T_BODY, &label, 0.0) > cw * 0.44 - 40.0 && label.chars().count() > 3 { label.pop(); }
-            if label != it.name { label.pop(); label.push('…'); }
-            f.draw(cv, if sel { Face::Semibold } else { Face::Regular }, T_BODY, sl.x + 36.0, cy + 4.5, &label, pal.ink, 1.0, 0.0);
-            f.draw(cv, Face::Regular, T_SMALL, x0 + cw * 0.46, cy + 4.0, tr(label_kind), pal.ink3, 1.0, 0.0);
-            let (chip, cc) = if it.system { (tr("System"), pal.ink3) } else if it.public { (tr("Public"), AMBER) } else { (tr("Private · encrypted"), acc) };
+            let face = if sel { Face::Semibold } else { Face::Regular };
+            let label = f.fit(face, T_BODY, &it.name, cols.name, DOTS);
+            f.draw(cv, face, T_BODY, sl.x + filelist::NAME_X, cy + 4.5, &label, pal.ink, 1.0, 0.0);
+            let quiet = if sel { pal.ink2 } else { pal.ink3 };
+            if let Some(x) = cols.changed { f.draw(cv, Face::Regular, T_SMALL, x0 + x, cy + 4.0, &s.when(it.changed), quiet, 1.0, 0.0); }
+            if let Some(x) = cols.kind { f.draw(cv, Face::Regular, T_SMALL, x0 + x, cy + 4.0, tr(what), quiet, 1.0, 0.0); }
+            let (words, cc) = if it.system { (ACCESS[0], pal.ink3) } else if it.public { (ACCESS[1], AMBER) } else { (ACCESS[2], acc) };
+            let chip = tr(if cols.full { words.0 } else { words.1 });
             let bw = f.measure(Face::Semibold, 10.0, chip, 0.0) + 14.0;
-            let bx = x0 + cw * 0.64;
+            let bx = x0 + cols.access;
             let ink = cv.tinted(bx, cy - 9.0, bw, 18.0, 9.0, cc, if pal.dark { 0.22 } else { 0.15 }, pal);
             f.draw(cv, Face::Semibold, 10.0, bx + 7.0, cy + 3.5, chip, ink, 1.0, 0.0);
-            f.draw_right(cv, Face::Regular, T_SMALL, x0 + cw - 12.0, cy + 4.0, &size_text(it.size), pal.ink2, 1.0);
+            let size = match (it.folder, inside) { (false, _) => size_text(it.size), (_, Some(0)) => told("Empty"), (_, Some(n)) => crate::theme::items(n as u64), _ => String::new() };
+            f.draw_right(cv, Face::Regular, T_SMALL, x0 + cols.end, cy + 4.0, &size, pal.ink2, 1.0);
+            // (A folder that cannot be opened.)
+            if it.folder && inside.is_none() { icons::lock(cv, x0 + cols.end - 10.0, cy - 5.5, 10.0, pal.ink3, 1.0); }
         }
         // Cut: it is on its way.
         if s.cut.iter().filter_map(|c| c.rsplit_once('/')).any(|(d, n)| n == it.name && d == s.path.trim_end_matches('/')) { cv.fill_rrect(sl.x, sl.y, sl.w, sl.h - if sl.card { 0.0 } else { 1.0 }, 14.0, pal.surface, 0.55); }
@@ -907,7 +995,7 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
         cv.fill_rrect(r.x, r.y, r.w, r.h, 3.0, acc, 0.14);
         cv.stroke_rrect(r.x, r.y, r.w, r.h, 3.0, 1.0, acc, 0.8);
     }
-    draw_handle(cv, bar_handle(files_track(w, h), g.height, g.view, g.scroll), pal.ink3);
+    draw_handle(cv, bar_handle(g.track(w), g.height, g.view, g.scroll), pal.ink3);
     if let Some(r) = s.over.filter(|r| r.x >= RAIL_W) { cv.stroke_rrect(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0, 13.0, 2.0, acc, 1.0); }
     cv.set_clip(Some(clip));
     if let Some(r) = s.over.filter(|r| r.x < RAIL_W) { cv.stroke_rrect(r.x, r.y, r.w, r.h, 9.0, 2.0, acc, 1.0); }

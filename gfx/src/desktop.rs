@@ -14,6 +14,7 @@ use crate::damage::Region;
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
 use crate::lock::{self, LockState, Toast};
 use crate::wifimenu::{self, Menu as WifiMenu};
+use crate::filelist::{self, By, View};
 use crate::filesheet::Ask;
 use crate::printsheet::{self, At, Sheet as PrintSheet};
 use crate::provider::SignInMode;
@@ -722,7 +723,7 @@ impl Desktop {
         let mut d = Self {
             prof: [0; 4], net_spring: icons::StatusSpring::new(0.0), net_since: 0, motion: motion::Motion::new(w, h), fades: Default::default(), redrawn: Vec::new(), w, h, scale, screen: (pw, ph), screen_mm: None, outs_px: Vec::new(), fine: (0, 0), fonts, comp: Compositor::of_pixels(pw, ph, scale), clients: Vec::new(), aside: Vec::new(), client_room: 48 << 20, surface_events: Vec::new(), did: Vec::new(), undone: Vec::new(), turning: apps::Turn::New, bar_menus: Vec::new(), menu: None, key_list: None, own_keys: Default::default(), placing: None, desk: 0, desk_told: None, shots: shoot::Shots::default(), focus_client: None, press_client: None, clipboard: String::new(), clip_from: String::new(), clip_at: 0, centre: Centre::default(), net: 0, wifi: None, sheet: None, asking: None, carried: None, switcher: None, file_drag: None, text_drag: None, label: None, with: (false, false), with_next: (false, false), bar_drag: None, time_drag: false, drops: Vec::new(), next_drop: 0, wall, wins: Vec::new(), wall_kind: 0, outs: Vec::new(), parts: Vec::new(), wall_full: None, accent, clock,
             term: TermState::new(boot_log, p.prompt()),
-            files: FilesState { path: home.clone(), trail: Vec::new(), items: Vec::new(), sel: None, error: None, free: String::new(), note: String::new(), sub: Vec::new(), rail_counts: Vec::new(), devices: Vec::new(), scroll: 0.0, work: None, cut: Vec::new(), over: None, band: None, stale: None, read_at: 0, more: Vec::new(), from: None },
+            files: FilesState::at(home.clone()),
             notes: NotesState::default(),
             notes_edited: None,
             settings: SettingsState { look: sysui::LookState { scale: wish, ..Default::default() }, ..SettingsState::default() }, soft: SoftState::default(), prompt: None, elevate: None,
@@ -1860,6 +1861,11 @@ impl Desktop {
             }
         }
         self.files.sub = self.files.items.iter().map(|it| if it.folder { p.list(&Self::join(&path, &it.name)).ok().map(|v| v.len()) } else { None }).collect();
+        self.files.sort();
+        // (What is not known is left as it was, or the days are those in Greenwich.)
+        for (key, value) in p.config() {
+            match key.as_str() { "now" => self.files.now = value.parse().unwrap_or(0), "timezone" => self.files.zone = value, _ => {} }
+        }
         self.files.rail_counts = counted.iter().map(|c| p.list(c).ok().map(|v| v.len()).or((*c == trash && p.is_dir(c).is_none()).then_some(0))).collect();
         self.files.free = p.free_text_at(&path);
         self.files.note = p.sphere_note(&path);
@@ -2893,7 +2899,7 @@ impl Desktop {
         let (app, r) = (self.wins[i].app, self.wins[i].r);
         let none = Rect::new(0.0, 0.0, 0.0, 0.0);
         Some(match app {
-            App::Files => { let g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll); (apps::files_track(r.w, r.h), g.height, g.view, g.scroll) }
+            App::Files => { let g = apps::files_layout(&self.files, r.w, r.h, self.files.scroll); (g.track(r.w), g.height, g.view, g.scroll) }
             App::Terminal => {
                 let (total, rows) = apps::term_extent(&mut self.fonts, &self.term, r.w, r.h);
                 (apps::term_track(r.w, r.h), total as f32, rows as f32, total.saturating_sub(rows + self.term.scroll) as f32)
@@ -3126,14 +3132,18 @@ impl Desktop {
             self.navigate(&up, p);
             return Some(Redraw::Full);
         }
+        if let Some(k) = filelist::view_buttons(r.w).filter(|_| app == App::Files).and_then(|b| b.iter().position(|b| b.contains(lx, ly))) {
+            self.files_view(filelist::View { rows: k == 1, ..self.files.view }, p);
+            return Some(Redraw::Full);
+        }
+        let room = if app == App::Files { filelist::view_room(r.w) } else { 0.0 };
         let prints = match app { App::Files => self.files.printable().is_some(), App::Notes => !self.notes.path.is_empty(), _ => false };
-        if prints && printsheet::title_button(r.w).contains(lx, ly) { return Some(self.open_sheet(p)); }
+        if prints && printsheet::title_button(r.w - room).contains(lx, ly) { return Some(self.open_sheet(p)); }
         if app == App::Notes && !self.notes.path.is_empty() && printsheet::edit_button(r.w).contains(lx, ly) { return Some(self.edit_notes(p)); }
         if app == App::Files {
             self.lay_out();
             let last = self.files.trail.len().saturating_sub(1);
-            if let Some(k) = self.files.trail.iter().take(last).position(|(_, r)| r.contains(lx, ly)) {
-                let path = apps::crumbs(&self.files.path, &self.home, &self.files.devices).swap_remove(k).1;
+            if let Some(path) = self.files.trail.iter().take(last).find(|c| c.rect().contains(lx, ly)).map(|c| c.path.clone()) {
                 self.navigate(&path, p);
                 return Some(Redraw::Full);
             }
@@ -3197,7 +3207,7 @@ impl Desktop {
             }
             return None;
         }
-        let g = apps::files_layout(&self.files.items, w, h, self.files.scroll);
+        let g = apps::files_layout(&self.files, w, h, self.files.scroll);
         if let Some(i) = g.at(lx, ly) {
             let (ctrl, shift) = if held { self.with } else { (false, false) };
             if ctrl || shift {
@@ -3211,10 +3221,12 @@ impl Desktop {
             self.files_chose();
             return Some((i, false));
         }
+        self.lay_out();
+        if let Some(by) = self.files.heads.iter().find(|h| h.1.contains(lx, ly)).map(|h| h.0) { self.files_view(self.files.view.sorted(by), p); return None; }
         // Beside the items: none is chosen any more, unless Ctrl or Shift is held, and a box may be drawn from here.
         let more = held && (self.with.0 || self.with.1);
         if self.files.sel.is_some() && !more { self.files.choose(None); self.mark_content(App::Files); }
-        if held && ly > TITLE_H && ly < TITLE_H + g.view {
+        if held && ly > g.top && ly < g.top + g.view {
             let at = (lx, ly + g.scroll);
             self.files.band = Some(apps::Band { from: at, to: at, was: self.files.chosen(), moved: false });
         }
@@ -3411,7 +3423,7 @@ impl Desktop {
             }
             Some(App::Files) => {
                 let r = self.wins.last().map(|w| w.r).unwrap_or(Rect::new(0.0, 0.0, 770.0, 486.0));
-                let g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll);
+                let g = apps::files_layout(&self.files, r.w, r.h, self.files.scroll);
                 let n = g.slots.len();
                 let pos = self.files.sel.and_then(|i| g.slots.iter().position(|s| s.item == i));
                 let cols = g.cols;
@@ -4064,7 +4076,7 @@ impl Desktop {
         }
         let mut want: Vec<(&str, String)> = alloc::vec![("reader", String::from("off")), ("text", String::from("100")), ("contrast", String::from("off")),
             ("motion", String::from("full")), ("zoom", String::from("1")), ("smooth", String::from("on")), ("repeat", String::from("normal")), ("locale", String::from("en-GB")), ("keyboard", String::from("us")),
-            ("shelf", String::from(shelf::FIRST)), ("volume", String::from("100")), ("bell", String::from("on")), ("reopen", String::from("off")), ("scale", String::from("auto")),
+            ("shelf", String::from(shelf::FIRST)), ("volume", String::from("100")), ("bell", String::from("on")), ("reopen", String::from("off")), ("files", filelist::View::default().text()), ("scale", String::from("auto")),
             // (`picture` is where the person's own wallpaper is: before `wallpaper`, which may ask for it.)
             ("picture", String::new()), ("wallpaper", crate::theme::WALLPAPERS[0].to_lowercase()), ("accent", String::from("auto")), ("mode", String::from("light")), ("keys", String::new())];
         let mut saved = 0;
@@ -4100,7 +4112,7 @@ impl Desktop {
             match k {
                 "locale" | "keyboard" => self.run_quiet(&format!("{} {}", k, v), p),
                 "keys" => self.set_own_keys(&v),
-                "picture" | "wallpaper" | "accent" | "mode" | "shelf" | "volume" | "bell" | "reopen" | "scale" => { let _ = self.look_command(k, &v, p); }
+                "picture" | "wallpaper" | "accent" | "mode" | "shelf" | "volume" | "bell" | "reopen" | "files" | "scale" => { let _ = self.look_command(k, &v, p); }
                 _ => { let _ = self.access_command(k, &v); }
             }
         }
@@ -4348,7 +4360,16 @@ impl Desktop {
 
     /// What the reader and the keyboard need to know of text that is laid out as it is drawn.
     fn lay_out(&mut self) {
-        if self.idx(App::Files).is_some() { self.files.trail = apps::trail(&mut self.fonts, &self.files.path, &self.home, &self.files.devices); }
+        if let Some(r) = self.idx(App::Files).map(|i| self.wins[i].r) {
+            let s = &self.files;
+            let end = apps::trail_end(r.w, s.printable().is_some());
+            let trail = apps::trail(&mut self.fonts, &s.path, &self.home, &s.devices, end);
+            // (Headings that scrolled away are nowhere.)
+            let g = apps::files_layout(s, r.w, r.h, s.scroll);
+            let y = g.heads_y().filter(|y| *y >= TITLE_H && *y + 24.0 < TITLE_H + g.view);
+            let heads = y.map_or(Vec::new(), |y| filelist::columns(&mut self.fonts, s, r.w - RAIL_W - 40.0).heads(RAIL_W + 20.0, y, 22.0));
+            (self.files.trail, self.files.heads) = (trail, heads);
+        }
         let w = self.idx(App::Software).map(|i| self.wins[i].r.w);
         self.soft.about = match (w, self.soft.detail().cloned()) { (Some(w), Some(d)) => sysui::sheet_about(&mut self.fonts, &d, w), _ => Vec::new() };
     }

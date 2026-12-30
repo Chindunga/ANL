@@ -76,6 +76,12 @@ impl Canvas {
     /// A small sign that says something in its colour `c`, of which it has `a` behind the words. Returns the colour for these.
     #[must_use]
     pub fn tinted(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, c: Color, a: f32, pal: &Pal) -> Color {
+        if self.strong {
+            let ink = readable(c, BLACK, LEAST);
+            self.fill_rrect(x, y, w, h, r, BLACK, 1.0);
+            self.stroke_rrect(x, y, w, h, r, 1.0, ink, 1.0);
+            return ink;
+        }
         self.fill_rrect(x, y, w, h, r, c, a);
         // (It is on a card or on the window itself.)
         let ground = |on: Color| mix(on, c, a);

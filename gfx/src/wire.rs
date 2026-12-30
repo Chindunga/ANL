@@ -115,7 +115,7 @@ macro_rules! choice {
     };
 }
 
-record!(Item { name, folder, public, size, encrypted, system });
+record!(Item { name, folder, public, size, encrypted, system, changed });
 record!(Person { name, admin });
 record!(FileWork { files, bytes, of, at });
 record!(Vol { name, path, fs, read_only, shared });
@@ -399,7 +399,7 @@ mod tests {
         fn list(&mut self, path: &str) -> Result<Vec<Item>, String> {
             self.calls += 1;
             if path == "/nope" { return Err("no such folder".into()); }
-            Ok(vec![Item { name: "a.txt".into(), folder: false, public: true, size: 12, encrypted: false, system: false }])
+            Ok(vec![Item { name: "a.txt".into(), folder: false, public: true, size: 12, encrypted: false, system: false, changed: 5 }])
         }
         fn read_text(&mut self, _: &str) -> Result<String, String> { Ok("hi".into()) }
         fn is_dir(&mut self, p: &str) -> Option<bool> { Some(p == "/") }

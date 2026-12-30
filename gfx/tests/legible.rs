@@ -16,7 +16,13 @@ fn control(o: &mut One, app: App, b: aurora_gfx::desktop::Rect) {
 }
 
 /// The windows of the system, page by page.
-const WINDOWS: [(&str, Scene); 6] = [
+const WINDOWS: [(&str, Scene); 7] = [
+    ("a list", |o| {
+        let w = o.d.wins.iter().find(|w| w.app == App::Files).unwrap().r.w;
+        control(o, App::Files, aurora_gfx::filelist::view_buttons(w).unwrap()[1]);
+        assert!(o.d.files.view.rows);
+        o.key(Key::Down);
+    }),
     ("settings", |o| {
         o.d.ensure_open(App::Settings, &mut o.p);
         let w = o.d.wins.iter().find(|w| w.app == App::Settings).unwrap().r.w;

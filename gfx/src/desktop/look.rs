@@ -15,6 +15,7 @@ pub fn known(key: &str, value: &str) -> bool {
         "keys" => crate::keys::Own::parse(value).is_some(),
         "volume" => crate::volume::parse(value).is_some(),
         "shelf" => shelf::known(value),
+        "files" => filelist::View::parse(value).is_some(),
         "bell" | "reopen" => matches!(value, "on" | "off"),
         "scale" => value == "auto" || value.parse().ok().and_then(Scale::from_percent).is_some(),
         "picture" => value.starts_with('/') && !value.contains(char::is_control),
@@ -247,6 +248,7 @@ impl Desktop {
             "keys" => self.own_keys.text(),
             "volume" => self.volume_now(),
             "shelf" => self.shelf_kept(),
+            "files" => self.files.view.text(),
             "bell" => String::from(if self.bell_on() { "on" } else { "off" }),
             "reopen" => String::from(if self.settings.look.again { "on" } else { "off" }),
             "scale" => self.settings.look.scale.map_or(String::from("auto"), |s| format!("{}", s.percent())),
@@ -262,6 +264,7 @@ impl Desktop {
             "keys" => self.set_own_keys(value),
             "volume" => self.volume_kept(value, p),
             "shelf" => self.shelf_set(value, p),
+            "files" => if let Some(v) = filelist::View::parse(value) { self.files_shown(v); },
             "bell" => self.bell_kept(value == "on"),
             "reopen" => { self.again_set(value == "on", p); out.push(format!("{}windows: {} at the next sign-in", ok, if value == "on" { "opened again" } else { "not opened again" })); }
             "mode" => { self.set_theme(value == "dark"); self.mark(App::Settings); out.push(format!("{}appearance: {}", ok, value)); }
@@ -294,6 +297,7 @@ impl Desktop {
         self.own_asked = None;
         self.own_keys = Default::default();
         self.shelf_forget();
+        self.files_shown(Default::default());
         self.settings.look.own.clear();
         self.settings.look.own_thumb = None;
         if self.wall_kind == OWN_WALL { self.set_look(0, self.settings.look.accent); }

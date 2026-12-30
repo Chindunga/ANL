@@ -28,6 +28,7 @@ pub mod wifimenu;
 pub mod volume;
 pub mod printers;
 pub mod printsheet;
+pub mod filelist;
 pub mod filesheet;
 pub mod remote;
 pub mod scale;

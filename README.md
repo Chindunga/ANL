@@ -358,7 +358,8 @@ For native console programs, see the [versioned console ABI](docs/NATIVE-CONSOLE
 - Files makes folders (Ctrl+N), gives other names (F2), copies and moves (Ctrl+C, Ctrl+X and Ctrl+V, or dragging onto a
   folder or a place at the side). Delete puts things into the Trash, from where File > Put Back returns them;
   Shift+Delete deletes for good, after a question. Shift or Ctrl with a click, Shift with the arrows and Ctrl+A choose
-  several. A long copy shows how far it is and has a Stop button.
+  several. A long copy shows how far it is and has a Stop button. A press on a heading (Name, Changed, Kind, Size) sorts;
+  the two buttons in the title bar show folders as cards or in one list with the files.
 - Ctrl+P (or Print in the title bar) prints the file chosen in Files or open in
   Notes: pick a printer with Up and Down, then Enter. Tab goes on to the copies, paper, sides, colour and pages,
   as far as the printer has them. An administrator finds and adds printers in Settings > Printers; one on USB is there as soon as it is plugged in.

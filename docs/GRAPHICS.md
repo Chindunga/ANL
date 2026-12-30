@@ -53,6 +53,13 @@ draws the sheet that asks for a name or whether to delete, and three `Provider` 
 
 - **Nothing is written over.** A copy beside its original, or where the name is taken, gets the next free name ("letter
   copy.txt", "letter copy 2.txt"). A move or a new name that is taken is refused and says so.
+- **Folders are cards over the list of files, or rows in one list with them.** Two buttons in the title bar change it, and
+  the View menu. A press on the heading of a column sorts by name, date, kind or size, the largest and the newest first; a
+  second press turns it round. Folders stay together before the files. Names go by what a person reads: "file 2" before "file 10",
+  capital and small letters alike. In a list the headings stay in sight. When a window has no room, the date goes first, then the
+  kind. Each person's choice is kept (`files` in `~/.aura-prefs`). `gfx/src/filelist.rs` has the orders and the columns.
+- **The way to a folder** in the title bar always ends with the folder itself. If there is no room, the first ones give way to three dots,
+  which lead to the last of them.
 - **Dragging** onto a folder or a place at the side moves within a volume and copies to another one. The folder that would
   take it has an outline. Let go anywhere else, nothing happens.
 - **Several at once.** Shift with an arrow, Home or End, or with a click, chooses all from where the choosing began; Ctrl

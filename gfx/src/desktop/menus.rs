@@ -123,6 +123,16 @@ impl Desktop {
             "View" => {
                 if is(App::Terminal) { v.push(Item::new("Clear", Cmd::Clear).keys("Ctrl+L")); }
                 if is(App::TaskManager) { v.extend(TaskView::ALL.map(|t| Item::new(t.label(), Cmd::Tasks(t)).tick(self.tasks.view == t))); }
+                if is(App::Files) {
+                    let view = self.files.view;
+                    v.push(Item::new("Folders as Cards", Cmd::Files(View { rows: false, ..view })).tick(!view.rows));
+                    v.push(Item::new("Everything as a List", Cmd::Files(View { rows: true, ..view })).tick(view.rows));
+                    for by in By::ALL {
+                        let it = Item::new(by.choice(), Cmd::Files(if by == view.by { view } else { view.sorted(by) })).tick(by == view.by);
+                        v.push(if by == By::Name { it.part() } else { it });
+                    }
+                    v.push(Item::new("The Other Way Round", Cmd::Files(view.sorted(view.by))));
+                }
                 v.push(Item::new("Dark Appearance", Cmd::Dark).keys(self.key_for("dark")).tick(self.dark).part());
                 v.push(Item::new("Zoom In", Cmd::Zoom(1)).keys(self.key_for("zoom-in")).on(self.zoom < ZOOM_MAX).part());
                 v.push(Item::new("Zoom Out", Cmd::Zoom(-1)).keys(self.key_for("zoom-out")).on(self.zoom > 1));
@@ -274,8 +284,8 @@ impl Desktop {
         if ly < TITLE_H { return self.menu_on(On::Window, (x, y), false); }
         let on = match app {
             App::Files if lx >= RAIL_W && self.files.error.is_none() => {
-                let g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll);
-                if ly >= TITLE_H + g.view { return Redraw::Full; }
+                let g = apps::files_layout(&self.files, r.w, r.h, self.files.scroll);
+                if ly >= g.top + g.view || ly < g.top { return Redraw::Full; }
                 let hit = g.at(lx, ly);
                 // What is chosen already stays so, with all that is chosen besides.
                 if hit.is_none() || hit.is_some_and(|i| !self.files.is_chosen(i)) { self.files.choose(hit); self.files_chose(); }
@@ -302,11 +312,11 @@ impl Desktop {
         let Some((app, r)) = self.wins.last().filter(|w| !w.min).map(|w| (w.app, w.r)) else { return Redraw::None };
         let (on, x, y) = match app {
             App::Files if self.files.error.is_none() => {
-                let mut g = apps::files_layout(&self.files.items, r.w, r.h, self.files.scroll);
+                let mut g = apps::files_layout(&self.files, r.w, r.h, self.files.scroll);
                 match self.files.sel.and_then(|i| g.slots.iter().position(|s| s.item == i)) {
                     Some(k) => {
                         let to = g.reveal(k);
-                        if to != self.files.scroll { self.files.scroll = to; self.mark_content(app); g = apps::files_layout(&self.files.items, r.w, r.h, to); }
+                        if to != self.files.scroll { self.files.scroll = to; self.mark_content(app); g = apps::files_layout(&self.files, r.w, r.h, to); }
                         let s = &g.slots[k];
                         (On::Items, s.x + 30.0, s.y + s.h * 0.6)
                     }
@@ -447,6 +457,7 @@ impl Desktop {
             Cmd::Tasks(v) => { self.task_tab(v, p); self.mark(App::TaskManager); }
             Cmd::Dark => self.choose_mode(!self.dark, p),
             Cmd::Zoom(d) => { self.zoom_key(d, p); }
+            Cmd::Files(view) => self.files_view(view, p),
             Cmd::Smooth => self.run_quiet(if self.access.smooth { "a11y smooth off" } else { "a11y smooth on" }, p),
             Cmd::Up => { let up = aurafs_parent(&self.files.path); self.navigate(&up, p); }
             Cmd::Folder(path) => { let path = apps::expand(path, &self.home); self.navigate(&path, p); self.ensure_open(App::Files, p); }

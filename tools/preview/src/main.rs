@@ -267,6 +267,7 @@ fn main() {
     if only == "disks" { disks(&mut d, &mut s); return; }
     if only == "motion" { motion(&mut d, &mut s); return; }
     if only == "damage" { std::process::exit(damage(&mut d, &mut s)); }
+    if only == "list" { return list(&mut d, &mut s); }
     if only == "scroll" { std::process::exit(scroll(&mut d, &mut s)); }
     if only == "shelf" { return shelf(&mut d); }
     if only == "extend" { std::process::exit(extend(&mut d, &mut s)); }
@@ -738,6 +739,31 @@ fn extend(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     if bad == 0 { println!("extend: all checks passed"); 0 } else { 1 }
 }
 
+/// Files with folders in a list, in several orders and widths, and a path with no room for all of it.
+fn list(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
+    use aurora_gfx::{filelist, App};
+    let press = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, x: f32, y: f32| { for down in [true, false] { d.handle(Event::Pointer { x: x as i32, y: y as i32 }, s); d.handle(Event::Button(down), s); } };
+    let show = |d: &mut Desktop, name: &str| { d.render(); save(d.back(), name); };
+    for l in ["put notes.txt a longer text than the others have", "nest Work", "nest Work/A project with a long name", "nest Work/A project with a long name/Second quarter", "nest Work/A project with a long name/Second quarter/Reports"] { s.exec(l); }
+    d.navigate("/home/alice", s);
+    let r = |d: &Desktop| d.wins.iter().find(|w| w.app == App::Files).unwrap().r;
+    show(d, "list-cards");
+    let (w, b) = (r(d), filelist::view_buttons(r(d).w).unwrap()[1]);
+    press(d, s, w.x + b.x + 12.0, w.y + b.y + 12.0);
+    show(d, "list");
+    d.handle(Event::Key(Key::Down), s);
+    d.handle(Event::Key(Key::Down), s);
+    press(d, s, w.x + w.w - 50.0, w.y + 62.0);
+    show(d, "list-size");
+    d.navigate("/home/alice/Work/A project with a long name/Second quarter/Reports", s);
+    show(d, "list-deep");
+    d.navigate("/", s);
+    show(d, "list-root");
+    d.handle(Event::Key(Key::MaximizeWindow), s);
+    for _ in 0..60 { d.tick(20_000, s); d.render(); }
+    show(d, "list-wide");
+}
+
 /// The wheel, scroll bars and keys in every window that holds more than it shows. Nonzero if something fails.
 fn scroll(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     use aurora_gfx::App;
@@ -757,7 +783,7 @@ fn scroll(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     d.navigate("/public", s);
     d.render();
     let f = rect(d, App::Files);
-    let (all, geo) = (d.files.items.len(), |d: &Desktop| aurora_gfx::apps::files_layout(&d.files.items, f.w, f.h, d.files.scroll));
+    let (all, geo) = (d.files.items.len(), |d: &Desktop| aurora_gfx::apps::files_layout(&d.files, f.w, f.h, d.files.scroll));
     let g = geo(d);
     check(all > 49 && g.slots.len() == all && g.height > 2.0 * g.view, &format!("every one of the {all} items has a place, over {:.0} px of which {:.0} show", g.height, g.view));
     save(d.back(), "scroll-files-top");
@@ -789,7 +815,7 @@ fn scroll(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     key(d, s, Key::PageDown); check(d.files.scroll > geo(d).view, "Page Down turns a page");
     // The handle: taken, moved to the bottom beside the bar, let go.
     key(d, s, Key::Home);
-    let h = aurora_gfx::apps::bar_handle(aurora_gfx::apps::files_track(f.w, f.h), g.height, g.view, 0.0).unwrap();
+    let h = aurora_gfx::apps::bar_handle(g.track(f.w), g.height, g.view, 0.0).unwrap();
     to(d, s, f.x + h.x + 2.0, f.y + h.y + 5.0); press(d, s, true);
     to(d, s, f.x + h.x - 60.0, f.y + 2000.0); d.render();
     check(d.files.scroll == g.height - g.view, "the handle scrolls to the end");

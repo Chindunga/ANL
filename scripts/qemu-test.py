@@ -2200,10 +2200,14 @@ def system_controls(q, tag, key, require):
     key("ret", r"reader: Files, window")
     key("tab", r"reader: Enclosing Folder, button")
     n = q.mark()
-    for _ in range(3):
-        if re.search(r"reader: [^\n]*list item, selected, \d of \d", log()[n:]): break
+    for _ in range(6):
+        if re.search(r"reader: Sort by Name, ", log()[n:]): break
         key("tab", r"reader: [^\n]+")
-    require(r"reader: Search, button", n); require(r"reader: [^\n]*list item, selected, \d of \d", n)
+    require(r"reader: Folders as Cards, list item, selected, 1 of 2", n); require(r"reader: Search, button", n); require(r"reader: Home, list item, selected, \d of \d", n)
+    # The headings of its columns: along them with the arrows, and sorted with Enter.
+    require(r"reader: Sort by Name, list item, ascending, selected, 1 of \d", n)
+    key("right", r"reader: Sort by [^\n]*, list item, 2 of \d"); key("left", r"reader: Sort by Name, list item, ascending, selected"); key("ret", r"files: view name down(?=\s)")
+    key("ret", r"files: view name(?=\s)")
     key("alt-shift-tab", r"reader: Terminal, window")
     # Task Manager: a process is chosen with the arrows, End process is a button, and what it asks is said.
     key("ctrl-shift-esc", r"reader: Task Manager, window")
@@ -6434,6 +6438,13 @@ def files_work(q, require):
     require(r"files: delete Reise: done", k, 15); require(r"files: delete Rom: done", k, 15)
     if len(re.findall(r"files: deleting", log()[k:])) != 2: failures.append("files: deleted without the question")
     q.click(510, 278); require(r"files: /home/alice \(", k, 15)
+    # Everything as a list, and sorted the other way by a press on the heading; it is kept, and back again from the menu.
+    k = q.mark(); q.click(191, 16); require(r"menu: View", k, 15); keys("e", "ret"); require(r"files: view name rows(?=\s)", k, 15)
+    k = q.mark(); q.click(732, 212); require(r"files: view name down rows(?=\s)", k, 15); q.shot("files-list")
+    k = q.mark(); q.click(740, 250); require(r"files: select \w+", k, 15)
+    q.click(100, 300); q.run("read ~/.aura-prefs", r"out: files name down rows")
+    k = q.mark(); q.click(*on_shelf(q, "Files")); require(r"focus=Files", k, 15); q.click(191, 16); require(r"menu: View", k, 15); keys("t", "ret"); require(r"files: view name rows(?=\s)", k, 15)
+    k = q.mark(); q.click(191, 16); require(r"menu: View", k, 15); keys("f", "ret"); require(r"files: view name(?=\s)", k, 15)
     n = q.mark(); q.click(100, 300); q.run("look ~"); q.run("look ~/Library/Trash"); time.sleep(1)
     if re.search(r"Reise|Rom\b", re.sub(r"files: [^\n]*", "", log()[n:])): failures.append("files: the folders are still there")
 

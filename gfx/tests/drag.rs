@@ -277,13 +277,13 @@ fn files_onto_the_terminal() {
     let i = t.d.wins.iter().position(|w| w.app == App::Files).unwrap();
     (t.d.wins[i].r.x, t.d.wins[i].r.y) = (500.0, 60.0);
     t.d.files.path = "/home/alice".into();
-    let item = |n: &str| Item { name: n.into(), folder: false, public: false, size: 1, encrypted: false, system: false };
+    let item = |n: &str| Item { name: n.into(), folder: false, public: false, size: 1, encrypted: false, system: false, changed: 0 };
     t.d.files.items = vec![item("a.txt"), item("my letter.txt")];
     t.d.set_theme(false);
     t.show();
     let r = t.d.wins[i].r;
     let spot = |t: &T, k: usize| {
-        let g = aurora_gfx::apps::files_layout(&t.d.files.items, r.w, r.h, 0.0);
+        let g = aurora_gfx::apps::files_layout(&t.d.files, r.w, r.h, 0.0);
         let c = g.slots.iter().find(|s| s.item == k).unwrap();
         ((r.x + c.x + c.w * 0.5) as i32, (r.y + c.y + c.h * 0.5) as i32)
     };

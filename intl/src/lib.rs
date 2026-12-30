@@ -160,17 +160,16 @@ impl Locale {
         self.digits(&format!("{}:{:02} {}", h12, min, if h < 12 { self.am } else { self.pm }))
     }
 
+    /// A day of this year.
+    pub fn day(&self, day: u32, month: u32) -> String {
+        let (d, mo) = (self.digits(&format!("{}", day)), self.months[(month.clamp(1, 12) - 1) as usize]);
+        match self.tag { "en-US" => format!("{} {}", mo, d), "de-DE" => format!("{}. {}", d, mo), _ => format!("{} {}", d, mo) }
+    }
+
     /// The top bar's clock: weekday, day, month and time. `weekday` is 0 for Monday.
     pub fn bar_clock(&self, weekday: u32, day: u32, month: u32, h: u32, min: u32) -> String {
         let wd = self.weekdays[(weekday % 7) as usize];
-        let mo = self.months[(month.clamp(1, 12) - 1) as usize];
-        let d = self.digits(&format!("{}", day));
-        let t = self.time(h, min);
-        match self.tag {
-            "en-US" => format!("{} {} {}  {}", wd, mo, d, t),
-            "de-DE" => format!("{} {}. {}  {}", wd, d, mo, t),
-            _ => format!("{} {} {}  {}", wd, d, mo, t),
-        }
+        format!("{} {}  {}", wd, self.day(day, month), self.time(h, min))
     }
 }
 

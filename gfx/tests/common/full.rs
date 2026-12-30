@@ -9,7 +9,7 @@ impl Full {
     fn ask(&mut self, what: impl Into<String>) -> Result<String, String> { let what = what.into(); self.asked.push(what.clone()); Ok(format!("done: {what}")) }
 }
 
-pub fn item(name: &str, folder: bool) -> Item { Item { name: name.into(), folder, public: false, size: 10, encrypted: true, system: false } }
+pub fn item(name: &str, folder: bool) -> Item { Item { name: name.into(), folder, public: false, size: 10, encrypted: true, system: false, changed: 0 } }
 
 impl Provider for Full {
     fn user_name(&self) -> String { "alice".into() }
