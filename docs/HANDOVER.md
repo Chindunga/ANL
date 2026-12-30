@@ -22,7 +22,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
-| (the commit with this line) | Faster frames (claude) | GRAPHICS.md, "What a frame costs": `gfx/src/rows.rs` (new loops over pixels belong there, with a test against the plain way), `Compositor::{refresh, check_bare}`, `Desktop::bare` |
+| (the commit with this line) | AGX pictures at other sizes (claude) | AGX.md, "Speed": `render::sample`, `render::mixed` in `gfx/src/agx.rs`, `rows::{over, is_plain}` |
+| `e156b0b` | Faster frames (claude) | GRAPHICS.md, "What a frame costs": `gfx/src/rows.rs` (new loops over pixels belong there, with a test against the plain way), `Compositor::{refresh, check_bare}`, `Desktop::bare` |
 | `1f1354b` | Programs behind other windows (claude) | SDK.md, "Focus": `Ui::in_front`, `Theme::palette_behind` in `appkit`; test `behind_another_window_nothing_is_in_colour` |
 | `32c08b7` | Many draws from one buffer (claude) | AGX.md, "Pipelines, groups and passes": the third number of `Draw::counts`; `Worker::pass` in `gfx/src/agx/compute/draw.rs`; rule `counted` in `gfx/tests/compute/rules.rs` |
 | `83e2161` | Long words, large letters (claude) | DESIGN.md, "Prism": test `gfx/tests/wordy.rs` draws every scene and window in German, French, Arabic and Hebrew with letters of four sizes; what fits is decided with `Fonts::{largest, fit, alike, apart, draw_in}`, not by hand |

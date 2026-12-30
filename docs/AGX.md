@@ -400,6 +400,12 @@ tests written/run, verification result, assumptions and remaining defects.
   The gain is from shorter ways for opaque pixels and a table for the way back
   to sRGB. The full formulas are kept in the tests, which hold both to be equal:
   all 65,536 light values, and blending and mixing in both colour spaces.
+  Since then (2026-12-30) rows are drawn in runs: where the pixels to mix have
+  one colour in each row, as most of a window and the shadow above and below it,
+  one answer serves sixteen; one colour that only covers more or less, as at the
+  sides of a shadow, needs no division; and what goes over the screen does so
+  four pixels at a time (`rows::over`). With the settings of the image a step of
+  a window that opens at 1280 by 800 took 16 ms and takes 8, pixel for pixel the same.
 - **What an image's numbers mean** (`gfx/src/agx/colors.rs`, AGX 0.2.0). Every
   `ImageDesc` carries a `ColorInfo`: how the colours are encoded (`Srgb`, the
   default, or `Linear`: the numbers are the light) and what the fourth byte is

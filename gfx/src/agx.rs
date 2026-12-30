@@ -467,7 +467,7 @@ pub mod commands {
 /// No presentation, shader, or hardware capabilities are implied.
 pub mod render {
     use super::{commands::{self, Command, CommandBuffer, Draw, Encoder, Texture}, resources::{BlitViews, ImageHandle, ImagePool}, colors::ColorInfo, Format};
-    use crate::canvas::Color;
+    use crate::{canvas::Color, rows::is_plain};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Area {
@@ -604,26 +604,34 @@ pub mod render {
     fn mixed((above, below, fy): (&[[u8; 4]], &[[u8; 4]], u64), (x0, x1, fx): (usize, usize, u64), space: ColorSpace) -> [u8; 4] {
         let four = [above[x0], above[x1], below[x0], below[x1]];
         // Of one colour, as most of a window is: however they are mixed, that is what comes out.
-        if four[0] == four[1] && four[0] == four[2] && four[0] == four[3] { return if four[0][3] == 0 { [0; 4] } else { four[0] }; }
-        let one = 65536u64;
-        let weights = [(one-fx)*(one-fy), fx*(one-fy), (one-fx)*fy, fx*fy];
-        if four.iter().all(|p| p[3] == 255) {
-            // Nothing to divide by: the weights are 1 << 32 together.
-            let channel = |c: usize| encode_channel(((0..4).map(|i| decode_channel(four[i][c], space) * weights[i]).sum::<u64>() + (1 << 31)) >> 32, space);
+        let [first, others @ ..] = four.map(u32::from_le_bytes);
+        let differ = others.iter().fold(0, |d, p| d | (p ^ first));
+        if differ == 0 { return if four[0][3] == 0 { [0; 4] } else { four[0] }; }
+        // (Written out, for a build that makes a loop out of every loop. The weights are 1 << 32 together.)
+        let (gx, gy) = (65536 - fx, 65536 - fy);
+        let w = [gx * gy, fx * gy, gx * fy, fx * fy];
+        let sum = |v: [u64; 4]| v[0] * w[0] + v[1] * w[1] + v[2] * w[2] + v[3] * w[3];
+        let round = |sum: u64| (sum + (1 << 31)) >> 32;
+        let plain = |c: usize| [u64::from(four[0][c]), u64::from(four[1][c]), u64::from(four[2][c]), u64::from(four[3][c])];
+        // Of one colour that covers more here and less there, as a shadow is.
+        if differ & 0x00FF_FFFF == 0 {
+            let a = round(sum(plain(3))) as u8;
+            return if a == 0 { [0; 4] } else { [four[0][0], four[0][1], four[0][2], a] };
+        }
+        let light = |c: usize| { let p = |i: usize| decode_channel(four[i][c], space); [p(0), p(1), p(2), p(3)] };
+        if four[0][3] & four[1][3] & four[2][3] & four[3][3] == 255 {
+            // Nothing to divide by.
+            if space == ColorSpace::Encoded { return [round(sum(plain(0))) as u8, round(sum(plain(1))) as u8, round(sum(plain(2))) as u8, 255]; }
+            let channel = |c: usize| encode_channel(round(sum(light(c))), space);
             return [channel(0), channel(1), channel(2), 255];
         }
-        let mut alpha = 0u64;
-        let mut colors = [0u64;3];
-        for (p, weight) in four.iter().zip(weights) {
-            let aw = u64::from(p[3])*weight;
-            alpha += aw;
-            for c in 0..3 { colors[c] += decode_channel(p[c], space)*aw; }
-        }
-        let a = ((alpha + (1u64<<31)) >> 32) as u8;
-        if a == 0 { return [0;4]; }
-        [encode_channel((colors[0]+alpha/2)/alpha, space), encode_channel((colors[1]+alpha/2)/alpha, space), encode_channel((colors[2]+alpha/2)/alpha, space), a]
+        let covers = plain(3);
+        let alpha = sum(covers);
+        let a = round(alpha) as u8;
+        if a == 0 { return [0; 4]; }
+        let channel = |c: usize| { let l = light(c); encode_channel((sum([l[0] * covers[0], l[1] * covers[1], l[2] * covers[2], l[3] * covers[3]]) + alpha / 2) / alpha, space) };
+        [channel(0), channel(1), channel(2), a]
     }
-
 
     /// A pixel to draw on: four bytes of an image, or one of a screen (0x00RRGGBB), which covers all.
     pub(super) trait Pixel: Sized {
@@ -631,7 +639,18 @@ pub mod render {
         fn set(&mut self, pixel: [u8; 4]);
         fn over(&mut self, rgb: [u8; 3], alpha: u8, space: ColorSpace);
         fn copy(line: &mut [Self], from: &[[u8; 4]]) { for (to, p) in line.iter_mut().zip(from) { to.set(*p); } }
+        /// `from` over the line, each as much as it and `opacity` cover.
+        fn over_all(line: &mut [Self], from: &[[u8; 4]], opacity: u8, space: ColorSpace) {
+            for (to, p) in line.iter_mut().zip(from) { to.over([p[0], p[1], p[2]], part(p[3], opacity), space); }
+        }
     }
+    /// `opacity` of what covers `alpha`.
+    #[inline(always)]
+    fn part(alpha: u8, opacity: u8) -> u8 { ((u32::from(alpha) * u32::from(opacity) + 127) / 255) as u8 }
+    /// Pixels are drawn in runs of at most so many.
+    const RUN: usize = 64;
+    /// And so many at a time are looked at whether they need to be mixed.
+    const PLAIN: usize = 16;
     impl Pixel for [u8; 4] {
         fn set(&mut self, pixel: [u8; 4]) { *self = pixel; }
         fn over(&mut self, rgb: [u8; 3], alpha: u8, space: ColorSpace) { blend_pixel_space(self, rgb, alpha, space) }
@@ -645,6 +664,10 @@ pub mod render {
             let mut mixed = [r, g, b];
             if alpha == u8::MAX { mixed = rgb } else { blend_on_opaque(&mut mixed, rgb, alpha, space) }
             self.set([mixed[0], mixed[1], mixed[2], 255]);
+        }
+        fn over_all(line: &mut [Self], from: &[[u8; 4]], opacity: u8, space: ColorSpace) {
+            if space != ColorSpace::Encoded { for (to, p) in line.iter_mut().zip(from) { to.over([p[0], p[1], p[2]], part(p[3], opacity), space); } return; }
+            crate::rows::over(line, from, opacity);
         }
     }
 
@@ -810,17 +833,15 @@ pub mod render {
         let (mix_in, blend_in) = (source.mixing(color_space), target.mixing(color_space));
         // In the middle of a pixel of the target, in u128 for all sizes there are.
         let near = |i: u64, size: usize, of: u64| (((2 * u128::from(i) + 1) * size as u128) / (2 * u128::from(of))) as usize;
-        let put = |out: &mut P, mut pixel: [u8; 4]| {
-            if swizzle { pixel.swap(0, 2); }
-            if let Some(turn) = turn { for c in &mut pixel[..3] { *c = turn[*c as usize]; } }
+        let put = |out: &mut [P], run: &mut [[u8; 4]]| {
+            if swizzle { for p in &mut *run { p.swap(0, 2); } }
+            if let Some(turn) = turn { for p in &mut *run { for c in &mut p[..3] { *c = turn[*c as usize]; } } }
             match blend {
-                TextureBlend::Replace => { if covers { pixel[3] = 255; } out.set(pixel) }
-                TextureBlend::SourceOver(opacity) => {
-                    let alpha = ((u32::from(pixel[3]) * u32::from(opacity) + 127) / 255) as u8;
-                    out.over([pixel[0], pixel[1], pixel[2]], alpha, blend_in);
-                }
+                TextureBlend::Replace => { if covers { for p in &mut *run { p[3] = 255; } } P::copy(out, run) }
+                TextureBlend::SourceOver(opacity) => P::over_all(out, run, opacity, blend_in),
             }
         };
+        let mut run = [[0u8; 4]; RUN];
         // Of the same size each pixel is one of the image, with either filter; but for the colours a wholly clear one hides,
         // which `Linear` leaves out.
         let same = sw as u64 == dw && sh as u64 == dh && (filter == Filter::Nearest || blend != TextureBlend::Replace);
@@ -830,12 +851,16 @@ pub mod render {
                 let at = (st + (y as i64 - dt) as usize) * from + (sl + (l as i64 - dl) as usize) * 4;
                 let line = views.source[at..at + out.len() * 4].as_chunks().0;
                 if blend == TextureBlend::Replace && !swizzle && !covers && turn.is_none() { P::copy(out, line); continue; }
-                for (out, p) in out.iter_mut().zip(line) { put(out, *p); }
+                for (out, line) in out.chunks_mut(RUN).zip(line.chunks(RUN)) {
+                    let run = &mut run[..line.len()];
+                    run.copy_from_slice(line);
+                    put(out, run);
+                }
             }
             return;
         }
         // Which pixels a column mixes is found once for all rows, for as many columns at a time as there is room.
-        let mut columns = [(0, 0, 0); 64];
+        let mut columns = [(0, 0, 0); RUN];
         for l in (l..r).step_by(columns.len()) {
             let n = columns.len().min(r - l);
             for (i, c) in columns[..n].iter_mut().enumerate() {
@@ -844,19 +869,24 @@ pub mod render {
             }
             for y in t..b {
                 let row = (y as i64 - dt) as u64;
-                let out = views.target[y * to + l..][..n].iter_mut().zip(&columns);
                 match filter {
                     Filter::Nearest => {
                         let line = &views.source[(st + near(row, sh, dh)) * from + sl * 4..];
-                        for (out, c) in out { let at = c.0 * 4; put(out, [line[at], line[at + 1], line[at + 2], line[at + 3]]); }
+                        for (p, c) in run[..n].iter_mut().zip(&columns) { let at = c.0 * 4; *p = [line[at], line[at + 1], line[at + 2], line[at + 3]]; }
                     }
                     Filter::Linear => {
                         let (y0, y1, fy) = axis_sample(row, dh, sh);
                         let line = |y: usize| &views.source[(st + y) * from + sl * 4..][..sw * 4].as_chunks().0[..];
                         let rows = (line(y0), line(y1), fy);
-                        for (out, c) in out { put(out, mixed(rows, *c, mix_in)); }
+                        for (run, columns) in run[..n].chunks_mut(PLAIN).zip(columns[..n].chunks(PLAIN)) {
+                            // Where both rows have one colour (most of a window, and above and below it its shadow) all of these are alike.
+                            let (from, to) = (columns[0].0, columns[columns.len() - 1].1 + 1);
+                            if to - from <= 4 * PLAIN && is_plain(&rows.0[from..to]) && is_plain(&rows.1[from..to]) { run.fill(mixed(rows, columns[0], mix_in)); continue; }
+                            for (p, c) in run.iter_mut().zip(columns) { *p = mixed(rows, *c, mix_in); }
+                        }
                     }
                 }
+                put(&mut views.target[y * to + l..][..n], &mut run[..n]);
             }
         }
     }

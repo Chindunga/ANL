@@ -39,6 +39,20 @@ mod sse2 {
             // SAFETY: `p` is 16 bytes that may be written, and this store asks for no alignment.
             unsafe { _mm_storeu_si128(p.as_mut_ptr().cast(), self.0) }
         }
+        /// Bytes red, green, blue and alpha of each.
+        #[inline(always)]
+        pub fn bytes(p: &[[u8; 4]; 4]) -> Four {
+            // SAFETY: `p` is 16 bytes that may be read, and this load asks for no alignment.
+            Four(unsafe { _mm_loadu_si128(p.as_ptr().cast()) })
+        }
+        /// Without the upper byte of each.
+        #[inline(always)]
+        pub fn rgb(self) -> Four { Four(op!(_mm_and_si128(self.0, _mm_set1_epi32(0x00FF_FFFF)))) }
+        /// `self`, and where `a` and `b` differ.
+        #[inline(always)]
+        pub fn or_differ(self, a: Four, b: Four) -> Four { Four(op!(_mm_or_si128(self.0, _mm_xor_si128(a.0, b.0)))) }
+        #[inline(always)]
+        pub fn is_none(self) -> bool { op!(_mm_movemask_epi8(_mm_cmpeq_epi8(self.0, _mm_setzero_si128()))) == 0xFFFF }
         /// Each byte of `a` four times.
         #[inline(always)]
         pub fn each(a: u32) -> Four {
@@ -69,6 +83,12 @@ mod sse2 {
         pub fn upper(self, o: Eight) -> Eight { Eight(op!(_mm_mulhi_epu16(self.0, o.0))) }
         #[inline(always)]
         pub fn down(self, by: u32) -> Eight { Eight(op!(_mm_srl_epi16(self.0, _mm_cvtsi32_si128(by as i32)))) }
+        /// Of each pixel the fourth number four times.
+        #[inline(always)]
+        pub fn fourth(self) -> Eight { Eight(op!(_mm_shufflehi_epi16::<0b11_11_11_11>(_mm_shufflelo_epi16::<0b11_11_11_11>(self.0)))) }
+        /// Of each pixel the first number and the third in each other's place.
+        #[inline(always)]
+        pub fn turned(self) -> Eight { Eight(op!(_mm_shufflehi_epi16::<0b11_00_01_10>(_mm_shufflelo_epi16::<0b11_00_01_10>(self.0)))) }
     }
 }
 
@@ -84,6 +104,15 @@ mod one_by_one {
         pub fn of(p: &[u32; 4]) -> Four { let p = p.map(u32::to_le_bytes); Four(core::array::from_fn(|i| p[i / 4][i % 4])) }
         #[inline(always)]
         pub fn put(self, p: &mut [u32; 4]) { *p = core::array::from_fn(|i| u32::from_le_bytes(core::array::from_fn(|k| self.0[i * 4 + k]))); }
+        #[inline(always)]
+        pub fn bytes(p: &[[u8; 4]; 4]) -> Four { Four(core::array::from_fn(|i| p[i / 4][i % 4])) }
+        #[inline(always)]
+        pub fn rgb(self) -> Four { Four(core::array::from_fn(|i| if i % 4 == 3 { 0 } else { self.0[i] })) }
+        #[inline(always)]
+        pub fn or_differ(self, a: Four, b: Four) -> Four { Four(core::array::from_fn(|i| self.0[i] | (a.0[i] ^ b.0[i]))) }
+        #[cfg_attr(target_feature = "sse2", allow(dead_code))] // (The test of the steps asks the registers only.)
+        #[inline(always)]
+        pub fn is_none(self) -> bool { self.0 == [0; 16] }
         #[inline(always)]
         pub fn each(a: u32) -> Four { let a = a.to_le_bytes(); Four(core::array::from_fn(|i| a[i / 4])) }
         #[inline(always)]
@@ -106,6 +135,10 @@ mod one_by_one {
         pub fn upper(self, o: Eight) -> Eight { self.with(o, |a, b| (u32::from(a) * u32::from(b) >> 16) as u16) }
         #[inline(always)]
         pub fn down(self, by: u32) -> Eight { Eight(self.0.map(|v| v >> by)) }
+        #[inline(always)]
+        pub fn fourth(self) -> Eight { Eight(core::array::from_fn(|i| self.0[i | 3])) }
+        #[inline(always)]
+        pub fn turned(self) -> Eight { Eight(core::array::from_fn(|i| self.0[if i % 2 == 0 { i ^ 2 } else { i }])) }
     }
 }
 
@@ -179,6 +212,26 @@ pub fn tinted(px: &mut [u32], from: &[u32], tint: u32, a: u8) {
         let s = Four::of(&four(from, i)).wide();
         Four::narrow([parts(s[0].times(b).add(t)), parts(s[1].times(b).add(t))]).put(p);
     });
+}
+
+/// Pixels of an AGX image (bytes red, green, blue, and how much of what is below it hides) over `px`, all of them with `opacity` of
+/// 255 parts of that.
+pub fn over(px: &mut [u32], from: &[[u8; 4]], opacity: u8) {
+    let (all, o) = (Eight::all(255), Eight::all(u16::from(opacity)));
+    fours(px, |i, p| {
+        let (d, s) = (Four::of(p).wide(), Four::bytes(&four(from, i)).wide());
+        let half = |d: Eight, s: Eight| { let a = parts(s.fourth().times(o)); parts(s.turned().times(a).add(d.times(all.sub(a)))) };
+        Four::narrow([half(d[0], s[0]), half(d[1], s[1])]).rgb().put(p);
+    });
+}
+
+/// Whether the whole row is like its first pixel.
+pub fn is_plain(row: &[[u8; 4]]) -> bool {
+    let Some(&first) = row.first() else { return true };
+    let Some(last) = row.last_chunk::<4>() else { return row.iter().all(|p| *p == first) };
+    let all = Four::bytes(&[first; 4]);
+    // (The last four may be some that were seen before.)
+    row.as_chunks::<4>().0.iter().fold(Four::of(&[0; 4]).or_differ(all, Four::bytes(last)), |d, p| d.or_differ(all, Four::bytes(p))).is_none()
 }
 
 /// The mean over windows of `2 * r + 1` pixels, along the rows and then along the columns: `box_blur` where that is at most
@@ -300,6 +353,29 @@ mod tests {
         }
     }
 
+    /// Pixels that hide a part, by themselves and as a whole; and rows of one colour.
+    #[test]
+    fn images_over_a_row() {
+        let mut dice = Dice(31);
+        for n in (0..40).chain([64, 100]) {
+            for o in [0, 1, 77, 128, 254, 255] {
+                let (d, alpha) = (dice.pixels(n + 5), dice.mask(n));
+                let from: Vec<[u8; 4]> = alpha.iter().map(|a| { let c = dice.roll(1 << 24) as u32; [(c >> 16) as u8, (c >> 8) as u8, c as u8, *a] }).collect();
+                let mut px = d.clone();
+                over(&mut px[..n], &from, o);
+                for (i, p) in px.iter().enumerate() {
+                    let want = from.get(i).map_or(d[i], |&[r, g, b, a]| blend_u8(d[i], u32::from_be_bytes([0, r, g, b]), (u32::from(a) * u32::from(o) + 127) / 255));
+                    assert_eq!(*p, want, "{i} of {n}, {o}");
+                }
+            }
+            let mut row = alloc::vec![[1, 2, 3, 4]; n];
+            assert!(is_plain(&row));
+            for i in 0..n {
+                for c in 0..4 { row[i][c] ^= 0x80; assert_eq!(is_plain(&row), n == 1, "{i} of {n}"); row[i][c] ^= 0x80; }
+            }
+        }
+    }
+
     /// No sum of a window is divided wrongly.
     #[test]
     fn means_are_whole_quotients() {
@@ -321,7 +397,7 @@ mod tests {
             let mut four = || -> [u32; 4] { core::array::from_fn(|_| dice.roll(1 << 32) as u32) };
             let (p, q, word) = (four(), four(), four()[0]);
             let by = word % 16;
-            let (mut x, mut y) = ([[0u32; 4]; 7], [[0u32; 4]; 7]);
+            let (mut x, mut y) = ([[0u32; 4]; 10], [[0u32; 4]; 10]);
             macro_rules! steps { ($m:ident, $out:ident) => {{
                 let (s, t) = ($m::Four::of(&p).wide(), $m::Four::of(&q).wide());
                 let e = $m::Four::each(word).wide();
@@ -330,8 +406,9 @@ mod tests {
                 let both = |f: &dyn Fn($m::Eight, $m::Eight) -> $m::Eight| [f(s[0], t[0]), f(s[1], t[1])];
                 let big = both(&|a, b| a.times(b));
                 let of = [low(both(&|a, b| a.add(b))), low(both(&|a, b| a.sub(b))), low(big), big.map(|v| v.down(8)),
-                    [big[0].upper(e[0].times($m::Eight::all(257))).down(8), big[1].upper(e[1].times($m::Eight::all(257))).down(8)], low([big[0].down(by), big[1].down(by)]), e];
+                    [big[0].upper(e[0].times($m::Eight::all(257))).down(8), big[1].upper(e[1].times($m::Eight::all(257))).down(8)], low([big[0].down(by), big[1].down(by)]), e, s.map(|s| s.fourth()), s.map(|s| s.turned())];
                 for (o, v) in $out.iter_mut().zip(of) { $m::Four::narrow(v).put(o); }
+                $m::Four::of(&p).rgb().or_differ($m::Four::of(&q), $m::Four::bytes(&p.map(u32::to_be_bytes))).put(&mut $out[9]);
             }}; }
             steps!(a, x);
             steps!(b, y);
