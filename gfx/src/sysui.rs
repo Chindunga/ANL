@@ -50,31 +50,58 @@ fn pill(cv: &mut Canvas, f: &mut Fonts, x: f32, y: f32, text: &str, c: Color, pa
     w
 }
 
-// ---------------------------------------------------------------- Settings tabs
+// ---------------------------------------------------------------- Settings: the list of pages, and the page beside it
 
 pub const SETTINGS_PAGES: [&str; 9] = ["About", "Permissions", "Appearance", "Status", "Accessibility", "Backups", "Wi-Fi", "Region", "Printers"];
-/// As wide as its word is long, and all of them narrower when the window is.
+/// The order in which they are listed, with a little room between those that have less to do with each other.
+pub const SETTINGS_ORDER: [&[usize]; 4] = [&[0, 3], &[2, 4, 7], &[6, 8], &[1, 5]];
+/// The `n`-th page of the list, and which one of the list a page is.
+pub fn settings_nth(n: usize) -> usize { SETTINGS_ORDER.iter().copied().flatten().nth(n).copied().unwrap_or(0) }
+pub fn settings_place(page: usize) -> usize { SETTINGS_ORDER.iter().copied().flatten().position(|&p| p == page).unwrap_or(0) }
+/// The least size of the window: all of the list is in it.
+pub const SETTINGS_LEAST: (f32, f32) = (600.0, 400.0);
+/// How wide the list is in a window `w` wide. In a narrow one it has only the signs.
+pub fn settings_rail(w: f32) -> f32 { if w < 760.0 { 56.0 } else { RAIL_W } }
+/// A page is laid out as a window of its own that begins this much higher.
+const PAGE_UP: f32 = 32.0;
+/// Where that window is if Settings is at `r`: all places on the pages count from there.
+pub fn settings_page(r: Rect) -> Rect { let x = settings_rail(r.w); Rect::new(r.x + x, r.y - PAGE_UP, r.w - x, r.h + PAGE_UP) }
+/// Something at `b` on a page: where it is in the window, which is `w` wide.
+pub fn settings_part(w: f32, b: Rect) -> Rect { let p = settings_page(Rect::new(0.0, 0.0, w, 0.0)); Rect::new(b.x + p.x, b.y + p.y, b.w, b.h) }
+/// The line of page `i` in the list.
 pub fn settings_tab(w: f32, i: usize) -> Rect {
-    // (About as wide as the letters are, so that where a press lands is known without the fonts.)
-    let letter = |c: char| match c {
-        'i' | 'j' | 'l' | 't' | 'f' | 'r' | 'I' | ' ' | '-' => 4.4, 'm' | 'w' | 'M' | 'W' => 11.5,
-        'A'..='Z' => 9.2, '\u{600}'..='\u{6FF}' => 8.3, _ => 7.6,
-    };
-    let wide = |k: usize| crate::theme::page_name(k).chars().map(letter).sum::<f32>() + 25.0;
-    let (before, all) = (0..SETTINGS_PAGES.len()).fold((0.0, 0.0), |(b, a), k| (if k < i { b + wide(k) } else { b }, a + wide(k)));
-    let part = ((w - 28.0) / all).min(1.15);
-    Rect::new(16.0 + before * part, TITLE_H + 4.0, wide(i) * part - 4.0, 28.0)
+    let (n, group) = (settings_place(i), SETTINGS_ORDER.iter().position(|g| g.contains(&i)).unwrap_or(0));
+    Rect::new(10.0, TITLE_H + 8.0 + n as f32 * 34.0 + group as f32 * 10.0, settings_rail(w) - 20.0, 31.0)
 }
 
-pub fn settings_tabs(cv: &mut Canvas, f: &mut Fonts, page: usize, acc: Color, pal: &Pal) {
-    // Where one of them would be too long for its place, all are written smaller.
-    let size = f.alike(Face::Semibold, T_BODY, (0..SETTINGS_PAGES.len()).map(|i| (crate::theme::page_name(i), settings_tab(cv.w as f32, i).w)));
+/// The window with the list of pages, and the name of the one that is open; `draw` draws that.
+pub fn settings(cv: &mut Canvas, f: &mut Fonts, page: usize, acc: Color, pal: &Pal, draw: impl FnOnce(&mut Canvas, &mut Fonts)) {
+    let (w, h) = (cv.w as f32, cv.h as f32);
+    let side = settings_rail(w);
+    cv.fill_rrect(0.0, 0.0, w, h, WIN_R, pal.rail, 1.0);
+    cv.fill_rrect(side, 0.0, w - side, h, WIN_R, pal.surface2, 1.0);
+    cv.fill_rect(side as i32, 0, 20, h as i32, pal.surface2, 1.0);
+    cv.beside(side as usize, PAGE_UP as usize, pal.surface2, |cv| draw(cv, f));
+    cv.fill_rect(side as i32, 0, 1, h as i32, pal.hairline, 1.0);
+    cv.window_edge(pal.dark);
+
+    let (hy, wide) = (TITLE_H * 0.5, side >= RAIL_W);
+    icons::app(cv, AppIcon::Settings, 28.0, hy, 25.0);
+    cv.title_sign(28.0, hy, 25.0, pal.rail);
+    if wide { f.draw(cv, Face::Semibold, T_TITLE, 49.0, hy + 5.5, tr("Settings"), cv.title_ink(pal.ink, pal.ink3), 1.0, 0.0); }
+    let name = f.fit(Face::Semibold, T_TITLE, page_name(page), w - side - 130.0, "...");
+    f.draw(cv, Face::Semibold, T_TITLE, side + 20.0, hy + 5.5, &name, cv.title_ink(pal.ink, pal.ink3), 1.0, 0.0);
+    controls(cv, w - 8.0, hy, pal.dark);
+
+    let chosen = cv.chosen(acc, pal);
+    // Where one name would be too long for its place, all are written smaller.
+    let size = f.alike(Face::Semibold, T_BODY, (0..SETTINGS_PAGES.len()).map(|i| (page_name(i), side - 58.0)));
     for i in 0..SETTINGS_PAGES.len() {
-        let name = crate::theme::page_name(i);
-        let r = settings_tab(cv.w as f32, i);
-        let face = if i == page { Face::Semibold } else { Face::Regular };
-        let ink = cv.choice(r.x, r.y, r.w, r.h, 14.0, i == page, acc, 0.38, pal.ink2, pal);
-        f.draw_in(cv, face, size, (r.x, r.w), r.y + 18.5, name, ink, 1.0);
+        let (r, on) = (settings_tab(w, i), i == page);
+        if on { cv.fill_rrect(r.x, r.y, r.w, r.h, 10.0, chosen, if pal.dark { 0.20 } else { 0.18 }); }
+        let mid = r.y + r.h * 0.5;
+        icons::page(cv, i, 28.0, mid, 21.0);
+        if wide { f.draw(cv, if on { Face::Semibold } else { Face::Regular }, size, 48.0, mid + 4.5, page_name(i), if on { pal.ink } else { pal.ink2 }, 1.0, 0.0); }
     }
 }
 
@@ -282,7 +309,9 @@ pub const PERM_ROW_H: f32 = 40.0;
 /// (list area, detail area) in window coordinates.
 pub fn perm_areas(w: f32, h: f32) -> (Rect, Rect) {
     let y = TITLE_H + 42.0;
-    (Rect::new(16.0, y, 236.0, h - y - 14.0), Rect::new(264.0, y, w - 264.0 - 16.0, h - y - 14.0))
+    // The list gives way first where there is little room.
+    let list = libm::floorf(w * 0.36).clamp(180.0, 236.0);
+    (Rect::new(16.0, y, list, h - y - 14.0), Rect::new(28.0 + list, y, w - list - 44.0, h - y - 14.0))
 }
 pub fn perm_capacity(h: f32) -> usize { (((h - TITLE_H - 42.0 - 14.0) - 8.0) / PERM_ROW_H).max(1.0) as usize }
 pub fn perm_row_rect(w: f32, h: f32, slot: usize) -> Rect {
@@ -373,27 +402,34 @@ pub fn permissions(cv: &mut Canvas, f: &mut Fonts, s: &PermsState, admin: bool, 
         if d.is_empty() {
             f.draw(cv, Face::Regular, T_BODY, x, det.y + 128.0, tr("This app asks for no access beyond its own folders."), pal.ink2, 1.0, 0.0);
         } else {
-            f.draw(cv, Face::Semibold, T_SMALL, x, det.y + 122.0, tr("Allow this app to"), pal.ink2, 1.0, 0.0);
-            if admin { let c = perm_chip_rect(det.w + 264.0, cv.h as f32, 0); f.draw_in(cv, Face::Semibold, T_LABEL, (c.x, c.w), det.y + 122.0, tr("Everyone"), pal.ink3, 1.0); }
+            let c = perm_chip_rect(w, h, 0);
+            let t = f.fit(Face::Semibold, T_SMALL, tr("Allow this app to"), c.x + if admin { 0.0 } else { c.w } - 8.0 - x, "\u{2026}");
+            f.draw(cv, Face::Semibold, T_SMALL, x, det.y + 122.0, &t, pal.ink2, 1.0, 0.0);
+            if admin { f.draw_in(cv, Face::Semibold, T_LABEL, (c.x, c.w), det.y + 122.0, tr("Everyone"), pal.ink3, 1.0); }
             let t = perm_toggle_rect(w, h, 0);
             f.draw_in(cv, Face::Semibold, T_LABEL, (t.x, t.w), det.y + 122.0, tr("You"), pal.ink3, 1.0);
         }
         for (k, p) in d.iter().enumerate() {
             let ty = det.y + 150.0 + k as f32 * 44.0;
             if k >= perm_shown(h) { break; }
-            f.draw(cv, Face::Semibold, T_BODY, x, ty + 16.0, tr(p.title()), pal.ink, 1.0, 0.0);
-            f.draw(cv, Face::Regular, T_SMALL, x, ty + 33.0, tr(p.describe()), pal.ink3, 1.0, 0.0);
             let (blocked, forced) = (r.deny & p.0 != 0, r.allow & p.0 != 0);
+            let cr = perm_chip_rect(w, h, k);
+            // What an administrator chose for all stands beside the name; one who may change that has a button there.
+            let set = if admin || !(blocked || forced) { "" } else if blocked { tr("Blocked by admin") } else { tr("Allowed by admin") };
+            let used = f.measure(Face::Semibold, T_SMALL, set, 0.0);
+            let title = f.fit(Face::Semibold, T_BODY, tr(p.title()), cr.x + if admin { 0.0 } else { cr.w - used } - 8.0 - x, "\u{2026}");
+            f.draw(cv, Face::Semibold, T_BODY, x, ty + 16.0, &title, pal.ink, 1.0, 0.0);
+            let about = f.fit(Face::Regular, T_SMALL, tr(p.describe()), cr.x + if admin { 0.0 } else { cr.w } - 8.0 - x, "\u{2026}");
+            f.draw(cv, Face::Regular, T_SMALL, x, ty + 33.0, &about, pal.ink3, 1.0, 0.0);
             let on = !blocked && (forced || r.user & p.0 != 0);
             toggle(cv, perm_toggle_rect(w, h, k), on, blocked || forced, acc, pal);
             let (label, c) = if blocked { (tr("Blocked"), ROSE) } else if forced { (tr("Allowed"), GREEN) } else { (tr("Ask"), pal.ink3) };
-            let cr = perm_chip_rect(w, h, k);
             if admin {
                 let ink = cv.tinted(cr.x, cr.y, cr.w, cr.h, 12.0, c, 0.16, pal);
                 cv.stroke_rrect(cr.x, cr.y, cr.w, cr.h, 12.0, 1.0, c, 0.5);
                 f.draw_in(cv, Face::Semibold, T_SMALL, (cr.x, cr.w), cr.y + 16.0, label, ink, 1.0);
-            } else if blocked || forced {
-                f.draw_right(cv, Face::Semibold, T_SMALL, cr.x + cr.w, cr.y + 16.0, if blocked { tr("Blocked by admin") } else { tr("Allowed by admin") }, if blocked { pal.bad } else { pal.good }, 1.0);
+            } else if !set.is_empty() {
+                f.draw_right(cv, Face::Semibold, T_SMALL, cr.x + cr.w, ty + 16.0, set, if blocked { pal.bad } else { pal.good }, 1.0);
             }
         }
     }
@@ -1012,7 +1048,9 @@ pub fn appearance(cv: &mut Canvas, f: &mut Fonts, look: &LookState, dark: bool, 
     let gap = if look.sel < 4 { 6.0 } else { 2.0 };
     cv.stroke_rrect(ring.x - gap, ring.y - gap, ring.w + 2.0 * gap, ring.h + 2.0 * gap, 14.0 + gap, 2.0, pal.ink, 0.9);
     let name = match look.accent { Some(a) => PRISM[a].0, None => tr("Auto (from wallpaper)") };
-    f.draw(cv, Face::Regular, T_BODY, 16.0 + 9.0 * 44.0 + 6.0, swatch_rect(0).y + 22.0, name, pal.ink2, 1.0, 0.0);
+    let x = 16.0 + 9.0 * 44.0 + 6.0;
+    let name = f.fit(Face::Regular, T_BODY, name, cv.w as f32 - x - 12.0, "\u{2026}");
+    f.draw(cv, Face::Regular, T_BODY, x, swatch_rect(0).y + 22.0, &name, pal.ink2, 1.0, 0.0);
 
     // Live preview in the chosen accent.
     let y = t + 322.0;

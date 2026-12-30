@@ -47,7 +47,7 @@ impl Desktop {
 
     /// The one in use is shown with some of its neighbours before it.
     fn region_middle(&mut self) {
-        let cap = region::capacity(self.idx(App::Settings).map_or(560.0, |i| self.wins[i].r.h));
+        let cap = region::capacity(self.settings_height());
         let s = &mut self.settings.region;
         s.top = s.at.saturating_sub(cap / 2).min(s.shown.len().saturating_sub(cap));
     }
@@ -66,7 +66,7 @@ impl Desktop {
 
     /// The zone the keyboard is at comes into the list's view.
     fn region_show(&mut self) {
-        let cap = region::capacity(self.idx(App::Settings).map_or(560.0, |i| self.wins[i].r.h));
+        let cap = region::capacity(self.settings_height());
         let s = &mut self.settings.region;
         if s.at < s.top { s.top = s.at; }
         if s.at >= s.top + cap { s.top = s.at + 1 - cap; }
@@ -211,7 +211,7 @@ impl Desktop {
 
     /// A key on the page; `at` is the control the keyboard is on.
     pub(super) fn region_key(&mut self, at: u8, k: Key, p: &mut dyn Provider) -> Redraw {
-        let cap = region::capacity(self.idx(App::Settings).map_or(560.0, |i| self.wins[i].r.h));
+        let cap = region::capacity(self.settings_height());
         let s = &mut self.settings.region;
         let last = s.shown.len().saturating_sub(1);
         match (at, k) {

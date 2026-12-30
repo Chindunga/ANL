@@ -22,7 +22,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
-| (the commit with this line) | The grid in Models (claude) | `apps/models`: `logic/src/grid.rs`, `src/grid.vert`, `src/grid.frag`; test `the_grid_has_round_squares_and_lies_below_the_model`, suite `gpu-vulkan` |
+| (the commit with this line) | Settings with a sidebar (claude) | DESIGN.md, "Prism"; `gfx/src/sysui.rs` (`settings`, `settings_tab`, `settings_page`), `gfx/src/icons/page.rs`, `Canvas::beside`; what is on a page counts from the page, in tests by `settings_page` and in the QEMU scripts by `settings_at`; suites `accessibility`, `app-permissions`, `prism`, `services`, `display`, `backup`, `clock`, `print` and `wifi` click there |
+| `41984dd` | The grid in Models (claude) | `apps/models`: `logic/src/grid.rs`, `src/grid.vert`, `src/grid.frag`; test `the_grid_has_round_squares_and_lies_below_the_model`, suite `gpu-vulkan` |
 | `c8ead19` | Textures in several sizes (claude) | AGX.md, "Pipelines, groups and passes": `gfx/src/agx/levels.rs`, `Texture::pick` in `gfx/src/agx/pipeline/world.rs`, `Slope::Both` in `gfx/src/agx/shader/run.rs`; jobs `levels*`, `gputest` in the machine |
 | `5b1dcd5` | Slopes in shaders (claude) | AGX.md, "Pipelines, groups and passes": `Canvas::fours` in `gfx/src/agx/pipeline/draw.rs`, `Machine::slopes` in `gfx/src/agx/shader/run.rs`; jobs `slopes*` and `edges` |
 | `e6fe744` | The window in front (claude) | DESIGN.md, "Windows": `Canvas::away`, `Desktop::settle_front`; test `front`; `aurora-preview front` draws it |

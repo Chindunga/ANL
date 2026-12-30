@@ -58,7 +58,10 @@ fn press(d: &mut Desktop, p: &mut Machine, x: f32, y: f32) {
     d.handle(Event::Button(true), p);
     d.handle(Event::Button(false), p);
 }
-fn click(d: &mut Desktop, p: &mut Machine, b: Rect) { let r = window(d); press(d, p, r.x + b.x + b.w * 0.5, r.y + b.y + b.h * 0.5); }
+/// The page, from which what is on it counts.
+fn page(d: &Desktop) -> Rect { sysui::settings_page(window(d)) }
+fn click(d: &mut Desktop, p: &mut Machine, b: Rect) { let r = page(d); press(d, p, r.x + b.x + b.w * 0.5, r.y + b.y + b.h * 0.5); }
+fn open(d: &mut Desktop, p: &mut Machine, i: usize) { let r = window(d); let b = sysui::settings_tab(r.w, i); press(d, p, r.x + b.x + b.w * 0.5, r.y + b.y + b.h * 0.5); }
 fn key(d: &mut Desktop, p: &mut Machine, k: Key) { d.handle(Event::Key(k), p); }
 fn text(d: &mut Desktop, p: &mut Machine, t: &str) { for c in t.chars() { key(d, p, Key::Char(c)); } }
 fn find<'a>(n: &'a Node, role: Role, name: &str) -> Option<&'a Node> { if n.role == role && n.name == name { Some(n) } else { n.children.iter().find_map(|c| find(c, role, name)) } }
@@ -68,10 +71,9 @@ fn an_administrator_finds_adds_trusts_and_removes_printers() {
     let mut p = Machine { admin: true, ..Default::default() };
     let mut d = desktop(&mut p);
     d.ensure_open(App::Settings, &mut p);
-    let tab = sysui::settings_tab(window(&d).w, printers::PAGE);
-    click(&mut d, &mut p, tab);
+    open(&mut d, &mut p, printers::PAGE);
     assert_eq!(d.settings.page, printers::PAGE);
-    let (w, h) = (window(&d).w, window(&d).h);
+    let (w, h) = (page(&d).w, page(&d).h);
     // A search: it goes on, and what it finds is shown without a hand.
     click(&mut d, &mut p, printers::find_rect(w));
     click(&mut d, &mut p, printers::find_rect(w));
@@ -139,9 +141,8 @@ fn others_see_the_printers_and_change_none() {
     let mut p = Machine { rows: (0..9).map(|i| printer(&format!("p{i}"))).collect(), search: PrinterSearch { looking: false, made: true, found: vec![("New".into(), String::new(), "ipp://new.local/x".into())] }, ..Default::default() };
     let mut d = desktop(&mut p);
     d.ensure_open(App::Settings, &mut p);
-    let r = window(&d);
-    let tab = sysui::settings_tab(r.w, printers::PAGE);
-    click(&mut d, &mut p, tab);
+    open(&mut d, &mut p, printers::PAGE);
+    let r = page(&d);
     // Every printer is asked what it is, one at a time and once.
     for t in 0..40 { d.tick(2000 + t * 500, &mut p); }
     assert_eq!(p.asked, (0..9).map(|i| format!("check p{i}")).collect::<Vec<_>>());
@@ -158,8 +159,7 @@ fn others_see_the_printers_and_change_none() {
     // Asking is for everyone. Behind another page nobody looks.
     click(&mut d, &mut p, printers::buttons(r.w, r.h)[1]);
     assert_eq!(p.asked, ["check p8"]);
-    let about = sysui::settings_tab(r.w, 0);
-    click(&mut d, &mut p, about);
+    open(&mut d, &mut p, 0);
     p.rows.truncate(1);
     d.tick(90_000, &mut p);
     assert_eq!(d.settings.printers.rows.len(), 9);

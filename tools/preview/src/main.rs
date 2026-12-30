@@ -350,6 +350,11 @@ fn words(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.ensure_open(App::Settings, s);
     let w = d.wins.iter().find(|w| w.app == App::Settings).unwrap().r.w;
     for k in 0..9 { click(d, s, sysui::settings_tab(w, k), App::Settings); save(d.back(), &format!("words-settings-{k}")); }
+    // As narrow as it can be made: its right edge is drawn to the left.
+    let r = d.wins.iter().find(|w| w.app == App::Settings).unwrap().r;
+    let (x, y) = if d.locale.rtl { (r.x as i32 + 1, (r.y + r.h * 0.5) as i32) } else { ((r.x + r.w) as i32 - 1, (r.y + r.h * 0.5) as i32) };
+    for e in [Event::Pointer { x, y }, Event::Button(true), Event::Pointer { x: if d.locale.rtl { x + 600 } else { x - 600 }, y }, Event::Button(false)] { d.handle(e, s); }
+    d.render(); save(d.back(), "words-settings-narrow");
     d.ensure_open(App::Software, s);
     for k in 0..3 { click(d, s, sysui::soft_tab(k), App::Software); save(d.back(), &format!("words-software-{k}")); }
     d.ensure_open(App::TaskManager, s);
@@ -364,7 +369,9 @@ fn region(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     use aurora_gfx::region as page;
     d.ensure_open(aurora_gfx::App::Settings, s);
     let r = d.wins.iter().find(|w| w.app == aurora_gfx::App::Settings).unwrap().r;
+    let pw = aurora_gfx::sysui::settings_page(r).w;
     let at = |b: aurora_gfx::desktop::Rect| b;
+    let on = |b: aurora_gfx::desktop::Rect| aurora_gfx::sysui::settings_part(r.w, b);
     let mut show = |d: &mut Desktop, click_at: Option<aurora_gfx::desktop::Rect>, keys: &str, name: &str| {
         let click_at = click_at.map(|b| d.control_place(aurora_gfx::App::Settings, b).unwrap()).map(|b| ((b.x + b.w * 0.5) as i32, (b.y + b.h * 0.5) as i32));
         if let Some((x, y)) = click_at { for e in [Event::Pointer { x, y }, Event::Button(true), Event::Button(false)] { d.handle(e, s); } }
@@ -374,17 +381,17 @@ fn region(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     };
     show(d, Some(at(aurora_gfx::sysui::settings_tab(r.w, page::PAGE))), "", "region");
     show(d, None, "new y", "region-search");
-    show(d, Some(at(page::name_rect(r.w))), "-desk", "region-name");
-    show(d, Some(at(page::part_rect(r.w, 1))), "3", "region-clock");
+    show(d, Some(on(page::name_rect(pw))), "-desk", "region-name");
+    show(d, Some(on(page::part_rect(pw, 1))), "3", "region-clock");
     d.set_machine(aurora_gfx::provider::Machine { volume: Some((60, false)), keys: aurora_gfx::intl::layout::Chosen::parse("he,us,ch-fr").unwrap(), caps: true, ..Default::default() });
-    show(d, Some(at(page::keyboard_rect(r.w))), "", "region-keyboards");
-    show(d, Some(at(page::keyboard_rect(r.w))), "", "region-zones");
+    show(d, Some(on(page::keyboard_rect(pw))), "", "region-keyboards");
+    show(d, Some(on(page::keyboard_rect(pw))), "", "region-zones");
     for tag in ["ar", "de"] {
         let l = aurora_gfx::intl::find(tag).unwrap();
         d.locale = l;
         aurora_gfx::theme::set_locale(&l);
         show(d, Some(at(aurora_gfx::sysui::settings_tab(r.w, page::PAGE))), "", &format!("region-{tag}"));
-        show(d, Some(at(page::keyboard_rect(r.w))), "", &format!("region-keyboards-{tag}"));
+        show(d, Some(on(page::keyboard_rect(pw))), "", &format!("region-keyboards-{tag}"));
     }
     d.handle(Event::Key(Key::NextKeyboard), s);
     d.render(); save(d.back(), "region-note");
@@ -471,7 +478,8 @@ fn perms(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     let click = |d: &mut Desktop, s: &mut Session<RamDisk, Sim>, x: i32, y: i32| {
         d.handle(Event::Pointer { x, y }, s); d.handle(Event::Button(true), s); d.handle(Event::Button(false), s);
     };
-    click(d, s, 380 + 190, 84 + 46 + 18);
+    let b = d.control_place(aurora_gfx::App::Settings, aurora_gfx::sysui::settings_tab(860.0, 1)).unwrap();
+    click(d, s, (b.x + b.w * 0.5) as i32, (b.y + b.h * 0.5) as i32);
     d.settings.perms.rows.push(PermRow { icon: String::new(), name: "appdemo".into(), title: "App Demo".into(), group: PermGroup::Installed, note: "Only you".into(), version: "1.0".into(), declared: 0b1011, user: 1, allow: 8, deny: 2, running: 1, locked: false });
     d.settings.perms.sel = d.settings.perms.rows.len() - 1;
     d.render(); save(d.back(), "perms-installed");

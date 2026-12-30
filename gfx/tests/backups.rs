@@ -41,16 +41,18 @@ fn desktop(p: &mut Service) -> Desktop {
     d
 }
 fn window(d: &Desktop) -> aurora_gfx::desktop::Rect { d.wins.iter().find(|w| w.app == App::Settings).unwrap().r }
-fn press(d: &mut Desktop, p: &mut Service, b: aurora_gfx::desktop::Rect) {
-    let r = window(d);
+/// What is on the page counts from the page.
+fn part(d: &Desktop) -> aurora_gfx::desktop::Rect { sysui::settings_page(window(d)) }
+fn press(d: &mut Desktop, p: &mut Service, r: aurora_gfx::desktop::Rect, b: aurora_gfx::desktop::Rect) {
     d.handle(Event::Pointer { x: (r.x + b.x + b.w * 0.5) as i32, y: (r.y + b.y + b.h * 0.5) as i32 }, p);
     d.handle(Event::Button(true), p);
     d.handle(Event::Button(false), p);
 }
-fn page(d: &mut Desktop, p: &mut Service, i: usize) { let b = sysui::settings_tab(window(d).w, i); press(d, p, b); assert_eq!(d.settings.page, i); }
+fn page(d: &mut Desktop, p: &mut Service, i: usize) { let r = window(d); press(d, p, r, sysui::settings_tab(r.w, i)); assert_eq!(d.settings.page, i); }
 fn click(d: &mut Desktop, p: &mut Service, second: bool) {
-    let (now, restore) = sysui::backup_buttons(window(d).w);
-    press(d, p, if second { restore } else { now });
+    let (now, restore) = sysui::backup_buttons(part(d).w);
+    let r = part(d);
+    press(d, p, r, if second { restore } else { now });
 }
 fn count(p: &Service, what: &str) -> usize { p.asked.iter().filter(|a| a.starts_with(what)).count() }
 

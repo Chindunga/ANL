@@ -758,7 +758,7 @@ impl Desktop {
             App::Terminal => Rect::new(40.0, 64.0, 600.0, 430.0),
             App::Files => Rect::new(470.0, 150.0, 770.0, 486.0),
             App::Notes => Rect::new(330.0, 96.0, 560.0, 480.0),
-            App::Settings => Rect::new(380.0, 84.0, 776.0, 560.0),
+            App::Settings => Rect::new(380.0, 84.0, 860.0, 548.0),
             App::Software => Rect::new(330.0, 90.0, 640.0, 520.0),
             App::Player => Rect::new(300.0, 70.0, 680.0, 540.0),
             App::Client(slot) => {
@@ -1580,6 +1580,7 @@ impl Desktop {
 
     /// The least and the most a window may be made, title bar included. None: its size is fixed.
     fn size_range(&self, app: App) -> Option<((f32, f32), (f32, f32))> {
+        if app == App::Settings { return Some((sysui::SETTINGS_LEAST, (f32::MAX, f32::MAX))); }
         let App::Client(slot) = app else { return Some(((MIN_W, MIN_H), (f32::MAX, f32::MAX))) };
         let ((w0, h0), (w1, h1)) = self.clients.iter().find(|c| c.slot == slot)?.limits?;
         Some(((w0 as f32, h0 as f32 + TITLE_H), (w1 as f32, h1 as f32 + TITLE_H)))
@@ -2956,8 +2957,8 @@ impl Desktop {
                 let pages = self.tasks.count(self.wins.len()).div_ceil(l.capacity);
                 (none, pages as f32, 1.0, self.tasks.page as f32)
             }
-            App::Settings if self.settings.page == crate::region::PAGE => (none, self.settings.region.shown.len() as f32, crate::region::capacity(r.h) as f32, self.settings.region.top as f32),
-            App::Settings if self.settings.page == 1 => (none, self.settings.perms.rows.len() as f32, sysui::perm_capacity(r.h) as f32, self.settings.perms.top as f32),
+            App::Settings if self.settings.page == crate::region::PAGE => (none, self.settings.region.shown.len() as f32, crate::region::capacity(sysui::settings_page(r).h) as f32, self.settings.region.top as f32),
+            App::Settings if self.settings.page == 1 => (none, self.settings.perms.rows.len() as f32, sysui::perm_capacity(sysui::settings_page(r).h) as f32, self.settings.perms.top as f32),
             _ => return None,
         })
     }
@@ -3783,6 +3784,9 @@ impl Desktop {
         self.mark_content(App::Settings);
     }
 
+    /// How high the page is.
+    fn settings_height(&self) -> f32 { sysui::settings_page(self.idx(App::Settings).map_or(Rect::new(0.0, 0.0, 860.0, 548.0), |i| self.wins[i].r)).h }
+
     fn settings_click(&mut self, lx: f32, ly: f32, r: Rect, p: &mut dyn Provider) {
         for i in 0..sysui::SETTINGS_PAGES.len() {
             if sysui::settings_tab(r.w, i).contains(lx, ly) {
@@ -3790,6 +3794,10 @@ impl Desktop {
                 return;
             }
         }
+        // The rest is on the page, which counts from its own corner.
+        let page = sysui::settings_page(r);
+        let (lx, ly, r) = (lx - (page.x - r.x), ly - (page.y - r.y), page);
+        if lx < 0.0 { return; }
         if self.settings.page == 2 { self.look_click(lx, ly, r.w, p); return; }
         if self.settings.page == crate::region::PAGE { self.region_click(lx, ly, r, p); return; }
         if self.settings.page == crate::printers::PAGE { self.printers_click(lx, ly, r, p); return; }
@@ -3925,7 +3933,7 @@ impl Desktop {
             return Redraw::Full;
         }
         if self.settings.page != 1 { return Redraw::None; }
-        let h = self.idx(App::Settings).map(|i| self.wins[i].r.h).unwrap_or(560.0);
+        let h = self.settings_height();
         let cap = sysui::perm_capacity(h);
         let ps = &mut self.settings.perms;
         let n = ps.rows.len();

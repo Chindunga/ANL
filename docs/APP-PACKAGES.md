@@ -284,7 +284,7 @@ admin, are refused without a prompt.
 
 ## Settings, Permissions
 
-Settings has About and Permissions tabs. The list shows built-in apps (fixed,
+Settings > Permissions: the list shows built-in apps (fixed,
 sealed), installed apps and tools, and running processes. Selecting an installed
 app shows one switch per declared permission for the current user and, for the
 admin, an Ask / Allowed / Blocked chip per permission for everyone. Built-in

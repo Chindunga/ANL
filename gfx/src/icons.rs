@@ -5,6 +5,9 @@ use crate::theme::*;
 #[path = "icons/identity.rs"]
 mod identity;
 pub use identity::{app, file, hue, play, AppIcon, FileIcon};
+#[path = "icons/page.rs"]
+mod page;
+pub use page::page;
 #[path = "icons/sign.rs"]
 mod sign;
 pub use sign::Sign;

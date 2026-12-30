@@ -101,6 +101,7 @@ Type stays Inter (17 px section heads, 76 px hero clock) and JetBrains Mono.
 ## Prism (0.11.0): colour system
 - Accent palette of eight swatches (Coral, Amber, Lime, Teal, Sky, Indigo, Violet, Magenta) plus Auto, which follows the wallpaper.
 - Wallpapers: Borealis (dark aurora), Bloom (light silk ribbons), Dusk (sunset ridges), or [a picture of your own](PICTURES.md#a-picture-as-the-wallpaper). Chosen in Settings > Appearance with light and dark modes, and kept for each person. Auto takes the default accent when a picture has no colours.
+- Settings has the list of its pages at the side, as Files has its places: a coloured sign and a name each (`gfx/src/icons/page.rs`), in four groups. The signs are white on tiles made like those of the apps, darker on black. Below 760 points of width only the signs stay; 600x400 is the least size. A page is drawn as a window of its own beside the list (`Canvas::beside`), so that it counts from its own corner whatever is around it.
 - Each app has its own hue, used for its dock icon and a soft tint at the top of its window.
 - Inspiration came from the eight images uploaded by the project owner (activity monitor, folder cards, dashboards, sign-in, toast, Files on silk ribbons). The Pinterest boards themselves were not provided, and nothing was copied.
 

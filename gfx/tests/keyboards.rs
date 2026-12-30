@@ -119,6 +119,8 @@ fn settings_has_a_list_of_them() {
     let r = t.d.wins.last().unwrap().r;
     let at = |c: aurora_gfx::desktop::Rect| (r.x + c.x + c.w * 0.5, r.y + c.y + c.h * 0.5);
     t.click(at(sysui::settings_tab(r.w, region::PAGE)));
+    let r = sysui::settings_page(r);
+    let at = |c: aurora_gfx::desktop::Rect| (r.x + c.x + c.w * 0.5, r.y + c.y + c.h * 0.5);
     let zones = t.d.settings.region.shown.len();
     t.click(at(region::keyboard_rect(r.w)));
     assert!(t.d.settings.region.boards && t.d.settings.region.shown.len() > 20 && zones > 300);

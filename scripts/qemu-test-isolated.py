@@ -188,6 +188,15 @@ class Qemu:
         if len(wrong) > 5: failures.append(f"{self.tag}: {len(wrong) - 5} more frames like these")
 
 ALICE_PIN = "1111"
+# Settings opens at (380, 84), moved left as far as a small screen needs. On its left is the list of pages; a page counts its places from
+# `settings_at(0, 0)` (gfx/src/sysui.rs: settings_tab, settings_page).
+def settings_tab(name, left=380):
+    groups = [["About", "Status"], ["Appearance", "Accessibility", "Region"], ["Wi-Fi", "Printers"], ["Permissions", "Backups"]]
+    g = next(i for i, names in enumerate(groups) if name in names)
+    return left + 100, 84 + 46 + 8 + 34 * (sum(map(len, groups[:g])) + groups[g].index(name)) + 10 * g + 15
+def settings_at(x, y, left=380): return left + 196 + x, 84 - 32 + y
+
+
 def signin(q, pin=None, who="alice"):
     """Type a PIN at the sign-in screen and wait until the desktop is back."""
     n = q.mark(); q.type(pin or ALICE_PIN)
@@ -1945,7 +1954,7 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     key("ret", r"wm: focus Settings")
     require(r"reader: About, tab, selected, 1 of 9")
     # Tab goes through what is in the window; Enter and Space press it. Ctrl+Tab is for the window's tabs.
-    key("ctrl-tab", r"reader: Permissions, tab, selected, 2 of 9")
+    key("ctrl-tab", r"reader: Status, tab, selected, 2 of 9")
     key("ctrl-tab", r"reader: Mode, slider, (Light|Dark), 1 of 5")
     key("right", r"theme: (dark|light)")
     key("left", r"theme: (dark|light)")
@@ -1954,7 +1963,6 @@ def accessibility_walkthrough(q, tag, key, require, pixels):
     key("down", r"reader: Accent, slider, [^\n]*4 of 5")
     key("right", r"look: [^\n]*accent (?!auto)")
     key("left", r"look: [^\n]*accent auto")
-    key("ctrl-tab", r"settings: page Status")
     key("ctrl-tab", r"reader: Screen reader, check box, checked, 1 of 8")
     time.sleep(1); q.shot(tag + "-a11y-page")
     before = black(tag + "-a11y-page")
@@ -2254,16 +2262,16 @@ def app_permissions_smoke():
         n = q.mark(); q.run(f"end {holder}"); require(r"appdemo lock: answered ok", n)
         # Settings > Permissions.
         n = q.mark(); q.click(20, 16); require(r"wm: open Settings", n)
-        n = q.mark(); q.click(380 + 16 + 1 * 83 + 40, 148); require(r"settings: page Permissions", n)
+        n = q.mark(); q.click(*settings_tab("Permissions")); require(r"settings: page Permissions", n)
         # After the built-in apps, the Text Editor, Pictures and the PDF Viewer, which come with the system too, then what was installed.
-        n = q.mark(); q.click(500, 515); require(r"settings: permissions of edit", n)
-        n = q.mark(); q.click(500, 555); require(r"settings: permissions of pictures", n)
-        n = q.mark(); q.click(500, 595); require(r"settings: permissions of pdfview", n)
+        n = q.mark(); q.click(*settings_at(120, 431)); require(r"settings: permissions of edit", n)
+        n = q.mark(); q.click(*settings_at(120, 471)); require(r"settings: permissions of pictures", n)
+        n = q.mark(); q.click(*settings_at(120, 511)); require(r"settings: permissions of pdfview", n)
         # One more than show at once: the wheel moves the list to its end.
-        q.move(500, 555); q.wheel(3); time.sleep(0.4)
-        n = q.mark(); q.click(500, 595); require(r"settings: permissions of appdemo", n)
+        q.move(*settings_at(120, 471)); q.wheel(3); time.sleep(0.4)
+        n = q.mark(); q.click(*settings_at(120, 511)); require(r"settings: permissions of appdemo", n)
         time.sleep(0.5); q.shot("settings-permissions")
-        n = q.mark(); q.click(1103, 342); require(r"permission: appdemo files\.read off", n)
+        n = q.mark(); q.click(*settings_at(611, 258)); require(r"permission: appdemo files\.read off", n)
         time.sleep(0.5); q.shot("settings-permission-off")
         # The next run asks again, because the setting was switched off.
         focus_term()
@@ -2394,12 +2402,12 @@ def prism_smoke():
         q.mon("sendkey ret", 0.04)
         require(r"cmd: [^\n]*say hello world\n", n)
         n = q.mark(); q.click(20, 16); require(r"wm: open Settings", n)
-        n = q.mark(); q.click(380 + 16 + 2 * 83 + 40, 148); require(r"settings: page Appearance", n)
+        n = q.mark(); q.click(*settings_tab("Appearance")); require(r"settings: page Appearance", n)
         time.sleep(0.5); q.shot("settings-appearance")
-        n = q.mark(); q.click(710, 326); require(r"look: Bloom wallpaper", n)
-        n = q.mark(); q.click(721, 455); require(r"accent Violet", n)
+        n = q.mark(); q.click(*settings_at(251, 226)); require(r"look: Bloom wallpaper", n)
+        n = q.mark(); q.click(*settings_at(341, 371)); require(r"accent Violet", n)
         time.sleep(0.5); q.shot("look-bloom")
-        n = q.mark(); q.click(924, 326); require(r"look: Dusk wallpaper", n)
+        n = q.mark(); q.click(*settings_at(413, 226)); require(r"look: Dusk wallpaper", n)
         time.sleep(0.5); q.shot("look-dusk")
     finally:
         q.quit()
@@ -3939,10 +3947,10 @@ def backup_smoke():
         q.run("rm ~/admin-note.txt")
         q.run("open settings")
         time.sleep(1.0)
-        n = q.mark(); q.click(380 + 16 + 485, 84 + 50 + 14); require(r"settings: page Backups", n, 10)
+        n = q.mark(); q.click(*settings_tab("Backups")); require(r"settings: page Backups", n, 10)
         require(r"backups: 2 snapshot\(s\) shown", n, 20)
         time.sleep(0.5); q.shot("backup-settings")
-        n = q.mark(); q.click(380 + 346 + 150, 84 + 218 + 17)
+        n = q.mark(); q.click(*settings_at(488, 235))
         require(r"backups: restore home from snapshot 2: done", n, 60)
         require(r"wm: (?:focus|open) Files", n, 10)
         n = q.mark(); q.click(300, 300); require(r"wm: focus Terminal", n, 10)
@@ -5359,11 +5367,11 @@ def display_scale(q, require):
     said = lambda percent, how, w, h: rf"display: scale {percent}%{how}, {w}x{h} points on 2560x1600 pixels"
     require(said(150, r" \(automatic\)", 1707, 1067), 0)
     n = q.mark(); q.run("open settings"); require(r"wm: open Settings", n)
-    at = lambda x, y, k: q.click(int((380 + x) * k), int((84 + y) * k))
-    n = q.mark(); at(16 + 2 * 83 + 40, 64, 1.5); require(r"settings: page Appearance", n); time.sleep(0.8); q.shot("scale-150")
+    at = lambda p, k: q.click(int(p[0] * k), int(p[1] * k))
+    n = q.mark(); at(settings_tab("Appearance"), 1.5); require(r"settings: page Appearance", n); time.sleep(0.8); q.shot("scale-150")
     # The size after the one that suits the screen, and back: the button is elsewhere then, as large as its window.
-    n = q.mark(); at(545, 129, 1.5); require(said(100, "", 2560, 1600), n, 30); time.sleep(0.8); q.shot("scale-100")
-    n = q.mark(); at(329, 129, 1); require(said(150, r" \(automatic\)", 1707, 1067), n, 30)
+    n = q.mark(); at(settings_at(545, 129), 1.5); require(said(100, "", 2560, 1600), n, 30); time.sleep(0.8); q.shot("scale-100")
+    n = q.mark(); at(settings_at(329, 129), 1); require(said(150, r" \(automatic\)", 1707, 1067), n, 30)
     n = q.mark(); q.click(200, 400); require(r"wm: focus Terminal", n)
     q.run("display scale 200", said(200, "", 1280, 800)); time.sleep(0.8); q.shot("scale-200")
     q.run("display scale 300", said(250, r" \(no room for 300%\)", 1024, 640))
@@ -6418,7 +6426,7 @@ def desktop_fundamentals(q, require):
     q.click(100, 300)
     q.run("shut settings"); q.run("open settings")
     time.sleep(1.0)
-    k = q.mark(); q.click(240 + 16 + 3 * 83 + 40, 84 + 50 + 14)
+    k = q.mark(); q.click(*settings_tab("Status", 156))
     require(r"settings: page Status", k, 10)
     for area in ["Network", "Storage", "Updates", "Backup"]:
         require(r"status: " + area + r" (ok|look|problem): ", k, 10)

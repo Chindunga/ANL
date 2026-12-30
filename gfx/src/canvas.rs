@@ -191,6 +191,20 @@ impl Canvas {
         (self.clip, self.pclip) = was;
         out
     }
+    /// Draws what is laid out as a canvas of its own on the part of this one that is right of `x`: `draw` has one as wide as that, whose first
+    /// `up` rows are not shown. It is all of the colour `paper`, as that part is; where it stays so, this canvas is left as it was.
+    /// (All pixels are where they belong if `x` and `up` are whole pixels, which multiples of 4 are at every scale.)
+    pub fn beside(&mut self, x: usize, up: usize, paper: Color, draw: impl FnOnce(&mut Canvas)) {
+        let mut page = Canvas { flat: self.flat, no_shadows: self.no_shadows, strong: self.strong, away: self.away, ..Canvas::of_points(self.wide().saturating_sub(x), self.h + up, self.scale, paper) };
+        page.turn(if self.is_turned() { page.w } else { 0 });
+        draw(&mut page);
+        let (left, first) = (if self.is_turned() { 0 } else { self.scale.px(x) }, self.scale.px(up));
+        let (x0, y0, x1, y1) = self.pclip;
+        for y in y0..y1.min(page.ph.saturating_sub(first)) {
+            let row = &page.px[(y + first) * page.pw..][..page.pw];
+            for (x, &c) in (left..).zip(row) { if c != paper && x >= x0 && x < x1 { self.px[y * self.pw + x] = c; } }
+        }
+    }
     /// Draws something `w` wide at `x` the right way round also when the canvas is turned; `draw` is given where that is.
     pub fn upright<R>(&mut self, x: f32, w: f32, draw: impl FnOnce(&mut Canvas, f32) -> R) -> R {
         let was = (core::mem::take(&mut self.turned), core::mem::take(&mut self.pturned));

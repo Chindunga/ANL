@@ -55,24 +55,29 @@ fn notifications_in_the_chosen_language() {
     aurora_gfx::theme::set_locale(&intl::DEFAULT);
 }
 
-/// The pages of Settings: each name has room in its tab in every language, in the chosen page's heavier letters too, and the tabs
-/// stand side by side within the window.
+/// The pages of Settings: each name has room in the list in every language, in the chosen page's heavier letters too, and the lines
+/// stand below each other within the window, however small it is made.
 #[test]
-fn names_of_the_settings_pages_fit_their_tabs() {
+fn names_of_the_settings_pages_fit_their_list() {
     use aurora_gfx::{sysui, text::Face, theme};
     let _only = LANGUAGE.lock().unwrap_or_else(|e| e.into_inner());
     let mut f = common::fonts();
+    // Every page is in the list once.
+    let n = sysui::SETTINGS_PAGES.len();
+    let mut all: Vec<usize> = (0..n).map(sysui::settings_nth).collect();
+    assert!((0..n).all(|k| sysui::settings_place(all[k]) == k));
+    for w in [sysui::SETTINGS_LEAST.0, 759.0, 760.0, 860.0, 1240.0] {
+        let rows: Vec<_> = all.iter().map(|&i| sysui::settings_tab(w, i)).collect();
+        assert!(rows.windows(2).all(|p| p[0].y + p[0].h < p[1].y) && rows[0].y >= theme::TITLE_H && rows[n - 1].y + rows[n - 1].h <= sysui::SETTINGS_LEAST.1 - 8.0);
+        assert!(rows.iter().all(|r| r.x >= 8.0 && r.x + r.w <= sysui::settings_rail(w) - 8.0));
+    }
+    all.sort();
+    assert_eq!(all, (0..n).collect::<Vec<_>>());
     for tag in ["en-GB", "de-DE", "fr-FR", "ar-EG", "he-IL"] {
         theme::set_locale(&intl::find(tag).expect(tag));
-        for w in [776.0, 1240.0] {
-            let tabs: Vec<_> = (0..sysui::SETTINGS_PAGES.len()).map(|i| sysui::settings_tab(w, i)).collect();
-            assert!(tabs[0].x >= 12.0 && tabs.last().map(|r| r.x + r.w).unwrap() <= w - 12.0, "{tag} at {w}");
-            for (i, r) in tabs.iter().enumerate() {
-                if i > 0 { assert!((r.x - tabs[i - 1].x - tabs[i - 1].w - 4.0).abs() < 0.01); }
-                let name = f.measure(Face::Semibold, theme::T_BODY, theme::page_name(i), 0.0);
-                // (It is written smaller when it does not fit: never by more than a twentieth.)
-                assert!(r.w - 8.0 >= name * 0.95, "{tag} at {w}: {} is {name} wide in {}", theme::page_name(i), r.w);
-            }
+        for (i, r) in (0..n).map(|k| (sysui::settings_nth(k), sysui::settings_tab(860.0, sysui::settings_nth(k)))) {
+            let name = f.measure(Face::Semibold, theme::T_BODY, theme::page_name(i), 0.0);
+            assert!(48.0 + name + 6.0 <= r.x + r.w, "{tag}: {} is {name} wide in {}", theme::page_name(i), r.w);
         }
     }
     theme::set_locale(&intl::DEFAULT);

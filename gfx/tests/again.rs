@@ -382,7 +382,7 @@ fn the_switch_in_settings() {
     let mut t = T::start(Home::new());
     t.d.ensure_open(App::Settings, &mut t.h);
     t.ev(Event::Key(Key::Tab));
-    let page = t.d.wins.last().unwrap().r;
+    let page = aurora_gfx::sysui::settings_page(t.d.wins.last().unwrap().r);
     t.d.settings.page = 2;
     let r = aurora_gfx::sysui::again_rect(page.w);
     let press = |t: &mut T| { t.ev(Event::Pointer { x: (page.x + r.x + r.w - 40.0) as i32, y: (page.y + r.y + 20.0) as i32 }); t.ev(Event::Button(true)); t.ev(Event::Button(false)); };

@@ -120,7 +120,7 @@ fn every_control(right: bool) {
     check(&mut d, p, "Player, with a song");
     d.close(App::Player);
     d.ensure_open(App::Settings, p);
-    for page in ["About", "Permissions", "Appearance", "Status", "Accessibility", "Backups", "Wi-Fi", "Region", "Printers"] {
+    for page in ["About", "Status", "Appearance", "Accessibility", "Region", "Wi-Fi", "Printers", "Permissions", "Backups"] {
         assert!(window(&d, App::Settings).children.iter().any(|n| n.role == Role::Tab && n.name == page && n.states & SELECTED != 0));
         check(&mut d, p, page);
         key(&mut d, p, Key::SwitchTab(false));
@@ -196,8 +196,10 @@ fn what_a_key_does_on_a_control() {
     d.ensure_open(App::Settings, p);
     key(&mut d, p, Key::Left);
     assert_eq!(on(&d).name, "About", "no farther than the first tab");
-    key(&mut d, p, Key::Right);
-    assert_eq!((on(&d).role, on(&d).name.as_str()), (Role::Tab, "Permissions"));
+    for (k, name) in [(Key::Right, "Status"), (Key::Down, "Appearance"), (Key::End, "Backups"), (Key::Up, "Permissions")] {
+        key(&mut d, p, k);
+        assert_eq!((on(&d).role, on(&d).name.as_str()), (Role::Tab, name));
+    }
     let first = window(&d, App::Settings).children.iter().find(|n| n.role == Role::CheckBox).expect("a switch").name.clone();
     tab_to(&mut d, p, &first);
     key(&mut d, p, Key::Char(' '));
@@ -495,6 +497,9 @@ fn settings_region() {
     let typed = |d: &mut Desktop, p: &mut Full, t: &str| for c in t.chars() { key(d, p, Key::Char(c)); };
     let value = |d: &Desktop, name: &str| window(d, App::Settings).children.iter().find(|n| n.name == name && n.role != Role::List).map(|n| n.value.clone()).expect("there");
     press(&mut d, p, aurora_gfx::sysui::settings_tab(r.w, page::PAGE));
+    // The rest is on the page.
+    let r = aurora_gfx::sysui::settings_page(r);
+    let press = |d: &mut Desktop, p: &mut Full, b: aurora_gfx::desktop::Rect| { click(d, p, r.x + b.x + b.w * 0.5, r.y + b.y + b.h * 0.5); d.render(); };
     // The zone in use is where the keyboard is, and it is said what its clocks do.
     assert_eq!((on(&d).name, on(&d).states & SELECTED != 0), ("Europe/Berlin".into(), true));
     assert_eq!(value(&d, "Time zone"), "Europe/Berlin, UTC+1 now, UTC+2 from 28/03/2027");

@@ -188,10 +188,18 @@ impl Desktop {
     }
 
     fn settings_controls(&self, w: f32, h: f32, at: usize, v: &mut Vec<Control>) {
+        let n = sysui::SETTINGS_PAGES.len();
+        v.push(tabs((0..n).map(|k| crate::theme::page_name(sysui::settings_nth(k))), n, sysui::settings_place(self.settings.page), |k| sysui::settings_tab(w, sysui::settings_nth(k))));
+        // What is on the page counts from the page's corner.
+        fn shift(n: &mut Node, by: Rect) { (n.bounds.x, n.bounds.y) = (n.bounds.x + by.x, n.bounds.y + by.y); for c in &mut n.children { shift(c, by); } }
+        let (first, page) = (v.len(), sysui::settings_page(Rect::new(0.0, 0.0, w, h)));
+        self.page_controls(page.w, page.h, at, v);
+        for n in v[first..].iter_mut().flat_map(|c| &mut c.nodes) { shift(n, page); }
+    }
+    fn page_controls(&self, w: f32, h: f32, at: usize, v: &mut Vec<Control>) {
         let s = &self.settings;
         let below = Rect::new(12.0, TITLE_H + 38.0, w - 24.0, h - TITLE_H - 46.0);
         let foot = Rect::new(16.0, h - 32.0, w - 32.0, 24.0);
-        v.push(tabs((0..sysui::SETTINGS_PAGES.len()).map(crate::theme::page_name), sysui::SETTINGS_PAGES.len(), s.page, |i| sysui::settings_tab(w, i)));
         let list = |name: &str| Node::new(Role::List, name, below);
         match s.page {
             0 => {

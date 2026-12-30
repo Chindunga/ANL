@@ -205,7 +205,8 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
     }
 
     let x = right(w);
-    f.draw(cv, Face::Semibold, T_SECTION, x + 8.0, TOP + 12.0, tr(NEAR), pal.ink, 1.0, 0.0);
+    let t = f.fit(Face::Semibold, T_SECTION, tr(NEAR), find_rect(w).x - x - 16.0, "\u{2026}");
+    f.draw(cv, Face::Semibold, T_SECTION, x + 8.0, TOP + 12.0, &t, pal.ink, 1.0, 0.0);
     button(cv, f, find_rect(w), if s.search.looking { tr("Looking\u{2026}") } else { tr("Find") }, !s.search.looking);
     if s.search.found.is_empty() {
         let t = if s.search.looking { tr("Looking for printers\u{2026}") } else if s.search.made { tr("No printers were found.") } else { tr("Find looks for those on the network.") };
@@ -225,7 +226,13 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &PrintersState, admin: bool, acc:
         f.draw_right(cv, face, T_BODY, b.x + b.w - 16.0, b.y + 26.0, word, ink, 1.0);
     }
     let r = address_rect(w, h);
-    f.draw(cv, Face::Regular, T_SMALL, x + 8.0, r.y - 9.0, if admin { tr("Or by its address:") } else { tr("An administrator adds and removes printers.") }, pal.ink3, 1.0, 0.0);
+    if admin { f.draw(cv, Face::Regular, T_SMALL, x + 8.0, r.y - 9.0, tr("Or by its address:"), pal.ink3, 1.0, 0.0); }
+    else {
+        // (Where others have no field there is room for it.)
+        for (k, l) in f.wrap(Face::Regular, T_SMALL, tr("An administrator adds and removes printers."), w - x - 24.0).iter().take(3).enumerate() {
+            f.draw(cv, Face::Regular, T_SMALL, x + 8.0, r.y - 9.0 + k as f32 * 16.0, l, pal.ink3, 1.0, 0.0);
+        }
+    }
     if admin {
         crate::region::field(cv, f, r, &s.address, "ipp://printer.local/ipp/print", !s.address.is_empty(), acc, pal);
         button(cv, f, add_rect(w, h), tr("Add"), s.typed().is_some());
@@ -274,7 +281,7 @@ mod tests {
 
     #[test]
     fn everything_is_apart_and_inside_the_window() {
-        for (w, h) in [(776.0, 560.0), (560.0, 420.0), (1280.0, 760.0)] {
+        for (w, h) in [(664.0, 580.0), (560.0, 420.0), (544.0, 432.0), (1280.0, 760.0)] {
             let mut all: Vec<Rect> = (0..capacity(h)).map(|k| row_rect(w, k)).chain((0..near_capacity(h)).map(|k| near_rect(w, k))).chain([card_rect(w, h), find_rect(w), address_rect(w, h), add_rect(w, h)]).collect();
             for (k, a) in all.iter().enumerate() {
                 assert!(a.x >= 0.0 && a.y >= TITLE_H + 32.0 && a.x + a.w <= w && a.y + a.h <= h - 14.0, "{w}x{h}: {a:?}");

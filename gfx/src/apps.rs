@@ -1206,28 +1206,28 @@ pub struct SettingsState { pub rows: Vec<(String, String)>, pub page: usize, pub
     pub printers: crate::printers::PrintersState }
 
 /// A row of Settings > About.
-pub fn about_row_rect(w: f32, i: usize) -> Rect { Rect::new(20.0, TITLE_H + 156.0 + i as f32 * 34.0, w - 40.0, 34.0) }
+pub fn about_row_rect(w: f32, i: usize) -> Rect { Rect::new(20.0, TITLE_H + 162.0 + i as f32 * 34.0, w - 40.0, 34.0) }
 
 pub fn settings(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, admin: bool, acc: Color, pal: &Pal) {
+    crate::sysui::settings(cv, f, s.page, acc, pal, |cv, f| {
+        let acc = cv.chosen(acc, pal);
+        match s.page {
+            1 => crate::sysui::permissions(cv, f, &s.perms, admin, acc, pal),
+            2 => crate::sysui::appearance(cv, f, &s.look, pal.dark, acc, pal),
+            3 => crate::sysui::status(cv, f, &s.health, acc, pal),
+            4 => crate::sysui::accessibility(cv, f, &s.access, s.access_sel, acc, pal),
+            5 => crate::sysui::backups(cv, f, &s.backups, admin, acc, pal),
+            6 => crate::sysui::wifi(cv, f, &s.wifi, s.wifi.status.starts_with("Connected"), acc, pal),
+            crate::region::PAGE => crate::region::draw(cv, f, &s.region, admin, acc, pal),
+            crate::printers::PAGE => crate::printers::draw(cv, f, &s.printers, admin, acc, pal),
+            _ => about(cv, f, s, acc, pal),
+        }
+    });
+}
+
+fn about(cv: &mut Canvas, f: &mut Fonts, s: &SettingsState, acc: Color, pal: &Pal) {
     let (w, h) = (cv.w as f32, cv.h as f32);
-    cv.fill_rrect(0.0, 0.0, w, h, WIN_R, pal.surface2, 1.0);
-    cv.window_edge(pal.dark);
-    let hy = TITLE_H * 0.5;
-    icons::app(cv, icons::AppIcon::Settings, 30.0, hy, 25.0);
-    cv.title_sign(30.0, hy, 25.0, pal.surface2);
-    f.draw(cv, Face::Semibold, T_TITLE, 51.0, hy + 5.5, crate::theme::tr("Settings"), cv.title_ink(pal.ink, pal.ink3), 1.0, 0.0);
-    let acc = cv.chosen(acc, pal);
-    controls(cv, w - 8.0, hy, pal.dark);
-    crate::sysui::settings_tabs(cv, f, s.page, acc, pal);
-    if s.page == 1 { crate::sysui::permissions(cv, f, &s.perms, admin, acc, pal); return; }
-    if s.page == 2 { crate::sysui::appearance(cv, f, &s.look, pal.dark, acc, pal); return; }
-    if s.page == 3 { crate::sysui::status(cv, f, &s.health, acc, pal); return; }
-    if s.page == 4 { crate::sysui::accessibility(cv, f, &s.access, s.access_sel, acc, pal); return; }
-    if s.page == 5 { crate::sysui::backups(cv, f, &s.backups, admin, acc, pal); return; }
-    if s.page == 6 { crate::sysui::wifi(cv, f, &s.wifi, s.wifi.status.starts_with("Connected"), acc, pal); return; }
-    if s.page == crate::region::PAGE { crate::region::draw(cv, f, &s.region, admin, acc, pal); return; }
-    if s.page == crate::printers::PAGE { crate::printers::draw(cv, f, &s.printers, admin, acc, pal); return; }
-    let top = TITLE_H + 38.0;
+    let top = TITLE_H + 44.0;
 
     // Hero card.
     if cv.strong { cv.card(16.0, top, w - 32.0, 96.0, 18.0, pal); } else { cv.fill_rrect(16.0, top, w - 32.0, 96.0, 18.0, NIGHT, 1.0); }

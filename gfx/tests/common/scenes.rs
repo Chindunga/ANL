@@ -107,7 +107,7 @@ pub fn control(o: &mut One, app: App, b: aurora_gfx::desktop::Rect) {
 }
 
 /// The windows of the system, page by page.
-pub const WINDOWS: [(&str, Scene); 10] = [
+pub const WINDOWS: [(&str, Scene); 11] = [
     ("a list", |o| {
         let w = o.d.wins.iter().find(|w| w.app == App::Files).unwrap().r.w;
         control(o, App::Files, aurora_gfx::filelist::view_buttons(w).unwrap()[1]);
@@ -124,6 +124,13 @@ pub const WINDOWS: [(&str, Scene); 10] = [
         o.d.ensure_open(App::Settings, &mut o.p);
         let w = o.d.wins.iter().find(|w| w.app == App::Settings).unwrap().r.w;
         for k in 0..sysui::SETTINGS_PAGES.len() { control(o, App::Settings, sysui::settings_tab(w, k)); }
+    }),
+    ("settings, as small as it can be", |o| {
+        o.d.ensure_open(App::Settings, &mut o.p);
+        let w = o.d.wins.iter_mut().find(|w| w.app == App::Settings).unwrap();
+        (w.r.w, w.r.h) = sysui::SETTINGS_LEAST;
+        o.draw();
+        for k in 0..sysui::SETTINGS_PAGES.len() { control(o, App::Settings, sysui::settings_tab(sysui::SETTINGS_LEAST.0, k)); }
     }),
     ("software", |o| { o.d.ensure_open(App::Software, &mut o.p); for k in 0..3 { control(o, App::Software, sysui::soft_tab(k)); } }),
     ("tasks", |o| {

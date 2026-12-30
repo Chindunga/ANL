@@ -62,15 +62,17 @@ impl T {
     fn click(&mut self, x: f32, y: f32) {
         for e in [Event::Pointer { x: x as i32, y: y as i32 }, Event::Button(true), Event::Button(false)] { self.d.handle(e, &mut self.p); self.draw(); }
     }
-    fn page(&mut self) -> (f32, f32) {
+    /// Opens the page. What is on it counts from what this returns.
+    fn page(&mut self) -> aurora_gfx::desktop::Rect {
         self.d.ensure_open(App::Settings, &mut self.p);
         let r = self.d.wins.iter().find(|w| w.app == App::Settings).unwrap().r;
         let t = sysui::settings_tab(r.w, 2);
         self.click(r.x + t.x + 10.0, r.y + t.y + 10.0);
         assert_eq!(self.d.settings.page, 2);
-        (r.x, r.y)
+        sysui::settings_page(r)
     }
-    fn press(&mut self, r: aurora_gfx::desktop::Rect) { let (x, y) = self.page(); self.click(x + r.x + r.w / 2.0, y + r.y + r.h / 2.0); }
+    fn press(&mut self, r: aurora_gfx::desktop::Rect) { let p = self.page(); self.click(p.x + r.x + r.w / 2.0, p.y + r.y + r.h / 2.0); }
+    fn wall(&mut self, i: usize) { let w = self.page().w; self.press(sysui::wall_rect(w, i)); }
     fn kept(&self, key: &str) -> Option<&str> { self.p.kept.get(&(self.p.who, key.to_string())).map(|s| s.as_str()) }
     /// Another person at the sign-in screen, or the same again.
     fn sign_in(&mut self, who: &'static str) {
@@ -94,7 +96,7 @@ fn choices_come_back_for_the_person_who_made_them() {
     let mut t = T::new();
     let first = t.look();
     t.press(sysui::mode_rect(1));
-    t.press(sysui::wall_rect(776.0, 2));
+    t.wall(2);
     t.press(sysui::swatch_rect(3));
     assert_eq!((t.kept("mode"), t.kept("wallpaper"), t.kept("accent")), (Some("dark"), Some("dusk"), Some("lime")));
     let alices = t.look();
@@ -146,7 +148,7 @@ fn a_picture_of_ones_own() {
     let mut t = T::new();
     let plain = t.behind();
     // The fourth place in Settings leads to the pictures; there the menu has it, for pictures only.
-    t.press(sysui::wall_rect(776.0, OWN_WALL));
+    t.wall(OWN_WALL);
     assert_eq!((t.d.focused(), t.d.files.path.as_str()), (Some(App::Files), "/home/alice/Pictures"));
     let offers = |t: &mut T, i: usize| { t.d.files.choose(Some(i)); t.key(Key::ContextMenu); let at = t.d.menu.as_ref().unwrap().items.iter().position(|i| i.text == "Use as Wallpaper"); t.key(Key::Escape); at };
     assert!(offers(&mut t, 1).is_none());
@@ -200,8 +202,8 @@ fn a_picture_of_ones_own() {
     t.d.backdrop(Err("no such file or folder".into()), &mut t.p);
     assert!(t.kept("wallpaper") == Some("own") && t.look().0 == 0 && t.d.toast.as_ref().unwrap().body.contains("no such file"));
     // Settings has it, by click and by key, beside the others: also in a narrow window.
-    for w in [776.0, 500.0, 360.0] { let r = sysui::wall_rect(w, OWN_WALL); assert!(r.x + r.w <= w && r.w > 30.0 && r.x >= sysui::wall_rect(w, 2).x + sysui::wall_rect(w, 2).w); }
-    t.press(sysui::wall_rect(776.0, OWN_WALL));
+    for w in [664.0, 500.0, 360.0] { let r = sysui::wall_rect(w, OWN_WALL); assert!(r.x + r.w <= w && r.w > 30.0 && r.x >= sysui::wall_rect(w, 2).x + sysui::wall_rect(w, 2).w); }
+    t.wall(OWN_WALL);
     t.comes(0x808080);
     assert_eq!(t.look().0, OWN_WALL);
     assert!(t.d.a11y_tree().lines().iter().any(|l| l.contains("Your picture")));
@@ -222,7 +224,7 @@ fn a_picture_of_ones_own() {
     assert_eq!((t.p.asked.len(), t.look().0), (n, OWN_WALL));
     // Somebody without a folder for pictures.
     t.sign_in("bob");
-    t.press(sysui::wall_rect(776.0, OWN_WALL));
+    t.wall(OWN_WALL);
     assert_eq!(t.d.files.path, "/home/bob");
 }
 
@@ -247,7 +249,7 @@ fn how_large_everything_is() {
     let now = |t: &T| (t.d.scale().percent(), t.d.w, t.d.h);
     assert_eq!(now(&t), (150, 1707, 1067), "small pixels: larger by itself");
     // Larger and smaller in Settings; what is after the largest is what suits the screen again.
-    let size = |t: &mut T, larger: bool| { let r = sysui::scale_rect(776.0); let (x, y) = t.page(); t.click(x + if larger { r.x + r.w - 10.0 } else { r.x + 10.0 }, y + r.y + 10.0); };
+    let size = |t: &mut T, larger: bool| { let p = t.page(); let r = sysui::scale_rect(p.w); t.click(p.x + if larger { r.x + r.w - 10.0 } else { r.x + 10.0 }, p.y + r.y + 10.0); };
     size(&mut t, true);
     assert_eq!((now(&t), t.kept("scale")), ((100, 2560, 1600), Some("100")));
     size(&mut t, false);

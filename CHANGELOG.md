@@ -28,6 +28,7 @@
 - Why a picture cannot be shown is said in the chosen language.
 - When the computer runs out of memory while a program draws with shaders, the drawing is refused as a whole; at one place the program ended. Windows keep moving smoothly after such a moment, too.
 - Pictures is among the places in Files and in the Go menu; screenshots go there. New accounts have the folders Documents, Downloads, Pictures and Projects: before, the first three places of a new account showed a lock and an error.
+- Settings has its pages in a list at the side, each with a sign of its own, those that belong together near each other. Before, nine names shared one line. In a narrow window the list shows only the signs. Where little room is left, long words end in "…" instead of running into the next ones.
 - Files can show everything in a folder as cards, and pictures show themselves, small (View > Everything as Cards, or the third button in the title bar). Only what is on the screen is read, each picture in a locked-in process of its own; one that is marked as not public keeps its icon.
 - Large text (Settings > Accessibility > Text size) no longer writes one line over another: in the Terminal, in Notes and in a quick look the lines move apart, words on buttons stay in their middle and on them, and long lines in Software are broken instead of cut.
 - Fixed: a program could choose the name of a file so wide that the end of the question for permission, which says who asks, did not show. All of it shows now, whatever is in it.

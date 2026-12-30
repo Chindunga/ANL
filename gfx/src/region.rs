@@ -251,7 +251,11 @@ pub(crate) fn field(cv: &mut Canvas, f: &mut Fonts, r: Rect, text: &str, hint: &
     cv.card(r.x, r.y, r.w, r.h, 12.0, pal);
     cv.stroke_rrect(r.x, r.y, r.w, r.h, 12.0, 1.0, if typing { acc } else { pal.ink3 }, if typing { 0.8 } else { 0.25 });
     let y = r.y + r.h * 0.5 + 4.5;
-    if text.is_empty() && !hint.is_empty() { f.draw(cv, Face::Regular, T_BODY, r.x + 14.0, y, hint, pal.ink3, 1.0, 0.0); return; }
+    if text.is_empty() && !hint.is_empty() {
+        let hint = f.fit(Face::Regular, T_BODY, hint, r.w - 24.0, "\u{2026}");
+        f.draw(cv, Face::Regular, T_BODY, r.x + 14.0, y, &hint, pal.ink3, 1.0, 0.0);
+        return;
+    }
     let t = fit(f, Face::Regular, T_BODY, text, r.w - 30.0, true);
     f.draw(cv, Face::Regular, T_BODY, r.x + 14.0, y, &t, pal.ink, 1.0, 0.0);
     if typing { cv.fill_rect(f.caret_after(cv, Face::Regular, T_BODY, r.x + 14.0, &t) as i32, (r.y + r.h * 0.5 - 8.0) as i32, 1, 16, acc, 1.0); }
@@ -322,7 +326,8 @@ pub fn draw(cv: &mut Canvas, f: &mut Fonts, s: &RegionState, admin: bool, acc: C
     let label = f.measure(Face::Regular, T_BODY, head, 0.0);
     let name = fit(f, Face::Semibold, T_BODY, if s.boards { &keys } else { &s.zone }, r.w - 48.0 - label, false);
     f.draw_right(cv, Face::Semibold, T_BODY, r.x + r.w - 16.0, r.y + 26.0, &name, pal.ink2, 1.0);
-    f.draw(cv, Face::Regular, T_SMALL, r.x + 16.0, r.y + 46.0, &if s.boards { s.about_keyboards() } else { s.about_zone() }, pal.ink3, 1.0, 0.0);
+    let about = f.fit(Face::Regular, T_SMALL, &if s.boards { s.about_keyboards() } else { s.about_zone() }, r.w - 28.0, "\u{2026}");
+    f.draw(cv, Face::Regular, T_SMALL, r.x + 16.0, r.y + 46.0, &about, pal.ink3, 1.0, 0.0);
     field(cv, f, search_rect(w), &s.query, if s.boards { tr("Search for a keyboard") } else { tr("Search for a city, or UTC+2") }, !s.query.is_empty(), acc, pal);
     if s.shown.is_empty() { f.draw(cv, Face::Regular, T_BODY, right(w) + 14.0, row_rect(w, 0).y + 19.0, s.nothing(), pal.ink3, 1.0, 0.0); }
     for (slot, (i, (name, _))) in s.shown.iter().enumerate().skip(s.top).take(capacity(h)).enumerate() {
