@@ -3453,7 +3453,7 @@ def fde_smoke():
             raise RuntimeError(f"fde workflow did not reach {pat!r}")
         return m
     disk, extra = "target/fde-root.img", "target/fde-extra.img"
-    for path, mib in ((disk, 32), (extra, 16)):
+    for path, mib in ((disk, 64), (extra, 16)):
         with open(path, "wb") as image:
             image.truncate(mib * 1024 * 1024)
     q = Qemu("fde", DISK=disk, SWAPDISK=extra)

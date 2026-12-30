@@ -3804,7 +3804,8 @@ def fde_smoke():
             raise RuntimeError(f"fde workflow did not reach {pat!r}")
         return m
     disk, extra = "target/fde-root.img", "target/fde-extra.img"
-    for path, mib in ((disk, 32), (extra, 16)):
+    # (The system's programs with overflow checks take more than 32 MiB.)
+    for path, mib in ((disk, 64), (extra, 16)):
         with open(path, "wb") as image:
             image.truncate(mib * 1024 * 1024)
     q = Qemu("fde", DISK=disk, SWAPDISK=extra)
@@ -5929,7 +5930,8 @@ def screens_smoke():
     finally:
         if os.path.exists(conf): os.remove(conf)
     # The driver of a virtio-gpu asks each of its outputs. The first is a small tablet; the other, a window on another computer, has no size.
-    q = boot("screens-driver", "Tablet 8", (370, 370), BOOT="media", VGA="virtio", VGA_OUTPUTS="2", SCREEN="refresh_rate=60000,edid_vendor=TST,edid_name=Tablet 8,edid_width_mm=172,edid_height_mm=108")
+    # (On 1024x640 points Files opens over most of the Terminal; at its left there is some to press.)
+    q = boot("screens-driver", "Tablet 8", (125, 375), BOOT="media", VGA="virtio", VGA_OUTPUTS="2", SCREEN="refresh_rate=60000,edid_vendor=TST,edid_name=Tablet 8,edid_width_mm=172,edid_height_mm=108")
     try:
         require(r"\[ ok \] display: the screen says what it is \(EDID\), 8\.0 inches, made for 1280x800 at 60 Hz; a frame every 16\d\d\d us at most")
         require(r"display: scale 125% \(automatic\), 1024x640 points on 1280x800 pixels")
