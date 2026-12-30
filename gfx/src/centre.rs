@@ -149,9 +149,9 @@ pub fn buttons(cv: &mut Canvas, f: &mut Fonts, r: Rect, labels: &[&str], accent:
 impl Note { pub fn labels(&self) -> Vec<&str> { self.acts.iter().map(|a| a.label()).collect() } }
 /// The clock on the bar: a click opens or closes the panel.
 pub fn clock_rect(w: f32) -> Rect { Rect::new(w * 0.5 - 70.0, 0.0, 140.0, BAR_H) }
-/// What the panel covers, its shadow included (for damage).
 /// The shadow of the panel and of the switcher: how far below them, and how soft.
 const SHADOW: (f32, f32) = (14.0, 30.0);
+/// What the panel covers, its shadow included (for damage).
 pub fn panel_extent(w: f32) -> Rect { panel_rect(w).with_shadow(SHADOW.0, SHADOW.1) }
 
 /// Where a control of the panel is ([`Centre::at`]); one that is scrolled away, the panel.
@@ -191,6 +191,8 @@ fn rows(cv: &mut Canvas, f: &mut Fonts, c: &Centre, accent: Color, w: f32) {
     let clear = f.fit(Face::Semibold, T_SMALL, tr("Clear"), k.w - 8.0, "\u{2026}");
     f.draw_in(cv, Face::Semibold, T_SMALL, (k.x, k.w), k.y + 17.5, &clear, ON_GLASS, 1.0);
     if c.notes.is_empty() {
+        let (x, y, sign) = (p.x + p.w * 0.5, p.y + 14.0 + 2.0 * ROW_H, mix(GLASS_TINT, WHITE, 0.34));
+        if c.dnd { icons::moon(cv, x, y, 34.0, sign, 1.0); } else { icons::bell(cv, x, y, 38.0, sign, 1.0); }
         f.draw_in(cv, Face::Regular, T_BODY, (p.x, p.w), p.y + 58.0 + 2.0 * ROW_H, tr("No notifications"), ON_GLASS_DIM, 1.0);
         if c.dnd { f.draw_in(cv, Face::Regular, T_SMALL, (p.x, p.w), p.y + 80.0 + 2.0 * ROW_H, tr("Do Not Disturb keeps new ones quiet; warnings still show"), ON_GLASS_DIM, 0.9); }
         return;
@@ -254,7 +256,7 @@ pub fn switcher(cv: &mut Canvas, f: &mut Fonts, tiles: &[Tile], sel: usize, acce
         }
         let pane = Rect::new(x + 6.0, y + 6.0, TILE_W - 12.0, TILE_H - 40.0);
         cv.fill_rrect(pane.x, pane.y, pane.w, pane.h, 8.0, mix(GLASS_TINT, WHITE, 0.08), 1.0);
-        match t.pixels { Some(src) => cv.picture(src, (pane.x, pane.y, pane.w, pane.h)), None => t.icon.draw(cv, f, pane.x + pane.w * 0.5, pane.y + pane.h * 0.5, 40.0) }
+        match t.pixels { Some(src) => crate::chrome::miniature(cv, src, pane, true), None => t.icon.draw(cv, f, pane.x + pane.w * 0.5, pane.y + pane.h * 0.5, 40.0) }
         t.icon.draw(cv, f, x + 16.0, y + TILE_H - 17.0, 18.0);
         let title = f.fit(if i == sel { Face::Semibold } else { Face::Regular }, T_SMALL, &t.title, TILE_W - 40.0, "\u{2026}");
         f.draw(cv, if i == sel { Face::Semibold } else { Face::Regular }, T_SMALL, x + 30.0, y + TILE_H - 13.0, &title, ON_GLASS, 1.0, 0.0);

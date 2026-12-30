@@ -1034,7 +1034,7 @@ impl Desktop {
     fn open_sheet(&mut self, p: &mut dyn Provider) -> Redraw {
         let path = match self.focused() {
             Some(App::Files) => self.files.printable().map(|i| Self::join(&self.files.path, &i.name)),
-            Some(App::Notes) if !self.notes.path.is_empty() => Some(self.notes.path.clone()),
+            Some(App::Notes) => self.notes.document().map(String::from),
             _ => None,
         };
         path.map_or(Redraw::None, |path| self.sheet_for(&path, p))
@@ -1915,9 +1915,12 @@ impl Desktop {
         self.open_notes(path, p);
     }
 
+    fn read_notes(&mut self, p: &mut dyn Provider) {
+        (self.notes.text, self.notes.unread) = match p.read_text(&self.notes.path) { Ok(t) => (t, false), Err(e) => (tf("Cannot open this document: {}", &[&crate::theme::told(&e)]), true) };
+    }
     fn open_notes(&mut self, path: &str, p: &mut dyn Provider) {
         self.notes.path = path.to_string();
-        self.notes.text = match p.read_text(path) { Ok(t) => t, Err(e) => tf("Cannot open this document: {}", &[&e]) };
+        self.read_notes(p);
         self.notes.note = p.sphere_note(path);
         (self.notes.scroll, self.notes.line) = (0, 0);
         self.trace.push(format!("event: open {}", path));
@@ -2114,8 +2117,8 @@ impl Desktop {
     fn reread_notes(&mut self, p: &mut dyn Provider) -> Redraw {
         if self.idx(App::Notes).is_none() || self.clients.is_empty() { self.notes_edited = None; } else { self.notes_edited = Some(NEVER); }
         match p.read_text(&self.notes.path) {
-            Ok(t) if t != self.notes.text => {
-                self.notes.text = t;
+            Ok(t) if t != self.notes.text || self.notes.unread => {
+                (self.notes.text, self.notes.unread) = (t, false);
                 self.trace.push(String::from("notes: read again"));
                 self.mark(App::Notes);
                 Redraw::Full
@@ -2276,8 +2279,7 @@ impl Desktop {
             self.close(App::Notes);
             self.swap_programs(&was);
         } else if !self.notes.path.is_empty() {
-            let np = self.notes.path.clone();
-            self.notes.text = match p.read_text(&np) { Ok(t) => t, Err(e) => tf("Cannot open this document: {}", &[&e]) };
+            self.read_notes(p);
         }
         self.settings.rows = p.about();
         self.refresh_perms(p, None);
@@ -3179,9 +3181,9 @@ impl Desktop {
             return Some(Redraw::Full);
         }
         let room = if app == App::Files { filelist::view_room(r.w) } else { 0.0 };
-        let prints = match app { App::Files => self.files.printable().is_some(), App::Notes => !self.notes.path.is_empty(), _ => false };
+        let prints = match app { App::Files => self.files.printable().is_some(), App::Notes => self.notes.document().is_some(), _ => false };
         if prints && printsheet::title_button(r.w - room).contains(lx, ly) { return Some(self.open_sheet(p)); }
-        if app == App::Notes && !self.notes.path.is_empty() && printsheet::edit_button(r.w).contains(lx, ly) { return Some(self.edit_notes(p)); }
+        if app == App::Notes && !self.notes.path.is_empty() && self.notes.edit_button(r.w).contains(lx, ly) { return Some(self.edit_notes(p)); }
         if app == App::Files {
             self.lay_out();
             let last = self.files.trail.len().saturating_sub(1);

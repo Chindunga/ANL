@@ -242,18 +242,31 @@ impl Canvas {
         for y in y0.max(cy0 as i32)..y1.min(cy1 as i32) { self.span(y, x0.max(cx0 as i32), x1.min(cx1 as i32), c, a); }
     }
 
-    /// All of `src` in `r` (x, y, width, height), as large as it can be in its own proportions; the nearest pixel of it for each.
-    /// It stays the right way round.
-    pub fn picture(&mut self, src: &Canvas, r: (f32, f32, f32, f32)) {
-        if self.is_turned() { return self.upright(r.0, r.2, |cv, x| cv.picture(src, (x, r.1, r.2, r.3))); }
+    /// All of `src` in `r` (x, y, width, height), as large as it can be in its own proportions, with corners of the radius `round`. Made smaller, each
+    /// pixel is the mean of those it stands for: thin lines and words stay whole. It stays the right way round.
+    pub fn picture(&mut self, src: &Canvas, r: (f32, f32, f32, f32), round: f32) {
+        if self.is_turned() { return self.upright(r.0, r.2, |cv, x| cv.picture(src, (x, r.1, r.2, r.3), round)); }
         if src.pw == 0 || src.ph == 0 { return; }
-        let ((x, y, w, h, _), _) = self.dots((r.0, r.1, r.2, r.3, 0.0));
+        let ((x, y, w, h, round), _) = self.dots((r.0, r.1, r.2, r.3, round));
         let scale = (w / src.pw as f32).min(h / src.ph as f32);
-        let (pw, ph) = ((src.pw as f32 * scale) as usize, (src.ph as f32 * scale) as usize);
-        let (x, y) = ((x + (w - pw as f32) * 0.5) as i32, (y + (h - ph as f32) * 0.5) as i32);
+        let (pw, ph) = (libm::roundf(src.pw as f32 * scale) as usize, libm::roundf(src.ph as f32 * scale) as usize);
+        let (x, y) = (libm::roundf(x + (w - pw as f32) * 0.5) as i32, libm::roundf(y + (h - ph as f32) * 0.5) as i32);
+        let part = |i: usize, n: usize, all: usize| { let from = i * all / n; (from, ((i + 1) * all / n).max(from + 1)) };
+        let cols: Vec<(usize, usize)> = (0..pw).map(|i| part(i, pw, src.pw)).collect();
+        let mut sums = alloc::vec![[0u32; 3]; pw];
         for dy in 0..ph {
-            let sy = (dy * src.ph + src.ph / 2) / ph;
-            for dx in 0..pw { self.dot(x + dx as i32, y + dy as i32, src.px[sy * src.pw + (dx * src.pw + src.pw / 2) / pw], 1.0); }
+            let (top, end) = part(dy, ph, src.ph);
+            sums.fill([0; 3]);
+            for row in src.px[top * src.pw..end * src.pw].chunks_exact(src.pw) {
+                for (s, &(l, r)) in sums.iter_mut().zip(&cols) { for &c in &row[l..r] { s[0] += c >> 16 & 255; s[1] += c >> 8 & 255; s[2] += c & 255; } }
+            }
+            let corner = dy as f32 + 0.5 < round || dy as f32 + 0.5 > ph as f32 - round;
+            for (dx, (s, &(l, r))) in sums.iter().zip(&cols).enumerate() {
+                let n = ((end - top) * (r - l)) as u32;
+                let [r, g, b] = s.map(|v| (v + n / 2) / n);
+                let a = if corner { (0.5 - sd_rrect(dx as f32 + 0.5, dy as f32 + 0.5, 0.0, 0.0, pw as f32, ph as f32, round)).clamp(0.0, 1.0) } else { 1.0 };
+                self.dot(x + dx as i32, y + dy as i32, r << 16 | g << 8 | b, a);
+            }
         }
     }
 
@@ -673,6 +686,33 @@ pub fn mix_all(px: &mut [u32], b: Color, t: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Made smaller, a pixel is the mean of what it stands for, none of which counts twice or is left out; corners are round.
+    #[test]
+    fn a_small_picture_leaves_nothing_out() {
+        let mut src = Canvas::new(90, 60, 0xFFFFFF);
+        // Lines that are one pixel wide, one in three.
+        for (i, p) in src.px.iter_mut().enumerate() { if i % 90 % 3 == 1 { *p = 0; } }
+        let mut cv = Canvas::new(40, 30, 0x204060);
+        cv.picture(&src, (5.0, 5.0, 30.0, 20.0), 0.0);
+        assert!((5..25).all(|y| (5..35).all(|x| cv.px[y * 40 + x] == 0xAAAAAA)));
+        assert_eq!((cv.px[4 * 40 + 9], cv.px[25 * 40 + 9], cv.px[9 * 40 + 4], cv.px[9 * 40 + 35]), (0x204060, 0x204060, 0x204060, 0x204060));
+        // Sizes that do not divide: the mean of all stays about what it was. (Boxes are whole pixels, some a row or column larger.)
+        for (w, h) in [(23.0, 11.0), (37.0, 29.0), (4.0, 28.0)] {
+            let mut src = Canvas::new(83, 57, 0);
+            for (i, p) in src.px.iter_mut().enumerate() { *p = ((i * 37 + i / 83 * 11) % 256) as u32 * 0x010101; }
+            let mean = |px: &[u32]| px.iter().map(|p| f64::from(p & 255)).sum::<f64>() / px.len() as f64;
+            let k = (w / 83.0f32).min(h / 57.0);
+            let (pw, ph) = ((83.0 * k).round() as usize, (57.0 * k).round() as usize);
+            let mut cv = Canvas::new(pw, ph, 0);
+            cv.picture(&src, (0.0, 0.0, pw as f32, ph as f32), 0.0);
+            assert!((mean(&cv.px) - mean(&src.px)).abs() < 5.0, "{w}x{h}: {} and {}", mean(&cv.px), mean(&src.px));
+        }
+        // Larger than it is, it is as it is; the corners are what was under them.
+        let mut cv = Canvas::new(40, 30, 0x204060);
+        cv.picture(&Canvas::new(4, 3, 0xFF8000), (0.0, 0.0, 40.0, 30.0), 8.0);
+        assert_eq!((cv.px[0], cv.px[39], cv.px[29 * 40], cv.px[15 * 40 + 20], cv.px[20], cv.px[15 * 40]), (0x204060, 0x204060, 0x204060, 0xFF8000, 0xFF8000, 0xFF8000));
+    }
 
     /// Turned round, every shape is the mirror image of what it is otherwise, in parts and next to columns that are not turned.
     #[test]

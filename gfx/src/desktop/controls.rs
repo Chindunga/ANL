@@ -163,8 +163,8 @@ impl Desktop {
             App::Notes => {
                 let s = &self.notes;
                 if !s.path.is_empty() {
-                    v.push(Control::button(EDIT, tr("Edit"), printsheet::edit_button(w), true));
-                    v.push(Control::button(PRINT, tr("Print"), printsheet::title_button(w), true));
+                    v.push(Control::button(EDIT, tr("Edit"), s.edit_button(w), true));
+                    if !s.unread { v.push(Control::button(PRINT, tr("Print"), printsheet::title_button(w), true)); }
                 }
                 // The line at the top is read; it is the person's.
                 let at = if self.access.reader { s.line } else { s.scroll };

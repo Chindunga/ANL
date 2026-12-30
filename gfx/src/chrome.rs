@@ -1,5 +1,6 @@
 //! Desktop chrome in the Aurora design language: wallpaper, pinned bar,
 //! shelf, Find panel, window controls and the pointer.
+use crate::desktop::Rect;
 use crate::canvas::{mix, rgb, screen, Blurred, Canvas, Color};
 use crate::scale::Scale;
 use crate::icons::{self, AppIcon};
@@ -227,6 +228,33 @@ pub fn thumbnail(src: &Canvas, tw: usize, th: usize) -> Canvas {
         }
     }
     out
+}
+
+/// A small picture of a window, whose body is `src`, in the middle of `pane`: with its corners, an edge, and a shadow on what is under it.
+pub fn miniature(cv: &mut Canvas, src: &Canvas, pane: Rect, dark: bool) {
+    if src.w == 0 || src.h == 0 { return; }
+    let k = ((pane.w - 14.0) / src.w as f32).min((pane.h - 14.0) / src.h as f32);
+    let (w, h) = (src.w as f32 * k, src.h as f32 * k);
+    let (x, y) = (pane.x + (pane.w - w) * 0.5, pane.y + (pane.h - h) * 0.5);
+    // (A little rounder than the window, outside of whose corners there is nothing.)
+    let r = (WIN_R * k + 1.0).max(3.0);
+    cv.shadow(x, y + 2.0, w, h, r, 6.0, BLACK, if dark { 0.55 } else { 0.30 });
+    cv.picture(src, (x, y, w, h), r);
+    cv.stroke_rrect(x, y, w, h, r, 1.0, if dark { WHITE } else { BLACK }, if cv.strong { 0.8 } else { 0.16 });
+}
+
+/// What a page shows that has nothing on it: a sign, `sign(canvas, x, y, size, colour)`, a heading (or ""), and why, in the middle of `r`.
+pub fn nothing(cv: &mut Canvas, f: &mut Fonts, r: Rect, (heading, why): (&str, &str), pal: &Pal, sign: impl FnOnce(&mut Canvas, f32, f32, f32, Color)) {
+    let (x, mut y) = (r.x + r.w * 0.5, libm::roundf(r.y + (r.h * 0.30).max(24.0)));
+    sign(cv, x, y, 40.0, mix(pal.ink3, pal.surface, 0.35));
+    if !heading.is_empty() {
+        let heading = f.fit(Face::Semibold, T_TITLE, heading, r.w - 40.0, "\u{2026}");
+        f.draw_centered(cv, Face::Semibold, T_TITLE, x, y + 46.0, &heading, pal.ink, 1.0);
+        y += 24.0;
+    }
+    for (i, line) in f.wrap(Face::Regular, T_BODY, why, (r.w - 40.0).min(420.0)).iter().enumerate() {
+        f.draw_centered(cv, Face::Regular, T_BODY, x, y + 44.0 + 20.0 * i as f32, line, pal.ink3, 1.0);
+    }
 }
 
 /// Soft colour wash over the top of a window body in the app's own hue, so

@@ -103,6 +103,9 @@ Type stays Inter (17 px section heads, 76 px hero clock) and JetBrains Mono.
 - Wallpapers: Borealis (dark aurora), Bloom (light silk ribbons), Dusk (sunset ridges), or [a picture of your own](PICTURES.md#a-picture-as-the-wallpaper). Chosen in Settings > Appearance with light and dark modes, and kept for each person. Auto takes the default accent when a picture has no colours.
 - Settings has the list of its pages at the side, as Files has its places: a coloured sign and a name each (`gfx/src/icons/page.rs`), in four groups. The signs are white on tiles made like those of the apps, darker on black. Below 760 points of width only the signs stay; 600x400 is the least size. A page is drawn as a window of its own beside the list (`Canvas::beside`), so that it counts from its own corner whatever is around it.
 - Each app has its own hue, used for its dock icon and a soft tint at the top of its window.
+- A page with nothing on it shows a sign of 40 points, paler than words, and why, in the upper third of the room (`chrome::nothing`; with a heading where something went wrong). What an app could not do is never put in the place of a document: `NotesState::document` is what can be printed or copied.
+- A window in small is drawn by `chrome::miniature`: `Canvas::picture` takes the mean of the pixels that each new one stands for, with corners in proportion, an edge and a shadow, on a calm ground. The Task Manager and the switcher use it.
+- Tabs are drawn with `Canvas::choice`, columns of numbers end below each other, and a state that is said in a word may have a light before it, never a light alone.
 - Inspiration came from the eight images uploaded by the project owner (activity monitor, folder cards, dashboards, sign-in, toast, Files on silk ribbons). The Pinterest boards themselves were not provided, and nothing was copied.
 
 ## Native appearance consolidation (GPT development)

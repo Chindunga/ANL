@@ -934,14 +934,12 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
     controls(cv, w - 8.0, hy, pal.dark);
     cv.fill_rect(cx0 as i32, TITLE_H as i32, (w - RAIL_W) as i32, 1, pal.hairline, 1.0);
 
-    let mid = cx0 + (w - cx0) * 0.5;
+    let empty = Rect::new(cx0, TITLE_H, w - cx0, h - TITLE_H - 34.0);
     if let Some(e) = &s.error {
-        icons::lock(cv, mid - 10.0, 150.0, 20.0, pal.ink3, 1.0);
-        f.draw_centered(cv, Face::Semibold, T_TITLE, mid, 200.0, tr("You can't open this folder"), pal.ink, 1.0);
-        f.draw_centered(cv, Face::Regular, T_BODY, mid, 222.0, &told(e), pal.ink3, 1.0);
+        crate::chrome::nothing(cv, f, empty, (tr("You can't open this folder"), &told(e)), pal, |cv, x, y, s, c| icons::lock(cv, x - s * 0.4, y - s * 0.4, s * 0.8, c, 1.0));
     } else if s.items.is_empty() {
-        place_icon(cv, place_of(&s.path, home, &s.devices), mid, 156.0, 40.0, mix(pal.ink3, pal.surface, 0.35));
-        f.draw_centered(cv, Face::Regular, T_BODY, mid, 200.0, if s.path == expand(TRASH, home) { crate::theme::tr("The Trash is empty") } else { tr("This folder is empty") }, pal.ink3, 1.0);
+        let (place, why) = (place_of(&s.path, home, &s.devices), if s.path == expand(TRASH, home) { crate::theme::tr("The Trash is empty") } else { tr("This folder is empty") });
+        crate::chrome::nothing(cv, f, empty, ("", why), pal, |cv, x, y, s, c| place_icon(cv, place, x, y, s, c));
     }
 
     let g = files_layout(s, w, h, s.scroll);
@@ -1084,7 +1082,15 @@ pub fn files(cv: &mut Canvas, f: &mut Fonts, s: &FilesState, user: &str, admin: 
 
 /// `line`: the one the screen reader is at (it goes through all of them; without it only `scroll` moves).
 #[derive(Default)]
-pub struct NotesState { pub path: String, pub text: String, pub note: String, pub scroll: usize, pub line: usize }
+pub struct NotesState { pub path: String, pub text: String, pub note: String, pub scroll: usize, pub line: usize,
+    /// It cannot be read, and `text` says why.
+    pub unread: bool }
+impl NotesState {
+    /// The document that can be printed or copied.
+    pub fn document(&self) -> Option<&str> { (!self.path.is_empty() && !self.unread).then_some(&self.path) }
+    /// Where Edit is in a title bar `w` wide: beside Print, or in its place.
+    pub fn edit_button(&self, w: f32) -> Rect { if self.unread { crate::printsheet::title_button(w) } else { crate::printsheet::edit_button(w) } }
+}
 
 /// Another program's window: a title bar, then its surface's pixels (`w` x `h`, row by row).
 /// `px`: the program's picture of `w` x `h` points, drawn with the scale `of`.
@@ -1140,7 +1146,7 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
     cv.title_sign(30.0, hy, 26.0, pal.surface);
     let name = if s.path.is_empty() { String::from(crate::theme::tr("Notes")) } else { s.path.rsplit('/').next().unwrap_or("").to_string() };
     f.draw(cv, Face::Semibold, T_TITLE, 52.0, hy + 5.5, &name, cv.title_ink(pal.ink, pal.ink3), 1.0, 0.0);
-    if !s.path.is_empty() { crate::printsheet::draw_title_button(cv, f, w, pal); crate::printsheet::draw_edit_button(cv, f, w, pal); }
+    if !s.path.is_empty() { if !s.unread { crate::printsheet::draw_title_button(cv, f, w, pal); } crate::printsheet::draw_edit_button(cv, f, s.edit_button(w), pal); }
     controls(cv, w - 8.0, hy, pal.dark);
 
     let mut y = TITLE_H + 26.0;
@@ -1156,6 +1162,7 @@ pub fn notes(cv: &mut Canvas, f: &mut Fonts, s: &NotesState, user: &str, acc: Co
         cv.fill_rect(24, y as i32, (w - 48.0) as i32, 1, pal.hairline, 1.0);
         y += 28.0;
     }
+    if s.unread { return crate::chrome::nothing(cv, f, Rect::new(0.0, y - 28.0, w, h - y), ("", &s.text), pal, |cv, x, y, s, c| icons::documents(cv, x, y, s, c, 1.0)); }
     f.reading(|f| {
         let lines = f.wrap(Face::Regular, 14.0, &s.text, w - 56.0);
         let (total, last) = (lines.len(), last_screen(&lines, s, h, f.scale));

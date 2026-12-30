@@ -44,6 +44,10 @@
 - A program that brings no icon has the first letter of its name on a tile whose colour follows the name, on the shelf, in Find, Software and Settings. All of them had the same blue tile before.
 - "Not connected" is a struck-out Wi-Fi sign, the same on the bar, the sign-in screen, in the menu and in Settings, and "saved" in the Wi-Fi menu is in the chosen language.
 - The Task Manager's Windows page shows programs' windows too, not only those of the system.
+- Small pictures of windows, in the Task Manager and while Alt+Tab is held, are smooth and look like windows: thin lines and words stay whole, with round corners and a shadow. Only every sixth pixel or so was taken before, and black bars stood beside them.
+- The Task Manager's tabs look like those of Software, numbers in its lists stand below each other, and a small light says whether a service runs, waits or failed.
+- Pages with nothing on them have a sign and say why: Software, the Task Manager, the notifications, and folders that cannot be opened.
+- Fixed: when Notes could not open a document, it took the reason for its text, and would have printed or copied that. The reason is shown now, and Print and Copy All are not offered.
 - Rebuilding a whole system disk from a backup (`aurafs tm-rebuild`) works again. It stopped at the first folder, for as long as restores change nothing that exists.
 - With a second screen above, below or left of the first one, the keyboard's outline around a window is where the window is. Parts of it stood on the other screen before.
 - A film in the Player no longer draws over the edge of the window's outline on screens where things are drawn larger.

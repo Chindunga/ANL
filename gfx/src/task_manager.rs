@@ -399,9 +399,9 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
 pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>], pal: &Pal, accent: Color) {
     let processes = s.view == View::Processes;
     let l = Layout::new(cv.w as f32, cv.h as f32, s.view.rows());
-    let tint = mix(cv.chosen(accent, pal), pal.surface2, if pal.dark { 0.72 } else { 0.78 });
-    cv.fill_rect(0, 0, cv.w as i32, cv.h as i32, pal.surface, 1.0);
-    cv.fill_rect(0, 0, cv.w as i32, TITLE_H as i32, pal.surface2, 1.0);
+    let tint = mix(cv.chosen(accent, pal), pal.surface, if pal.dark { 0.72 } else { 0.78 });
+    let plain = if pal.dark { mix(pal.surface, WHITE, 0.035) } else { pal.surface };
+    cv.fill_rect(0, 0, cv.w as i32, cv.h as i32, pal.surface2, 1.0);
     cv.window_edge(pal.dark);
     icons::app(cv, AppIcon::TaskManager, 31.0, 23.0, 25.0);
     cv.title_sign(31.0, 23.0, 25.0, pal.surface2);
@@ -409,7 +409,9 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
     crate::chrome::controls(cv, l.w - 8.0, 23.0, pal.dark);
     if l.graph { activity(cv, f, &l, s, pal); }
     for tab in View::ALL {
-        chip(cv, f, l.tabs(tab), tab.label(), if s.view == tab { tint } else { pal.surface2 }, pal.ink);
+        let (r, on) = (l.tabs(tab), s.view == tab);
+        let ink = cv.choice(r.x, r.y, r.w, r.h, 9.0, on, cv.chosen(accent, pal), 0.38, pal.ink2, pal);
+        f.draw_in(cv, if on { Face::Semibold } else { Face::Regular }, T_SMALL, (r.x, r.w), r.y + r.h * 0.5 + 4.0, tab.label(), ink, 1.0);
     }
     if l.w >= 780.0 {
         let how = match s.view {
@@ -434,23 +436,31 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
         let cols: [Option<f32>; 8] = if full { [0.0, 0.20, 0.28, 0.42, 0.54, 0.65, 0.74, 0.87].map(Some) }
             else if wide { [Some(0.0), Some(0.31), Some(0.44), Some(0.63), Some(0.80), Some(0.93), None, None] }
             else { [Some(0.0), Some(0.37), None, Some(0.54), Some(0.77), None, None, None] };
+        // Numbers end below each other, before the next column that shows.
+        let ends = |i: usize| (matches!(i, 1 | 4..)).then(|| cols[i + 1..].iter().flatten().next().map_or(l.w - PAD - 9.0, |at| PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * at - 18.0));
         for (i, label) in ["PROCESS", "PID", "OWNER", "STATE", "CPU MS", "PAGES", "FILES", "NETWORK"].into_iter().enumerate() {
             let Some(at) = cols[i] else { continue };
-            text(f, cv, PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * at, l.start + 15.0, tr(label), pal.ink2);
+            match ends(i) {
+                Some(end) => { f.draw_right(cv, Face::Regular, T_SMALL, end, l.start + 15.0, tr(label), pal.ink2, 1.0); }
+                None => text(f, cv, PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * at, l.start + 15.0, tr(label), pal.ink2),
+            }
         }
         for (i, p) in s.snapshot.processes.iter().skip(start).take(l.capacity).enumerate() {
             let r = l.row(i);
             let selected = s.selected == Some(p.pid);
-            cv.fill_rrect(r.x, r.y, r.w, r.h - 2.0, 7.0, if selected { tint } else { pal.surface2 }, 1.0);
+            cv.fill_rrect(r.x, r.y, r.w, r.h - 2.0, 7.0, if selected { tint } else { plain }, 1.0);
             let name: String = p.name.chars().take(if wide { 16 } else { 13 }).collect();
             let owner: String = p.owner.chars().take(13).collect();
             for (j, word) in [name, format!("{}", p.pid), owner, String::from(tr(p.state)), format!("{}", p.cpu_ms), format!("{}", p.pages), size_label(p.files), size_label(p.net)].into_iter().enumerate() {
                 let Some(at) = cols[j] else { continue };
-                text(f, cv, r.x + 9.0 + (r.w - 18.0) * at, r.y + 17.0, &word, pal.ink);
+                match ends(j) {
+                    Some(end) => { f.draw_right(cv, Face::Regular, T_SMALL, end, r.y + 17.0, &word, pal.ink, 1.0); }
+                    None => text(f, cv, r.x + 9.0 + (r.w - 18.0) * at, r.y + 17.0, &word, pal.ink),
+                }
             }
         }
         let (name, sure, on) = s.ending();
-        chip(cv, f, l.end(), name, if on { mix(pal.surface2, ROSE, if sure { 0.34 } else { 0.19 }) } else { pal.surface2 }, if on { pal.ink } else { pal.ink3 });
+        chip(cv, f, l.end(), name, if on { mix(pal.surface, ROSE, if sure { 0.34 } else { 0.19 }) } else { pal.surface }, if on { pal.ink } else { pal.ink3 });
     } else if s.view == View::Services {
         if let Some(lines) = &s.detail {
             let top = s.detail_top.min(lines.len().saturating_sub(l.detail_lines()));
@@ -466,17 +476,24 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
             let chosen = s.position();
             for (i, u) in s.services.iter().enumerate().skip(start).take(l.capacity) {
                 let r = l.row(i - start);
-                let bg = if chosen == Some(i) { tint } else { pal.surface2 };
+                let bg = if chosen == Some(i) { tint } else { plain };
                 cv.fill_rrect(r.x, r.y, r.w, r.h - 2.0, 7.0, if u.troubled() { mix(bg, ROSE, 0.19) } else { bg }, 1.0);
                 let room = ((r.w - 18.0) * (1.0 - cols[2]) / 7.0) as usize;
                 let note = if u.own { tf("yours {}", &[&u.note]) } else { u.note.clone() };
                 for (word, at) in [u.name.chars().take(16).collect::<String>(), said(&u.state).chars().take(12).collect(), note.chars().take(room).collect()].iter().zip(cols) {
-                    text(f, cv, r.x + 9.0 + (r.w - 18.0) * at, r.y + 17.0, word, pal.ink);
+                    // (A light before the state: it works, waits or failed.)
+                    let mut x = r.x + 9.0 + (r.w - 18.0) * at;
+                    if at == cols[1] {
+                        let light = if u.troubled() { pal.bad } else if u.state == "running" { GREEN } else { pal.ink3 };
+                        cv.fill_circle(x + 3.5, r.y + (r.h - 2.0) * 0.5, 3.5, light, 1.0);
+                        x += 13.0;
+                    }
+                    text(f, cv, x, r.y + 17.0, word, pal.ink);
                 }
             }
         }
         for (i, (label, asked, on)) in s.actions(l.action(0).w < 100.0).into_iter().enumerate() {
-            chip(cv, f, l.action(i), label, if !on { pal.surface2 } else if asked { mix(pal.surface2, ROSE, 0.34) } else { tint }, if on { pal.ink } else { pal.ink3 });
+            chip(cv, f, l.action(i), label, if !on { pal.surface } else if asked { mix(pal.surface, ROSE, 0.34) } else { tint }, if on { pal.ink } else { pal.ink3 });
         }
     } else {
         for (i, win) in windows.iter().skip(start).take(l.capacity).enumerate() {
@@ -486,8 +503,8 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
             cv.stroke_rrect(r.x, r.y, r.w, r.h, 12.0, if selected { 1.6 } else { 1.0 },
                 if selected { mix(accent, pal.ink, 0.35) } else { pal.hairline }, 1.0);
             let pane = Rect::new(r.x + 9.0, r.y + 8.0, r.w - 18.0, r.h - 43.0);
-            cv.fill_rrect(pane.x, pane.y, pane.w, pane.h, 7.0, if win.input_hidden { pal.surface2 } else { NIGHT }, 1.0);
-            if let Some(src) = win.pixels { cv.picture(src, (pane.x, pane.y, pane.w, pane.h)); }
+            cv.fill_rrect(pane.x, pane.y, pane.w, pane.h, 7.0, mix(pal.surface, pal.ink3, if win.input_hidden { 0.0 } else { 0.16 }), 1.0);
+            if let Some(src) = win.pixels { crate::chrome::miniature(cv, src, pane, pal.dark); }
             else if win.input_hidden {
                 f.draw_in(cv, Face::Regular, T_SMALL, (pane.x, pane.w), pane.y+pane.h*0.5+4.0, tr("Terminal input hidden"), pal.ink2, 1.0);
             }
@@ -505,13 +522,19 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
         return;
     }
     if count == 0 {
-        text(f, cv, PAD + 5.0, l.start + 39.0, if processes { tr("No visible processes") } else if s.view == View::Services { tr("No report from the service manager") } else { tr("No other open windows") }, pal.ink2);
+        let top = if s.view == View::Windows { l.start } else { l.start + 24.0 };
+        let (why, sign): (_, fn(&mut Canvas, f32, f32, f32, Color)) = match s.view {
+            View::Processes => (tr("No visible processes"), icons::pulse),
+            View::Services => (tr("No report from the service manager"), icons::sliders),
+            _ => (tr("No other open windows"), icons::windows),
+        };
+        crate::chrome::nothing(cv, f, Rect::new(0.0, top, l.w, l.h - 40.0 - top), ("", why), pal, sign);
     }
     let pages = count.div_ceil(l.capacity).max(1);
     if pages > 1 {
         for (next, label) in [(false, tr("Previous")), (true, tr("Next"))] {
             let enabled = if next { page + 1 < pages } else { page > 0 };
-            chip(cv, f, l.page_button(next), label, pal.surface2, if enabled { pal.ink } else { pal.ink3 });
+            chip(cv, f, l.page_button(next), label, pal.surface, if enabled { pal.ink } else { pal.ink3 });
         }
     }
     let summary = if !s.message.is_empty() && l.w >= 620.0 { s.message.clone() }
@@ -532,11 +555,11 @@ mod tests {
         let mut dst = Canvas::new(20, 20, 0x111111);
         let mut src = Canvas::new(8, 4, 0xAA1414);
         let box_ = Rect::new(2.0, 2.0, 16.0, 16.0);
-        dst.picture(&src, (box_.x, box_.y, box_.w, box_.h));
+        dst.picture(&src, (box_.x, box_.y, box_.w, box_.h), 0.0);
         assert_eq!(dst.px[10 * 20 + 10], 0xAA1414);
         assert_eq!(dst.px[3 * 20 + 10], 0x111111);
         src.px.fill(0x14AA14);
-        dst.picture(&src, (box_.x, box_.y, box_.w, box_.h));
+        dst.picture(&src, (box_.x, box_.y, box_.w, box_.h), 0.0);
         assert_eq!(dst.px[10 * 20 + 10], 0x14AA14);
     }
 

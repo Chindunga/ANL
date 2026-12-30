@@ -1,6 +1,6 @@
 //! Aurora's own icon set, drawn as vectors. What shows a thing or a sign (an app, a file, a tick) looks the same in every
 //! language; what points somewhere is turned with the window it is in.
-use crate::canvas::{mix, Canvas, Color};
+use crate::canvas::{mix, sd_rrect, Canvas, Color};
 use crate::theme::*;
 #[path = "icons/identity.rs"]
 mod identity;
@@ -181,6 +181,36 @@ pub fn lock(cv: &mut Canvas, x: f32, y: f32, s: f32, c: Color, a: f32) {
     cv.fill_rrect(x + s * 0.1, y + s * 0.4, s * 0.8, s * 0.6, s * 0.14, c, a);
 }
 
+/// A bell, for notifications.
+pub fn bell(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
+    cv.shape((cx - s * 0.5, cy - s * 0.5, cx + s * 0.5, cy + s * 0.5), |px, py| {
+        let (x, y) = ((px - cx) / s, (py - cy) / s);
+        let round = |ox: f32, oy: f32, r: f32| libm::sqrtf((x - ox) * (x - ox) + (y - oy) * (y - oy)) - r;
+        let dome = round(0.0, -0.09, 0.27).min(sd_rrect(x, y, -0.27, -0.09, 0.54, 0.31, 0.02));
+        let rim = sd_rrect(x, y, -0.39, 0.13, 0.78, 0.12, 0.06);
+        // What rings hangs below, with a gap.
+        let tongue = round(0.0, 0.29, 0.13).max(0.31 - y);
+        dome.min(rim).min(tongue).min(round(0.0, -0.37, 0.065)) * s
+    }, |_, _| c, a);
+}
+
+/// A line that beats, for what is at work.
+pub fn pulse(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color) {
+    let at = [(-0.46, 0.0), (-0.22, 0.0), (-0.09, -0.32), (0.10, 0.30), (0.22, 0.0), (0.46, 0.0)].map(|(x, y): (f32, f32)| (cx + x * s, cy + y * s));
+    for p in at.windows(2) { cv.line(p[0].0, p[0].1, p[1].0, p[1].1, s * 0.085, c, 1.0); }
+}
+/// Two windows, one before the other.
+pub fn windows(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color) {
+    let line = s * 0.075;
+    let (x, y, w, h) = (cx - s * 0.44, cy - s * 0.20, s * 0.62, s * 0.52);
+    // (Only what of the one behind can be seen.)
+    let (bx, by) = (x + s * 0.24, y - s * 0.18);
+    cv.line(bx + s * 0.08, by, bx + w - s * 0.08, by, line, c, 1.0);
+    cv.line(bx + w, by + s * 0.08, bx + w, by + h - s * 0.08, line, c, 1.0);
+    for (px, py, dx, dy) in [(bx + s * 0.08, by, -0.08, 0.08), (bx + w - s * 0.08, by, 0.08, 0.08), (bx + w - s * 0.08, by + h, 0.08, -0.08)] { cv.line(px, py, px + dx * s, py + dy * s, line, c, 1.0); }
+    cv.stroke_rrect(x, y, w, h, s * 0.09, line, c, 1.0);
+    cv.line(x, y + s * 0.15, x + w, y + s * 0.15, line, c, 1.0);
+}
 pub fn sliders(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color) {
     for (i, k) in [0.3f32, 0.7, 0.45].iter().enumerate() {
         let y = cy + (i as f32 - 1.0) * s * 0.3;

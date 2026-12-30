@@ -296,7 +296,7 @@ pub fn title_button(w: f32) -> Rect { Rect::new(w - 176.0, TITLE_H * 0.5 - 13.0,
 pub fn draw_title_button(cv: &mut Canvas, f: &mut Fonts, w: f32, pal: &Pal) { title_bar_button(cv, f, title_button(w), tr("Print"), pal) }
 /// The Edit button beside it (Notes with a file open).
 pub fn edit_button(w: f32) -> Rect { let r = title_button(w); Rect::new(r.x - r.w - 8.0, r.y, r.w, r.h) }
-pub fn draw_edit_button(cv: &mut Canvas, f: &mut Fonts, w: f32, pal: &Pal) { title_bar_button(cv, f, edit_button(w), tr("Edit"), pal) }
+pub fn draw_edit_button(cv: &mut Canvas, f: &mut Fonts, r: Rect, pal: &Pal) { title_bar_button(cv, f, r, tr("Edit"), pal) }
 fn title_bar_button(cv: &mut Canvas, f: &mut Fonts, r: Rect, name: &str, pal: &Pal) {
     if cv.strong { cv.raised(r.x, r.y, r.w, r.h, 9.0, 0.07); } else { cv.fill_rrect(r.x, r.y, r.w, r.h, 9.0, pal.ink, 0.07); }
     f.draw_in(cv, Face::Semibold, T_BODY, (r.x, r.w), r.y + 17.5, name, cv.title_ink(pal.ink2, pal.ink3), 1.0);

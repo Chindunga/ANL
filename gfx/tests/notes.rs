@@ -5,14 +5,14 @@ mod common;
 
 /// A system with one document, and what it was asked to start.
 #[derive(Default)]
-struct Notes { text: String, reads: usize, started: Vec<(String, String)>, why: Option<&'static str>, asked: Vec<String> }
+struct Notes { text: String, reads: usize, started: Vec<(String, String)>, why: Option<&'static str>, asked: Vec<String>, shut: bool }
 impl Provider for Notes {
     fn user_name(&self) -> String { "alice".into() }
     fn is_admin(&self) -> bool { false }
     fn home(&self) -> String { "/home/alice".into() }
     fn prompt(&self) -> String { "$".into() }
     fn list(&mut self, _: &str) -> Result<Vec<Item>, String> { Ok(Vec::new()) }
-    fn read_text(&mut self, _: &str) -> Result<String, String> { self.reads += 1; Ok(self.text.clone()) }
+    fn read_text(&mut self, _: &str) -> Result<String, String> { self.reads += 1; if self.shut { return Err("no such file or folder".into()); } Ok(self.text.clone()) }
     fn is_dir(&mut self, _: &str) -> Option<bool> { None }
     fn search(&mut self, _: &str, _: usize) -> Vec<Found> { Vec::new() }
     fn run(&mut self, _: &str) -> Run { Run::default() }
@@ -81,4 +81,37 @@ fn a_file_is_opened_by_the_app_for_its_kind() {
     assert_eq!(p.started, [started("archive", "/a/b.zip"), started("archive", "/a/B.ZIP"), started("pictures", "/a/x.png")]);
     // What the system opens itself is not asked for, and what nobody opens is shown in Notes.
     assert_eq!((p.asked, p.reads, d.notes.path.as_str()), (vec!["zip".to_string(), "zip".into(), "csv".into()], 4, "/a/c.csv"));
+}
+
+/// Why a document cannot be read is no document: it is not printed or copied, and gone when there is one.
+#[test]
+fn what_cannot_be_read_is_not_printed() {
+    let (mut d, mut p) = (common::desktop(), Notes { shut: true, ..Default::default() });
+    d.tick(1_000, &mut p);
+    d.open_file("/home/alice/list.txt", &mut p);
+    let printed = |d: &mut aurora_gfx::Desktop, p: &mut Notes| {
+        d.handle(Event::Key(Key::Ctrl('p')), p);
+        let open = d.sheet.is_some();
+        if open { d.handle(Event::Key(Key::Escape), p); }
+        open
+    };
+    assert!(d.notes.unread && d.notes.text.contains("no such file") && d.notes.document().is_none());
+    assert!(!printed(&mut d, &mut p));
+    // Edit is where Print would be: an editor can make what is not there.
+    let r = d.wins.last().unwrap().r;
+    let b = aurora_gfx::printsheet::title_button(r.w);
+    for down in [true, false] {
+        d.handle(Event::Pointer { x: (r.x + b.x + 10.0) as i32, y: (r.y + b.y + 10.0) as i32 }, &mut p);
+        d.handle(Event::Button(down), &mut p);
+    }
+    assert_eq!(p.started, [("edit".to_string(), "/home/alice/list.txt".to_string())]);
+    // Saved there, it is a document. (Also one without a word, whose text is as empty as none.)
+    d.surface_new(4, 300, 200, "list.txt").unwrap();
+    (p.shut, p.text) = (false, String::new());
+    d.surface_commit(4);
+    d.tick(1_100, &mut p);
+    d.tick(1_800, &mut p);
+    assert!(!d.notes.unread && d.notes.document() == Some("/home/alice/list.txt"));
+    d.surface_gone(4);
+    assert!(printed(&mut d, &mut p));
 }

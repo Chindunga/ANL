@@ -361,8 +361,36 @@ fn words(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) {
     d.ensure_open(App::TaskManager, s);
     let r = d.wins.iter().find(|w| w.app == App::TaskManager).unwrap().r;
     for v in View::ALL { let l = Layout::new(r.w, r.h, v != View::Performance); click(d, s, l.tabs(v), App::TaskManager); save(d.back(), &format!("words-tasks-{}", v as usize)); }
+    at_work();
+    for (b, name) in [(aurora_gfx::centre::clock_rect(d.w as f32), "words-notices"), (aurora_gfx::centre::dnd_rect(d.w as f32), "words-notices-quiet")] {
+        for e in [Event::Pointer { x: (b.x + b.w * 0.5) as i32, y: (b.y + b.h * 0.5) as i32 }, Event::Button(true), Event::Button(false)] { d.handle(e, s); }
+        d.render(); save(d.back(), name);
+    }
     d.lock("boot", s);
     d.render(); save(d.back(), "words-lock");
+}
+
+/// Task Manager on a computer that does something, by itself, light and dark.
+fn at_work() {
+    use aurora_gfx::{provider::{HardwareSnapshot, ServiceRow, TaskRow, TaskSnapshot}, task_manager::{self, State, View}};
+    let mut tasks = State::default();
+    for i in 0..60u64 {
+        let load = 30.0 + 22.0 * (i as f32 * 0.31).sin() + 9.0 * (i as f32 * 1.7).sin();
+        let row = |pid: u32, name: &str, owner: &str, state: &'static str, cpu_ms, pages| TaskRow { pid, name: name.into(), owner: owner.into(), state, cpu_ms, pages, files: 40 << pid, net: if pid % 3 == 0 { 9 << pid } else { 0 }, can_end: owner == "alice" };
+        let processes = vec![row(4, "initd", "system", "Waiting", 310, 210), row(7, "netd", "system", "Waiting", 1240, 900), row(12, "desktopd", "system", "Running", 18_300, 9200), row(18, "fractals", "alice", "Ready", 7420, 2300), row(21, "edit", "alice", "Waiting", 96, 640)];
+        let hardware = Some(HardwareSnapshot { cpu_model: "Eight cores, 3.2 GHz".into(), pci_functions: 14, usb_devices: 3, audio_ready: true, ethernet: Some((Some(1000), 44 << 20, 3 << 20)) });
+        tasks.sample(TaskSnapshot { system_cpu: Some(load), ram_used: 610 << 20, ram_total: 953 << 20, disk_busy: Some(load * 0.2), disk_rates: Some((i << 16, i << 14)), gpu_busy: None, hardware, worker_cpu: Some(1), workers: 1, heap_used: 31 << 20, heap_total: 64 << 20, processes }, 1000 * i);
+    }
+    let service = |name: &str, state: &str, note: &str, own| ServiceRow { name: name.into(), state: state.into(), note: note.into(), own };
+    tasks.services = vec![service("netd", "running", "pid 7, for 2 h", false), service("printd", "idle", "started when asked for", false), service("sync", "failed", "exited with code 1, tried again in 30 s", true), service("timed", "running", "pid 9, for 2 h", false)];
+    tasks.selected = Some(18);
+    let mut f = fonts();
+    for dark in [false, true] { for v in [View::Processes, View::Performance, View::Services] {
+        tasks.view = v;
+        let mut cv = Canvas::new(836, 580, 0);
+        task_manager::render(&mut cv, &mut f, &tasks, &[], if dark { &aurora_gfx::theme::DARK } else { &aurora_gfx::theme::LIGHT }, 0x2FB6C4);
+        save(&cv, &format!("tasks-{}{}", v as usize, if dark { "-dark" } else { "" }));
+    } }
 }
 
 /// Settings > Region, in English, while something is typed, and in Arabic.

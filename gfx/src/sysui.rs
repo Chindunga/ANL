@@ -583,10 +583,11 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
         cv.card(o.x, o.y, o.w, o.h, 14.0, pal);
         f.draw_in(cv, Face::Regular, T_SMALL, (o.x, o.w), o.y + 18.5, tr(SORT_LABELS[(s.sort as usize).min(1)]), pal.ink2, 1.0);
     }
+    let body = Rect::new(0.0, TITLE_H + 46.0, w, h - TITLE_H - 46.0);
     if s.tab == SOFT_HISTORY {
         // Every install, update, rollback and removal, newest first, with why one failed.
         let cap = soft_history_capacity(h);
-        if s.history.is_empty() { f.draw(cv, Face::Regular, T_BODY, 24.0, TITLE_H + 80.0, tr("No installs, updates or removals yet."), pal.ink3, 1.0, 0.0); }
+        if s.history.is_empty() { crate::chrome::nothing(cv, f, body, ("", tr("No installs, updates or removals yet.")), pal, |cv, x, y, s, c| icons::temporary(cv, x, y, s, c, 1.0)); }
         for (slot, e) in s.history.iter().skip(s.top).take(cap).enumerate() {
             let card = soft_history_rect(w, slot);
             let y = card.y;
@@ -607,7 +608,8 @@ pub fn software(cv: &mut Canvas, f: &mut Fonts, s: &SoftState, admin: bool, acc:
     let vis = s.visible();
     let cap = s.capacity(h);
     if vis.is_empty() {
-        f.draw(cv, Face::Regular, T_BODY, 24.0, TITLE_H + 80.0, &none_shown(s), pal.ink3, 1.0, 0.0);
+        let searched = !s.query.is_empty();
+        crate::chrome::nothing(cv, f, body, ("", &none_shown(s)), pal, |cv, x, y, s, c| if searched { icons::magnifier(cv, x, y, s, c, 1.0) } else { icons::downloads(cv, x, y, s, c, 1.0) });
     }
     for slot in 0..cap {
         let Some(r) = vis.get(s.top + slot) else { break };

@@ -100,7 +100,7 @@ impl Desktop {
                 if is(App::Notes) {
                     let on = !self.notes.path.is_empty();
                     v.push(Item::new("Edit in Text Editor", Cmd::EditNotes).keys("Ctrl+E").on(on));
-                    v.push(Item::new("Print\u{2026}", Cmd::Print).keys("Ctrl+P").on(on).part());
+                    v.push(Item::new("Print\u{2026}", Cmd::Print).keys("Ctrl+P").on(self.notes.document().is_some()).part());
                 }
             }
             "Edit" => match front {
@@ -119,7 +119,7 @@ impl Desktop {
                     v.push(Item::new("Select All", Cmd::SelectAll).keys("Ctrl+A").on(!self.files.items.is_empty()));
                     v.push(Item::new("Copy Path", Cmd::CopyPath).part());
                 }
-                Some(App::Notes) => v.push(Item::new("Copy All", Cmd::CopyAll).on(!self.notes.text.is_empty() && self.notes.text.len() <= SURF_CLIP_MAX)),
+                Some(App::Notes) => v.push(Item::new("Copy All", Cmd::CopyAll).on(!self.notes.unread && !self.notes.text.is_empty() && self.notes.text.len() <= SURF_CLIP_MAX)),
                 _ => {}
             },
             "View" => {
