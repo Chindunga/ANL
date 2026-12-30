@@ -5448,7 +5448,7 @@ def display_smoke():
                 q.run("display", r"out: [^\n]*modes offered: [^\n]*1024x768")
                 q.shot(f"display-{w}x{h}")
                 if nxt: display_scale(q, require)
-                if not nxt: files_aside(q); app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); shelf_work(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); pictures(q, require); pdf_viewer(q, require); own_look(q, require); desktops(q, require); own_keys(q, require); wheel_desktop(q, require); advanced_output(q, require)
+                if not nxt: files_aside(q); q.click(100, 300); app_surfaces(q, require); sdk_app(q, require); desktop_fundamentals(q, require); sdk_pad(q, require); text_editor(q, require); shelf_work(q, require); text_drag(q, require); menu_bar(q, require); files_work(q, require); context_menus(q, require); terminal_select(q, require); taken = screenshots(q, require); pictures(q, require); pdf_viewer(q, require); own_look(q, require); desktops(q, require); own_keys(q, require); wheel_desktop(q, require); advanced_output(q, require)
                 if nxt:
                     q.run("display mode " + nxt, r"out: [^\n]*only the admin")
                     q.run("become admin " + ADMIN_PIN, r"admin"); time.sleep(1.5)

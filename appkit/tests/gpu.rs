@@ -187,7 +187,7 @@ fn large_images_go_in_parts_and_only_whole() {
     let line = Line::new(Limits { images: 8 << 20, ..Limits::default() });
     let mut q = Queue::new(line.clone());
     let i = q.image(700, 900, Format::Bgra8);
-    let data: Vec<u8> = (0..500 * 800u32).flat_map(|n| (n * 2_654_435_761).to_le_bytes()).collect();
+    let data: Vec<u8> = (0..500 * 800u32).flat_map(|n| n.wrapping_mul(2_654_435_761).to_le_bytes()).collect();
     q.upload(i, area(200, 50, 500, 800), data.clone());
     let r = q.download(i, area(199, 50, 501, 800));
     let s = all(&mut q);
