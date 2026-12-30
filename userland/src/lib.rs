@@ -1363,8 +1363,8 @@ pub mod drv {
     pub fn shown() { syscall(SYS_SCREEN, 2, 0); }
     /// GPU layers: tells the kernel whether this driver blends the layer over the screen (op 7).
     pub fn layers_on(on: bool) -> bool { syscall(SYS_SCREEN, 7, !on as u64) == 0 }
-    /// Maps the GPU layer buffer (op 10): (address, room in pixels). A header page (`video::layer` in the kernel:
-    /// generation, on, x, y, width, height, pixel generation), then the pixels.
+    /// Maps the GPU layer buffer (op 10): (address, room in pixels). A header page (`video::layer` in the kernel: its
+    /// generation, then the words of `abi/gpulayer.rs`), then the pixels.
     pub fn layer_buffer() -> Option<(u64, u64)> {
         let mut b = [0u8; 16];
         if syscall(SYS_SCREEN, 10, b.as_mut_ptr() as u64) != 0 { return None; }

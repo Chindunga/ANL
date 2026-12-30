@@ -34,7 +34,7 @@ are untrusted, and the kernel clips and checks them.
 
 | Interface | Defined in | Version | Peer | Tests |
 |---|---|---|---|---|
-| Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 34 (what each one added is in the file) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
+| Desktop control block, commands and outcomes | `abi/deskipc.rs`, `gfx/src/remote.rs` | 35 (what each one added is in the file) | `desktopd` | `aurora-gfx` round-trip test; QEMU main, sessions, task-manager, accessibility |
 | Desktop session calls (`Provider`, 82 methods) | `gfx/src/provider.rs`, `gfx/src/wire.rs` | with deskipc | kernel answers for `desktopd` | `aurora-gfx` wire tests (mock provider) |
 | File-system service | `abi/fsipc.rs` | 2 | `fsd` (one per foreign volume) | `aurora-vfs` (46); QEMU storage, hotswap, boot 8 |
 | Network service | `abi/netipc.rs` | 4 | `netd` | `netproto` (host; fuzz targets `net`, `dns`, `certs`, `tls`), `wgproto` (18), `wifiproto` (14); QEMU firewall, vpn, wifi, ipv6 (also multicast DNS), main (DHCP/DNS/HTTP) |
@@ -42,6 +42,7 @@ are untrusted, and the kernel clips and checks them.
 | Media decoder | `abi/mediaipc.rs` | 6 | `mediad` | `aurora-media` (23), `pictures` (16); QEMU player, main, display |
 | Document worker: questions and answers in a channel, bytes and pixels in shared memory | `abi/pdfipc.rs`, call `helper_open` | 1 | `pdfd` (one per document) | `aurora-pdf` (16), `aurora-pdf-view` (7), `abiconf`, fuzz target `pdf`; QEMU `display` (`pdf_viewer`), `print` |
 | GPU worker: questions and answers in a channel, data in shared memory | `abi/gpuipc.rs`, call `helper_open` | 3 | `gpud` (one per program) | `aurora-gfx` (`compute`, `venus`), `gputest`; QEMU `hardening` (on the processor), `gpu-vulkan` |
+| GPU layer: a page that says what the display driver shows of a picture, where, how large and how strongly, and the picture | `abi/gpulayer.rs`, call `screen` (ops 7, 10) | with deskipc | `desktopd` through the kernel; `virtio-gpu` | `aurora-gfx` (its own tests, `motion`); QEMU `gpu-compose` |
 | The GPU workers' box and window: a message at a time to the display driver, and device memory | `abi/gpubox.rs`, calls `gpu_kick` and `screen` (ops 12, 13) | ABI 1.46 | `virtio-gpu`; the kernel gives out the places | `driver_guard` (what may be lent), `queue.rs`; QEMU `gpu-vulkan` |
 | Update port | `abi/updateipc.rs` | 2 | `updaterd` | `apppkg` (list and facts), fuzz target `updates`; QEMU `updates`, `system-update` |
 | What the boot selector tells the system: UEFI variable `AuroraBootInfo1` (volatile, boot services only, 72 bytes) | `crypto/src/update.rs` (`BootInfo`), `boot-selector/src/efi.rs`, `kernel/src/trial.rs` | 1 | the system that is started | `aurora-crypto` (`BootInfo` round trip); QEMU `system-update` |

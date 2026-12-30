@@ -424,12 +424,18 @@ ignores its commands. So every GPU step is checked by reading back.
 So far the GPU composes one opaque layer, the screen buffer desktopd composed on the CPU, and the blend path is
 proven but not yet fed.
 
-**A dragged window on a GPU layer (stage 3, 2026-12-23).** While a window is dragged it is lifted off the
-desktop layer onto a layer of its own, and the GPU blends that layer over the screen at each new place. A move
-then composes, copies and sends nothing of what lies under the window. The pieces:
+**Windows on a GPU layer (stage 3, 2026-12-23; sizes and opacity 2026-12-30).** While a window is dragged, opens, closes, goes to
+the shelf or comes from there, it is on a layer of its own, and the GPU blends that layer over the screen, each time at another
+place, and smaller and fainter where that is asked for. A step then composes, copies and sends nothing of what lies under
+the window.
+
+`abi/gpulayer.rs` says what a layer is; `desktopd`, the kernel and the driver all use it. A `Layer` is a picture (premultiplied
+B8G8R8A8, at most `room` pixels) with up to two parts. A `Part` is a rectangle of the picture with its place and size on the
+screen (never larger than in the picture) and its opacity. The first is the window with its shadow, the second the pointer, which
+is below the window in the picture. The pieces:
 
 - **desktopd** (`Desktop::update_lift`, `gfx/src/desktop.rs`) lifts the dragged window when the kernel says
-  layers are composed (`GpuLayers`, deskipc version 8). It also needs these to hold:
+  layers are composed (`GpuLayers`, deskipc version 8, with parts since 35). It also needs these to hold:
   - the window is on top;
   - nothing is drawn over it: no panel, prompt, toast, caption or focus outline;
   - there is one output and the magnifier is off;
@@ -437,30 +443,35 @@ then composes, copies and sends nothing of what lies under the window. The piece
     That extent is the body plus every shadow pixel above 4 of 255; fainter shadow changes nothing by more
     than 4 levels.
 
-  The desktop layer is composed without the window, and the layer is painted with the window, its shadow and
-  the pointer. Everything is drawn twice, over black and over white, and the two give each pixel's colour and
-  coverage as premultiplied B8G8R8A8 (`premul_from`). A move changes only the layer's place: the frame reports
-  no rectangles (`Compositor::layer_moved`). Only a pointer move inside the layer, or new content in the
-  window, paints it again. When any condition stops holding, or the button is let go, the window goes back
-  into the desktop layer at its new place.
-- **The kernel** (`video::layer`) keeps the layer in a buffer as large as the screen: a header page
-  (generation, on, place, size, pixel generation), then the pixels. It copies the pixels from desktopd only
-  when they change, and after each frame it damages the layer's old and new place for the driver. The
+  The desktop layer is composed without the window and the pointer. A move changes only where the parts are: the frame reports
+  no rectangles (`Compositor::layer_moved`). Only new content in the window paints the picture again (`Desktop::floating`).
+  When any condition stops holding, or the button is let go, the window goes back into the desktop layer at its new place.
+- **A window that opens, closes or goes to the shelf** (`How::Float` in `gfx/src/desktop/motion.rs`) does it on a layer
+  under the same conditions, except that it may pass over the shelf. What comes over it on the way (a menu, a notification, the
+  lock screen) ends the movement. As the processor has nothing to draw, windows move in this way on slow computers, too; without
+  layers they do only on those that are fast enough (`Pace`).
+- **The kernel** (`video::layer`) keeps the layer in a buffer with `room` for a window as large as the screen: a header page
+  (a generation, then `Layer::words`), then the pixels. It checks what desktopd says (`Layer::pixels`), copies the pixels only
+  when they change, and after each frame it damages the old and the new places of the parts for the driver. The
   generation is odd while the kernel writes, so the driver reads a consistent layer.
 - **The driver** maps the buffer (`screen` op 10), makes it the memory of a texture, and says it composes layers
   (op 7). The kernel offers layers only while that driver is the one showing the screen. For each changed
-  rectangle the driver copies the screen buffer into the composed screen, then blends the layer's part of it
-  over that (`compose_layer`). The blend self-test now samples its layer from inside a larger texture, as the
-  driver samples the window from the layer texture.
+  rectangle the driver copies the screen buffer into the composed screen, then blends what the parts have there
+  over that (`compose_layer`), with a linear sampler where a part is smaller than in the picture. The blend self-test samples its
+  layer from inside a larger texture, once as it is and once at half its size and strength.
 
 Checks:
 - **Host** (`aurora-preview damage`): with layers on, a dragged Files window is lifted, and five moves damage
-  nothing. The desktop with the layer blended over it in software is compared with the frame composed with
+  nothing. The desktop with the layer blended over it in software (`Layer::show`) is compared with the frame composed with
   the window in it, within 3 per channel. Result: 0 pixels off.
+- **Host** (`gfx/tests/motion.rs`): two desktops do the same, one of them with layers. Every step of a window that opens, goes down,
+  comes up and closes looks the same on both (within 6 per channel, but for up to 300 pixels), the pointer goes over it all the while,
+  the picture is made once, and no pixel of the desktop is presented between the first step and the last.
 - **QEMU** (`gpu-compose`): the Terminal is dragged in 8 steps, and the screen is read back from the GPU with the
   button still held. It must match the screen after the button is let go, when the window is composed on the CPU
   (0.00% of pixels differed). The layer must come down having moved at least 4 times, and almost nothing of the
-  desktop may be copied meanwhile (0 KiB in the run).
+  desktop may be copied meanwhile (0 KiB in the run). Then Files opens, goes to the shelf, comes back and closes, each time on a
+  layer whose picture is sent once.
 
 **Stage 4 (2026-12-24): what is left to gain, measured.** The host damage run and the test images name every
 frame that damages the whole screen, and where it came from. With the stage 3 layer in place, the remaining

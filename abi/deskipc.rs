@@ -45,8 +45,9 @@ pub const MAGIC: u32 = 0x4B53_4544; // "DESK"
 /// packages and grants. 29: `app_face` also says which files the app opens. 30: `Init` says how large the screen is in millimetres, and
 /// `ScreenSize` when that changes. 31: what is in a folder comes with when it was changed. 32: `Glance`, and the provider's `glance`
 /// (a quick look at a file). 33: `Preview`, and the provider's `preview` (small pictures in a folder).
-/// 34: the provider's `backup_state` and `backup_on` (backups are turned on in Settings).
-pub const VERSION: u32 = 34;
+/// 34: the provider's `backup_state` and `backup_on` (backups are turned on in Settings). 35: the outcome's `layer` has parts, each
+/// with a size and an opacity (`abi/gpulayer.rs`).
+pub const VERSION: u32 = 35;
 /// Messages from the kernel (the first byte; sender pid 0).
 pub const MSG_HELLO: u8 = 1;
 pub const MSG_WAKE: u8 = 2;
@@ -118,14 +119,6 @@ pub fn screen_point(x: i32, y: i32) -> bool {
     x.unsigned_abs() <= SCREEN_COORD_LIMIT && y.unsigned_abs() <= SCREEN_COORD_LIMIT
 }
 
-/// A lifted window can extend beyond the screen; never accept coordinates or extents
-/// that can overflow a driver or the kernel's damage calculations.
-pub fn layer_pixels(x: i32, y: i32, w: u32, h: u32, max_pixels: u64) -> Option<usize> {
-    if !screen_point(x, y) || w == 0 || h == 0 || w > SCREEN_COORD_LIMIT || h > SCREEN_COORD_LIMIT { return None; }
-    let n = (w as usize).checked_mul(h as usize)?;
-    (n as u64 <= max_pixels).then_some(n)
-}
-
 /// Validate the desktop's claimed back-buffer geometry before allocating or copying.
 /// Only Init may establish the initial dimensions; later changes must be authorized
 /// by a kernel-issued output command (a refused layout may keep the original size).
@@ -166,10 +159,6 @@ mod tests {
         assert!(screen_point(-7680, 20));
         assert!(!screen_point(i32::MIN, 0));
         assert!(!screen_point(0, i32::MAX));
-        assert_eq!(layer_pixels(-80, 20, 640, 480, 1_000_000), Some(307_200));
-        assert_eq!(layer_pixels(i32::MAX, 0, 2, 2, 1_000_000), None);
-        assert_eq!(layer_pixels(0, 0, u32::MAX, 1, u64::MAX), None);
-        assert_eq!(layer_pixels(0, 0, 4096, 4096, 1_000_000), None);
     }
     #[test]
     fn desktop_geometry_cannot_change_without_permission() {

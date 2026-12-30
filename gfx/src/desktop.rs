@@ -11,6 +11,7 @@ use crate::canvas::{sd_rrect, Blurred, Canvas, Color};
 use crate::scale::Scale;
 use crate::compositor::{clamp_to_parts, desk_region, Compositor, Fold, Part, Scene, Side, WinLayer, MAX_EXT};
 use crate::damage::Region;
+use crate::gpulayer::{self, Layer};
 use crate::chrome::{self, BarInfo, FindView, ShelfItem, Sprite};
 use crate::lock::{self, LockState, Toast};
 use crate::wifimenu::{self, Menu as WifiMenu};
@@ -253,21 +254,13 @@ impl Win {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Redraw { None, Cursor, Full }
 
-/// A window lifted onto a GPU layer while it is dragged (docs/GRAPHICS.md, GPU composition stage 3). The desktop
-/// layer is composed without it; the display driver blends `px` (premultiplied B8G8R8A8: the window, its shadow and
-/// the pointer) over it at (`x`, `y`). Moving the window then changes only the layer's place: nothing under it is
-/// composed, copied or sent again.
-pub struct Lift {
-    pub app: App,
-    pub px: Vec<u32>,
-    pub w: usize,
-    pub h: usize,
-    pub x: i32,
-    pub y: i32,
-    /// Changes each time `px` is painted again (the kernel copies the pixels only then).
-    pub seq: u32,
-    /// The pointer's place in the layer, and the body's redraw count, when it was painted.
-    ptr: (i32, i32),
+/// A window on a GPU layer (`gpulayer.rs`; docs/GRAPHICS.md, "Windows on a GPU layer"). The desktop layer is composed without it.
+struct Lift {
+    app: App,
+    /// The window with its shadow, and below it the pointer: premultiplied B8G8R8A8.
+    px: Vec<u32>,
+    shown: Layer,
+    /// The body's redraw count when it was painted.
     gen: u32,
     /// Moves since it was lifted, and how many times its pixels were painted.
     moves: u32,
@@ -4906,8 +4899,6 @@ impl Desktop {
         let i = self.idx(app)?;
         let top = self.wins.iter().rposition(|w| !w.min)?;
         if i != top { return None; }
-        let (x0, y0, x1, y1) = lift_extent(self.wins[i].r);
-        if (x1 - x0) as usize > self.w || (y1 - y0) as usize > self.h { return None; }
         // (A window that reaches under the chrome stays in the desktop layer, where the chrome covers it.)
         self.stands_clear(i, 48.0).then_some(i)
     }
@@ -4948,73 +4939,78 @@ impl Desktop {
     /// Lifts the dragged window onto a GPU layer, moves or paints the layer, or puts the window back.
     fn update_lift(&mut self) {
         let want = self.lift_wanted();
-        if let Some(l) = self.lift.as_ref() {
-            if want.map(|i| self.wins[i].app) != Some(l.app) {
-                let l = self.lift.take().unwrap();
-                self.trace.push(format!("wm: {} back from its GPU layer after {} move(s), painted {} time(s)", l.app.name(), l.moves, l.paints));
-                // The desktop layer gets the window again where it is now.
-                if let Some(i) = self.idx(l.app) { let e = win_extent(self.comp.fold, self.wins[i].r); self.dirty_region(e); }
-                let r = self.region_of((l.x, l.y, l.x + l.w as i32, l.y + l.h as i32));
-                self.comp.also(r);
-            }
+        if self.lift.as_ref().is_some_and(|l| want.map(|i| self.wins[i].app) != Some(l.app)) {
+            let l = self.lift.take().unwrap();
+            self.trace.push(format!("wm: {} back from its GPU layer after {} move(s), painted {} time(s)", l.app.name(), l.moves, l.paints));
+            // The desktop layer gets the window again where it is now, and the pointer.
+            if let Some(i) = self.idx(l.app) { let e = win_extent(self.comp.fold, self.wins[i].r); self.dirty_region(e); }
+            for p in &l.shown.parts { let r = self.region_of((p.to.0, p.to.1, p.to.0 + p.to.2 as i32, p.to.1 + p.to.3 as i32)); self.comp.also(r); }
         }
         let Some(i) = want else { return };
         if self.wins[i].dirty || self.wins[i].body.is_none() { self.render_body(i); }
-        let (x0, y0, x1, y1) = self.lift_pixels(i);
-        let so = self.sprite_origin();
-        let ptr = (so.0 - x0, so.1 - y0);
         let gen = self.wins[i].gen;
-        let size = ((x1 - x0) as usize, (y1 - y0) as usize);
-        match self.lift.as_mut() {
-            None => {
-                // The desktop layer is composed without the window, and the pointer goes into the layer.
-                let e = win_extent(self.comp.fold, self.wins[i].r);
-                self.dirty_region(e);
-                if let Some(at) = self.saved_at { let r = self.sprite_from(at, at); self.comp.also(r); }
-                self.lift = Some(Lift { app: self.wins[i].app, px: Vec::new(), w: 0, h: 0, x: x0, y: y0, seq: 0, ptr, gen, moves: 0, paints: 0 });
-                self.paint_lift(i);
-                self.trace.push(format!("wm: lifted {} onto a GPU layer ({}x{} at {},{})", self.wins[i].app.name(), size.0, size.1, x0, y0));
+        let old = self.lift.take();
+        let up = old.is_some();
+        let mut l = match old {
+            Some(l) if l.gen == gen => l,
+            old => {
+                let (moves, paints) = old.map_or((0, 0), |l| (l.moves, l.paints));
+                match self.floating(i) {
+                    Some((px, shown)) => Lift { app: self.wins[i].app, px, shown, gen, moves, paints: paints + 1 },
+                    // (No room for it: it is dragged in the desktop layer.)
+                    None => { if up { self.dirty_all(); } return; }
+                }
             }
-            Some(l) => {
-                if (l.x, l.y) != (x0, y0) { l.x = x0; l.y = y0; l.moves += 1; }
-                if l.ptr != ptr || l.gen != gen || (l.w, l.h) != size { l.ptr = ptr; l.gen = gen; self.paint_lift(i); }
-            }
-        }
+        };
+        let (s, r) = (self.scale, self.wins[i].r);
+        let m = self.float_margin(i);
+        let (_, _, w, h) = l.shown.parts[0].from;
+        let parts = [gpulayer::Part { to: (s.first(r.x as i32) - m, s.first(r.y as i32) - m, w, h), ..l.shown.parts[0] }, self.pointer_part(l.shown.parts[1])];
+        if !up {
+            // The desktop layer is composed without the window, and the pointer goes into the layer.
+            self.dirty_region(win_extent(self.comp.fold, r));
+            if let Some(at) = self.saved_at { let r = self.sprite_from(at, at); self.comp.also(r); }
+            self.trace.push(format!("wm: lifted {} onto a GPU layer ({}x{} at {},{})", l.app.name(), w, h, parts[0].to.0, parts[0].to.1));
+        } else if parts != l.shown.parts { l.moves += 1; }
+        l.shown.parts = parts;
+        self.lift = Some(l);
     }
 
-    /// Paints the lifted window (shadow, body, pointer) into its layer as premultiplied B8G8R8A8: drawn once over
-    /// black and once over white, the two give each pixel's colour and coverage.
-    fn paint_lift(&mut self, i: usize) {
-        let (x0, y0, x1, y1) = self.lift_pixels(i);
-        let (w, h, s) = ((x1 - x0) as usize, (y1 - y0) as usize, self.scale);
-        let focused = true;
-        let (bw, bh) = (self.wins[i].r.w as usize, self.wins[i].r.h as usize);
-        if self.fx.shadows && self.wins[i].shadow_key != (bw, bh, focused) {
-            self.wins[i].shadow = shadow_map(s.px(bw), s.px(bh), focused, s);
-            self.wins[i].shadow_key = (bw, bh, focused);
-        }
-        let so = self.sprite_origin();
-        let mut over = [Canvas::of_pixels(w, h, s, 0), Canvas::of_pixels(w, h, s, 0x00FF_FFFF)];
-        let win = &self.wins[i];
-        for cv in over.iter_mut() {
-            if let Some(l) = motion::layer_of(win) {
-                let (x, y, m) = (s.first(l.x) - x0, s.first(l.y) - y0, l.margin as i32);
-                if !l.shadow.is_empty() { cv.shade(l.shadow, l.shadow_w, x - m, y - m, l.hole); }
-                cv.blit_masked(l.body, l.mask, x, y);
+    /// The picture of window `i` for a GPU layer: with its shadow, and the pointer below. None: a layer has no room for it.
+    fn floating(&mut self, i: usize) -> Option<(Vec<u32>, Layer)> {
+        self.fit_shadow(i, true);
+        let win = motion::layer_of(&self.wins[i])?;
+        let m = crate::agx::scene::margin(&win);
+        let (w, h) = (win.body.pw + 2 * m, win.body.ph + 2 * m);
+        let (sw, sh) = (self.sprite.w, self.sprite.h);
+        let parts = [gpulayer::Part { from: (0, 0, w as u32, h as u32), to: (0, 0, w as u32, h as u32), opacity: 255 }, gpulayer::Part { from: (0, h as u32, sw as u32, sh as u32), to: (0, 0, sw as u32, sh as u32), opacity: 255 }];
+        let shown = Layer { seq: self.lift_seq.wrapping_add(1).max(1), w: w.max(sw) as u32, h: (h + sh) as u32, parts };
+        let n = shown.pixels(gpulayer::room(self.screen.0 as u32, self.screen.1 as u32))?;
+        let mut px = Vec::new();
+        px.try_reserve_exact(n).ok()?;
+        px.resize(n, 0);
+        let line = shown.w as usize;
+        for (y, row) in px.chunks_exact_mut(line).enumerate().take(h) {
+            if m > 0 { for (p, &s) in row.iter_mut().zip(&win.shadow[y * w..][..w]) { *p = u32::from(s) << 24; } }
+            let Some(b) = y.checked_sub(m).filter(|&b| b < win.body.ph) else { continue };
+            let at = b * win.body.pw..(b + 1) * win.body.pw;
+            for ((p, &c), &mask) in row[m..].iter_mut().zip(&win.body.px[at.clone()]).zip(&win.mask[at]) {
+                *p = match mask { 255 => c | 0xFF00_0000, 0 => *p, a => covering(c, u32::from(a), *p >> 24) };
             }
-            cv.draw_sprite(&self.sprite.px, &self.sprite.alpha, self.sprite.w, so.0 - x0, so.1 - y0);
         }
-        let px: Vec<u32> = over[0].px.iter().zip(over[1].px.iter()).map(|(&b, &wh)| premul_from(b, wh)).collect();
-        self.lift_seq = self.lift_seq.wrapping_add(1).max(1);
-        let seq = self.lift_seq;
-        if let Some(l) = self.lift.as_mut() { l.px = px; l.w = w; l.h = h; l.seq = seq; l.paints += 1; }
+        for (y, row) in px[h * line..].chunks_exact_mut(line).enumerate() {
+            for (x, p) in row.iter_mut().enumerate().take(sw) { *p = self.sprite.px[y * sw + x] & 0xFF_FFFF | u32::from(self.sprite.alpha[y * sw + x]) << 24; }
+        }
+        self.lift_seq = shown.seq;
+        Some((px, shown))
     }
+    /// How many pixels of its shadow such a picture has around window `i`.
+    fn float_margin(&self, i: usize) -> i32 { motion::layer_of(&self.wins[i]).map_or(0, |w| crate::agx::scene::margin(&w) as i32) }
+    /// The pointer where it is now, as a part of a GPU layer.
+    fn pointer_part(&self, p: gpulayer::Part) -> gpulayer::Part { let (x, y) = self.sprite_origin(); gpulayer::Part { to: (x, y, p.to.2, p.to.3), ..p } }
+    /// A window is on a GPU layer, and the pointer over it.
+    fn floats(&self) -> bool { self.lift.is_some() || self.motion.floats() }
 
-    /// The pixels that the layer of window `i` takes, as [`lift_extent`] says.
-    fn lift_pixels(&self, i: usize) -> (i32, i32, i32, i32) {
-        let ((x0, y0, x1, y1), s) = (lift_extent(self.wins[i].r), self.scale);
-        (s.first(x0), s.first(y0), s.after(x1), s.after(y1))
-    }
     /// The points that these pixels of the screen are in.
     fn region_of(&self, (x0, y0, x1, y1): (i32, i32, i32, i32)) -> Region {
         let s = self.scale;
@@ -5025,10 +5021,8 @@ impl Desktop {
         self.region_of((a.0.min(b.0), a.1.min(b.1), a.0.max(b.0) + self.sprite.w as i32, a.1.max(b.1) + self.sprite.h as i32))
     }
 
-    /// The GPU layer, if a window is lifted: (seq, x, y, w, h) and its pixels.
-    pub fn layer(&self) -> Option<((u32, i32, i32, u32, u32), &[u32])> {
-        self.lift.as_ref().filter(|l| !l.px.is_empty()).map(|l| ((l.seq, l.x, l.y, l.w as u32, l.h as u32), &l.px[..]))
-    }
+    /// The GPU layer, if a window is on one, and the pixels of its picture.
+    pub fn layer(&self) -> Option<(Layer, &[u32])> { self.lift.as_ref().map(|l| (l.shown, &l.px[..])).or_else(|| self.motion.layer()) }
 
     fn focus_outline(cv: &mut Canvas, r: Rect, radius: f32) {
         cv.stroke_rrect(r.x, r.y, r.w, r.h, radius, 5.0, BLACK, 1.0);
@@ -5099,7 +5093,7 @@ impl Desktop {
         }
         let before = self.comp.snapshot();
         self.render_frame();
-        if partial && self.lift.is_none() {
+        if partial && !self.floats() {
             let r = self.sprite_from(self.sprite_origin(), self.sprite_origin());
             self.comp.also(r);
         }
@@ -5111,7 +5105,7 @@ impl Desktop {
     /// Whether what is drawn with every frame, without being damage of its own, is as it was in the last one: the pointer, the
     /// shelf's marks, the reader's outline, a toast on its way and the captions; and nobody waits for a picture of the screen.
     fn nothing_moved(&mut self) -> bool {
-        self.lift.is_none() && self.saved_at == Some(self.sprite_origin()) && self.shelf_drawn == Some(self.shelf_now()) && self.outline() == self.outline_drawn && self.caption_now() == self.caption_drawn
+        !self.floats() && self.saved_at == Some(self.sprite_origin()) && self.shelf_drawn == Some(self.shelf_now()) && self.outline() == self.outline_drawn && self.caption_now() == self.caption_drawn
             && (self.toast.is_none() || self.toast_at == self.toast_dx()) && self.ime.is_none() && self.ime_caption.is_empty() && !self.shots.waits()
     }
 
@@ -5181,8 +5175,8 @@ impl Desktop {
         // (That may have begun to show the picture an area is chosen from.)
         if self.shots.picking() { self.comp.drawn_over(None); }
         self.saved_at = None;
-        // A lifted window carries the pointer in its layer.
-        if self.lift.is_none() { self.draw_cursor(); }
+        // A window on a GPU layer has the pointer over it there.
+        if !self.floats() { self.draw_cursor(); }
     }
 
     fn draw_overlays(&mut self) {
@@ -5369,7 +5363,7 @@ impl Desktop {
     /// Moves the pointer without recompositing. Returns the pixels
     /// (x0, y0, x1, y1) that must be presented.
     pub fn update_cursor(&mut self) -> (usize, usize, usize, usize) {
-        if self.lift.is_some() { return (0, 0, 0, 0); }
+        if self.floats() { return (0, 0, 0, 0); }
         let old = self.saved_at;
         self.restore_cursor();
         self.draw_cursor();
@@ -5383,21 +5377,10 @@ impl Desktop {
 /// [w - b, w - a), also where these are no whole numbers.
 fn other_side(w: f32, x: f32) -> f32 { w - x - 1.0 / 64.0 }
 
-/// A lifted window's layer: its body and shadow (x0, y0, x1, y1, desktop coordinates; may reach off the screen).
-fn lift_extent(r: Rect) -> (i32, i32, i32, i32) {
-    let m = (SH_M + SH_OFF) as i32 + 4;
-    (r.x as i32 - m, r.y as i32 - m, (r.x + r.w) as i32 + m + 1, (r.y + r.h) as i32 + m + 1)
-}
-
-/// A premultiplied B8G8R8A8 pixel from the same drawing over black (`b`) and over white (`w`): over white each
-/// channel is the colour plus (1 - coverage) * 255, over black the colour alone.
-pub fn premul_from(b: u32, w: u32) -> u32 {
-    let mut cover = 0u32;
-    for sh in [0, 8, 16] { cover += 255 - (((w >> sh) & 0xFF).saturating_sub((b >> sh) & 0xFF)); }
-    let a = (cover + 1) / 3;
-    let mut v = a << 24;
-    for sh in [0, 8, 16] { v |= ((b >> sh) & 0xFF).min(a) << sh; }
-    v
+/// A pixel of a body, `a` of 255 of it there, over a shadow (which is black) of `under`: premultiplied B8G8R8A8.
+fn covering(c: u32, a: u32, under: u32) -> u32 {
+    let part = |s: u32| ((c >> s & 0xFF) * a + 127) / 255 << s;
+    (a * 255 + under * (255 - a) + 127) / 255 << 24 | part(16) | part(8) | part(0)
 }
 
 /// Everything a window draws on the screen: its body, its shadow (offset downwards) and its focus outline.

@@ -75,7 +75,7 @@ impl Desktop {
     /// Everything is drawn but the pointer: keeps what was asked for. While a window is on a layer of its own it is not
     /// in this picture; it is back when it is let go.
     pub(super) fn keep_shot(&mut self) {
-        if self.lift.is_some() { return; }
+        if self.floats() { return; }
         let Some(what) = self.shots.asked.take() else { return };
         let front = self.wins.last().filter(|w| !w.min).and_then(|w| Some((w.body.as_ref()?, &w.mask)));
         let png = match (what, front) {

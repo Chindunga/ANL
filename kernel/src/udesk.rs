@@ -92,8 +92,8 @@ pub struct Remote {
     pub media_requests: Vec<MediaCtl>,
     /// Input for program windows, from the outcomes (see `surface.rs`).
     surface_events: Vec<(u32, u32, u32, u32)>,
-    /// The GPU layer the last frame reported (seq, x, y, w, h), and where its pixels are in `desktopd`.
-    layer: Option<(u32, i32, i32, u32, u32)>,
+    /// The GPU layer the last frame reported, and where its pixels are in `desktopd`.
+    layer: Option<aurora_gfx::gpulayer::Layer>,
     layer_addr: u64,
 }
 
@@ -279,8 +279,8 @@ impl Remote {
         let before = (self.back.pw, self.back.ph);
         let Some(n) = ipc::back_pixels(c.back_w, c.back_h, before, proposed, init, map_limit_pages() * 4096 / 4) else { return false; };
         if !ipc::screen_point(o.cursor.0, o.cursor.1) || !ipc::screen_point(o.view.0, o.view.1) { return false; }
-        if let Some((_, x, y, lw, lh)) = o.layer {
-            let Some(pixels) = ipc::layer_pixels(x, y, lw, lh, map_limit_pages() * 4096 / 4) else { return false; };
+        if let Some(l) = o.layer {
+            let Some(pixels) = l.pixels((u32::MAX, u32::MAX)).filter(|&n| n as u64 <= map_limit_pages() * 4096 / 4) else { return false; };
             if o.layer_addr % 4 != 0 || proc::user_span(o.layer_addr, 0, pixels as u64 * 4).is_none() { return false; }
         }
         if c.back_addr % 4 != 0 || proc::user_span(c.back_addr, 0, n as u64 * 4).is_none()

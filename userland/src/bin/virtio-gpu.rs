@@ -21,7 +21,11 @@
 #![no_main]
 use aurora_userland::drv::{self, rd16, rd32, rd64, rd8, wr16, wr32, wr64, wr8, Damage};
 use aurora_userland::*;
+use gpulayer::{room, Area, Layer, Part, PARTS};
 entry!(main);
+#[path = "../../../abi/gpulayer.rs"]
+#[allow(dead_code)]
+mod gpulayer;
 #[path = "virtio-gpu/queue.rs"]
 mod queue;
 #[path = "virtio-gpu/vulkan.rs"]
@@ -118,21 +122,26 @@ const H_VS: u32 = 4;
 const H_FS: u32 = 5;
 const H_VE: u32 = 6;
 const H_SAMPLER: u32 = 7;
+/// The same for a layer shown smaller than it is: the four pixels around are mixed.
+const H_SMOOTH: u32 = 8;
 /// The vertex buffer: one quad (4 vertices of position and texture coordinate, 128 bytes).
 const VBUF: u32 = 3;
 /// Self-test: the translucent layer (B8G8R8A8, premultiplied) blended over a copy of the base.
 const T_GLASS: u32 = 13;
 const T_BLEND_OUT: u32 = 14;
-/// The GPU layer (a dragged window, `video::layer` in the kernel): a texture as large as the screen, the render
+/// The GPU layer (a window on its way, `video::layer` in the kernel): a texture with the layer's `room`, the render
 /// target on the composed screen and the sampler view of the layer.
 const T_LAYER: u32 = 15;
 const S_COMPOSED: u32 = 21;
 const V_LAYER: u32 = 41;
 /// The self-test's translucent layer sits inside a larger texture, sampled from here (as a layer is).
 const GLASS_AT: (u32, u32) = (16, 8);
-/// Pass-through vertex shader and a fragment shader that samples the layer (TGSI text, as virgl takes it).
+/// Where it is blended at half its size.
+const SMALL_AT: (u32, u32) = (3, 5);
+/// Pass-through vertex shader and a fragment shader that samples the layer and takes the share of it that the third coordinate says
+/// (TGSI text, as virgl takes it).
 const VS_TEXT: &[u8] = b"VERT\nDCL IN[0]\nDCL IN[1]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\n  0: MOV OUT[0], IN[0]\n  1: MOV OUT[1], IN[1]\n  2: END\n";
-const FS_TEXT: &[u8] = b"FRAG\nPROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1\nDCL IN[0], GENERIC[0], LINEAR\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\n  0: TEX OUT[0], IN[0], SAMP[0], 2D\n  1: END\n";
+const FS_TEXT: &[u8] = b"FRAG\nPROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1\nDCL IN[0], GENERIC[0], LINEAR\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\nDCL TEMP[0]\n  0: TEX TEMP[0], IN[0], SAMP[0], 2D\n  1: MUL OUT[0], TEMP[0], IN[0].zzzz\n  2: END\n";
 /// Row order of the draw path, found by the blend self-test (positions and texture rows both counted from the
 /// bottom, like the copy path's coordinates, when true).
 const DRAW_FLIP_POS: bool = true;
@@ -149,12 +158,11 @@ const LOOKS: u32 = 16 * 1024;
 const AREAS: usize = 12;
 const COPY_WORDS: usize = 14;
 const BLEND_STATE_WORDS: usize = 4 + 8 + 4;
-const BLEND_WORDS: usize = 12 + 32 + 13;
-const _: () = assert!(32 + 4 * (BLEND_STATE_WORDS + AREAS * (COPY_WORDS + BLEND_WORDS)) <= queue::PAGE as usize);
-/// An area of the screen: left, top, right, bottom.
-type Area = (u32, u32, u32, u32);
-/// A layer as it is on the GPU now: x, y, width, height.
-type Layer = (i32, i32, u32, u32);
+const BLEND_WORDS: usize = 4 + 12 + 32 + 13;
+/// The memory for one command.
+const REQ_PAGES: usize = 2;
+const REQ: u64 = REQ_PAGES as u64 * queue::PAGE as u64;
+const _: () = assert!(32 + 4 * (BLEND_STATE_WORDS + AREAS * (COPY_WORDS + PARTS * BLEND_WORDS)) <= REQ as usize);
 fn tsc() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
 
 struct Gpu {
@@ -663,11 +671,11 @@ impl Gpu {
                 for v in copy_region(COMPOSED, self.h, x0, y0, RESOURCE, self.h, x0, y0, x1 - x0, y1 - y0) { self.w(v); }
                 self.composed += 1;
             }
-            let blended = layer.is_some_and(|l| self.compose_layer(l, areas));
+            let blended = layer.is_some_and(|l| self.compose_layer(&l, areas));
             if !self.cs_end() { return false; }
             if blended {
                 self.layer_blends += 1;
-                if let (1, Some((lx, ly, lw, lh))) = (self.layer_blends, layer) {
+                if let (1, Some((lx, ly, lw, lh))) = (self.layer_blends, layer.map(|l| l.parts[0].to)) {
                     Line::new().s("[ ok ] virtio-gpu: first GPU layer blended: ").u(lw as u64).s("x").u(lh as u64).s(" at ").i(lx as i64).s(",").i(ly as i64).s(" over the composed screen").say();
                 }
             }
@@ -724,7 +732,7 @@ impl Gpu {
 
     /// Runs virgl commands in our context. The device reports no errors for them: the self-test is the check.
     fn submit(&mut self, cmds: &[[u32; 14]]) -> bool {
-        if cmds.len() > (queue::PAGE as usize - 32) / (14 * 4) { return false; }
+        if cmds.len() > (REQ as usize - 32) / (14 * 4) { return false; }
         self.hdr3d(SUBMIT_3D);
         let mut at = 32u64;
         for c in cmds { for v in c { wr32(self.req + at, *v); at += 4; } }
@@ -735,7 +743,7 @@ impl Gpu {
     // A virgl command stream built in the request page, after the SUBMIT_3D header.
     fn cs_begin(&mut self) { self.hdr3d(SUBMIT_3D); self.cs = 32; }
     fn w(&mut self, v: u32) {
-        if self.cs > queue::PAGE as u64 - 4 { exit(fail("GPU command stream exceeds its DMA page")); }
+        if self.cs > REQ - 4 { exit(fail("GPU command stream exceeds its DMA memory")); }
         wr32(self.req + self.cs, v);
         self.cs += 4;
     }
@@ -779,11 +787,13 @@ impl Gpu {
         self.w(16); self.w(0); self.w(0); self.w(R32G32B32A32_FLOAT);
         self.op(CCMD_CREATE_OBJECT, OBJ_SAMPLER_STATE, 9);
         self.w(H_SAMPLER); self.w(2 | 2 << 3 | 2 << 6 | 2 << 11); for _ in 0..7 { self.w(0); }
+        // (Linear when smaller and when larger.)
+        self.op(CCMD_CREATE_OBJECT, OBJ_SAMPLER_STATE, 9);
+        self.w(H_SMOOTH); self.w(2 | 2 << 3 | 2 << 6 | 1 << 9 | 2 << 11 | 1 << 13); for _ in 0..7 { self.w(0); }
         for (obj, h) in [(OBJ_BLEND, H_BLEND), (OBJ_DSA, H_DSA), (OBJ_RASTERIZER, H_RAST), (OBJ_VERTEX_ELEMENTS, H_VE)] {
             self.op(CCMD_BIND_OBJECT, obj, 1); self.w(h);
         }
         self.op(CCMD_SET_VERTEX_BUFFERS, 0, 3); self.w(32); self.w(0); self.w(VBUF);
-        self.op(CCMD_BIND_SAMPLER_STATES, 0, 3); self.w(SHADER_FRAGMENT); self.w(0); self.w(H_SAMPLER);
         if !self.cs_end() { return false; }
         self.cs_begin();
         self.shader(H_VS, SHADER_VERTEX, VS_TEXT);
@@ -801,13 +811,12 @@ impl Gpu {
         self.op(CCMD_CREATE_OBJECT, OBJ_SAMPLER_VIEW, 6); self.w(handle); self.w(res); self.w(format); self.w(0); self.w(0); self.w(1 << 3 | 2 << 6 | 3 << 9);
     }
 
-    /// Blends `w`x`h` pixels of a layer (sampler view `view`, `sw`x`sh`, from (`sx`, `sy`)) over render target
-    /// `surf` (`dw`x`dh`) at (`dx`, `dy`): premultiplied alpha, "over". Screen coordinates, row 0 at the top.
-    #[allow(clippy::too_many_arguments)]
-    fn blend_layer(&mut self, surf: u32, dw: u32, dh: u32, dx: u32, dy: u32, view: u32, sw: u32, sh: u32, sx: u32, sy: u32, w: u32, h: u32) -> bool {
+    /// Blends a part of a layer (sampler view `view`, `size` pixels) over all of render target `surf` (`w`x`h`): premultiplied
+    /// alpha, "over". Screen coordinates, row 0 at the top.
+    fn blend_layer(&mut self, surf: u32, (w, h): (u32, u32), view: u32, size: (u32, u32), part: &Part) -> bool {
         self.cs_begin();
-        self.blend_onto(surf, dw, dh, view);
-        self.blend_quad((dw, dh), (dx, dy), (sw, sh), (sx, sy), (w, h));
+        self.blend_onto(surf, w, h, view);
+        self.blend_part((w, h), size, part, (0, 0, w, h));
         self.cs_end()
     }
     /// The blends that follow in this command stream: over `surf` (`dw`x`dh`), from sampler view `view`.
@@ -818,25 +827,29 @@ impl Gpu {
         self.wf(fdw / 2.0); self.wf(fdh / 2.0); self.wf(0.5); self.wf(fdw / 2.0); self.wf(fdh / 2.0); self.wf(0.5);
         self.op(CCMD_SET_SAMPLER_VIEWS, 0, 3); self.w(SHADER_FRAGMENT); self.w(0); self.w(view);
     }
-    /// One blend: `w`x`h` pixels of the layer (`sw`x`sh`) from (`sx`, `sy`) onto (`dx`, `dy`) of the target (`dw`x`dh`).
-    fn blend_quad(&mut self, (dw, dh): (u32, u32), (dx, dy): (u32, u32), (sw, sh): (u32, u32), (sx, sy): (u32, u32), (w, h): (u32, u32)) {
-        let (fdw, fdh, fsw, fsh) = (dw as f32, dh as f32, sw as f32, sh as f32);
-        let x = [2.0 * dx as f32 / fdw - 1.0, 2.0 * (dx + w) as f32 / fdw - 1.0];
-        let mut y = [2.0 * dy as f32 / fdh - 1.0, 2.0 * (dy + h) as f32 / fdh - 1.0];
-        let s = [sx as f32 / fsw, (sx + w) as f32 / fsw];
-        let mut t = [sy as f32 / fsh, (sy + h) as f32 / fsh];
+    /// One blend: what of `part` of the layer (`size` pixels) is in an area of the target (`dw`x`dh`). False: nothing.
+    fn blend_part(&mut self, (dw, dh): (u32, u32), size: (u32, u32), part: &Part, area: Area) -> bool {
+        let Some(((x0, y0, x1, y1), [u0, v0, u1, v1])) = part.within(area) else { return false };
+        let (fdw, fdh, fsw, fsh) = (dw as f32, dh as f32, size.0 as f32, size.1 as f32);
+        let x = [2.0 * x0 as f32 / fdw - 1.0, 2.0 * x1 as f32 / fdw - 1.0];
+        let mut y = [2.0 * y0 as f32 / fdh - 1.0, 2.0 * y1 as f32 / fdh - 1.0];
+        let s = [u0 / fsw, u1 / fsw];
+        let mut t = [v0 / fsh, v1 / fsh];
         if DRAW_FLIP_POS { y = [-y[0], -y[1]]; }
         if DRAW_FLIP_TEX { t = [1.0 - t[0], 1.0 - t[1]]; }
+        let share = part.opacity as f32 / 255.0;
+        self.op(CCMD_BIND_SAMPLER_STATES, 0, 3); self.w(SHADER_FRAGMENT); self.w(0); self.w(if part.plain() { H_SAMPLER } else { H_SMOOTH });
         // The quad, as a triangle strip: top left, bottom left, top right, bottom right.
         self.op(CCMD_RESOURCE_INLINE_WRITE, 0, 11 + 32);
         self.w(VBUF); self.w(0); self.w(0); self.w(0); self.w(0); self.w(0); self.w(0); self.w(0); self.w(128); self.w(1); self.w(1);
         for (xi, yi) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
             self.wf(x[xi]); self.wf(y[yi]); self.wf(0.0); self.wf(1.0);
-            self.wf(s[xi]); self.wf(t[yi]); self.wf(0.0); self.wf(1.0);
+            self.wf(s[xi]); self.wf(t[yi]); self.wf(share); self.wf(1.0);
         }
         self.op(CCMD_DRAW_VBO, 0, 12);
         self.w(0); self.w(4); self.w(5); self.w(0); self.w(1); self.w(0); self.w(0); self.w(0); self.w(0); self.w(0); self.w(3);
         self.w(0);
+        true
     }
 
     /// Sets up GPU composition: our context, the composed screen (with the screen buffer attached as its
@@ -861,7 +874,7 @@ impl Gpu {
             Ok(()) => self.blend = true,
             Err(e) => Line::new().s("[warn] virtio-gpu: no GPU blending (").s(e).s("); opaque layers only").say(),
         }
-        // GPU layers ride on blending: a dragged window, blended over the screen at its place.
+        // GPU layers ride on blending: a window on its way, blended over the screen where it is by now.
         self.layered = false;
         if self.blend {
             match self.layer_setup() {
@@ -906,8 +919,8 @@ impl Gpu {
 }
 
 impl Gpu {
-    /// A translucent layer (premultiplied, its alpha rising left to right) blended over a copy of the base on the
-    /// GPU, read back and compared with the same blend in software (within 2 per channel).
+    /// A translucent layer (premultiplied, its alpha rising left to right) blended over a copy of the base on the GPU, as it is and
+    /// at half its size and strength, read back and compared with the same blends in software (within 2 per channel).
     fn blend_test(&mut self) -> Result<(), &'static str> {
         let (va, pa) = self.test;
         let (gva, gpa) = self.glass;
@@ -935,7 +948,10 @@ impl Gpu {
         self.surface(20, T_BLEND_OUT, B8G8R8X8_UNORM);
         self.view(40, T_GLASS, B8G8R8A8_UNORM);
         if !self.cs_end() { return Err("the blend test surfaces were refused"); }
-        if !self.blend_layer(20, 64, 64, T_AT.0, T_AT.1, 40, 64, 64, GLASS_AT.0, GLASS_AT.1, 32, 32) { return Err("the blend draw was refused"); }
+        let from = (GLASS_AT.0, GLASS_AT.1, 32, 32);
+        let whole = Part { from, to: (T_AT.0 as i32, T_AT.1 as i32, 32, 32), opacity: 255 };
+        let small = Part { from, to: (SMALL_AT.0 as i32, SMALL_AT.1 as i32, 16, 16), opacity: 128 };
+        for part in [&whole, &small] { if !self.blend_layer(20, (64, 64), 40, (64, 64), part) { return Err("the blend draw was refused"); } }
         if !self.transfer(TRANSFER_FROM_HOST_3D, T_BLEND_OUT, 64, 64) { return Err("the blend result could not be read back"); }
         // The base as the copy self-test left it in guest memory.
         let mut wrong = 0u64;
@@ -944,12 +960,19 @@ impl Gpu {
             for x in 0..64u32 {
                 let b = rd32(base + ((y * 64 + x) * 4) as u64);
                 let inside = x >= T_AT.0 && x < T_AT.0 + 32 && y >= T_AT.1 && y < T_AT.1 + 32;
-                let want = if inside {
-                    let g = rd32(glass(x - T_AT.0, y - T_AT.1));
-                    let a = g >> 24;
+                let small = x >= SMALL_AT.0 && x < SMALL_AT.0 + 16 && y >= SMALL_AT.1 && y < SMALL_AT.1 + 16;
+                // What the layer has there: its pixel, or the mean of four of them at half strength.
+                let g = |sh: u32| {
+                    let c = |x: u32, y: u32| (rd32(glass(x, y)) >> sh) & 0xFF;
+                    if inside { return c(x - T_AT.0, y - T_AT.1); }
+                    let (x, y) = (2 * (x - SMALL_AT.0), 2 * (y - SMALL_AT.1));
+                    ((c(x, y) + c(x + 1, y) + c(x, y + 1) + c(x + 1, y + 1)) * 128 + 510) / 1020
+                };
+                let want = if inside || small {
+                    let a = g(24);
                     let mut v = 0;
                     for sh in [0, 8, 16] {
-                        let c = ((g >> sh) & 0xFF) + ((b >> sh) & 0xFF) * (255 - a) / 255;
+                        let c = g(sh) + ((b >> sh) & 0xFF) * (255 - a) / 255;
                         v |= c.min(255) << sh;
                     }
                     v
@@ -974,8 +997,9 @@ impl Gpu {
     fn layer_setup(&mut self) -> Result<(), &'static str> {
         if self.layer.0 == 0 { self.layer = drv::layer_buffer().ok_or("no layer buffer from the kernel")?; }
         let (va, cap) = self.layer;
-        if cap < self.w as u64 * self.h as u64 { return Err("the layer buffer is smaller than the screen"); }
-        if !self.create_res(T_LAYER, PIPE_TEXTURE_2D, B8G8R8A8_UNORM, self.w, self.h, BIND_SAMPLER_VIEW) { return Err("the layer texture could not be made"); }
+        let (w, h) = room(self.w, self.h);
+        if cap < w as u64 * h as u64 { return Err("the layer buffer is smaller than the screen"); }
+        if !self.create_res(T_LAYER, PIPE_TEXTURE_2D, B8G8R8A8_UNORM, w, h, BIND_SAMPLER_VIEW) { return Err("the layer texture could not be made"); }
         if !self.backing(T_LAYER, drv::phys(va + 4096), (cap * 4) as u32) { return Err("the layer texture got no memory"); }
         self.cs_begin();
         self.surface(S_COMPOSED, COMPOSED, B8G8R8X8_UNORM);
@@ -986,17 +1010,16 @@ impl Gpu {
         Ok(())
     }
 
-    /// The layer as the kernel last wrote it: (generation, x, y, width, height, pixel generation), or None when
-    /// there is none (or the kernel is writing it now).
-    fn layer_hdr(&self) -> Option<(u32, i32, i32, u32, u32, u32)> {
+    /// The layer as the kernel last wrote it, with the generation, or None when there is none (or the kernel is writing it now).
+    fn layer_hdr(&self) -> Option<(u32, Layer)> {
         let va = self.layer.0;
         let rd = |i: u64| rd32(va + 4 * i);
         for _ in 0..1000 {
             let g = rd(0);
             if g & 1 == 1 { core::hint::spin_loop(); continue; }
-            let v = (rd(1), rd(2) as i32, rd(3) as i32, rd(4), rd(5), rd(6));
+            let words = core::array::from_fn(|i| rd(1 + i as u64));
             if rd(0) != g { continue; }
-            return (v.0 == 1 && v.3 > 0 && v.4 > 0 && v.3 <= self.w && v.4 <= self.h).then_some((g, v.1, v.2, v.3, v.4, v.5));
+            return Layer::of(&words).filter(|l| l.pixels(room(self.w, self.h)).is_some()).map(|l| (g, l));
         }
         None
     }
@@ -1004,14 +1027,14 @@ impl Gpu {
     /// The layer that is up now, its pixels on the GPU. `Err` if the device did not take them.
     fn layer_there(&mut self) -> Result<Option<Layer>, ()> {
         for _ in 0..4 {
-            let Some((g, x, y, w, h, pix)) = self.layer_hdr() else { return Ok(None) };
-            if pix != self.layer_pix {
+            let Some((g, l)) = self.layer_hdr() else { return Ok(None) };
+            if l.seq != self.layer_pix {
                 // New pixels: onto the GPU, then check the kernel did not write meanwhile.
-                if !self.transfer_at(TRANSFER_TO_HOST_3D, T_LAYER, w, h, 0) { return Err(()); }
+                if !self.transfer_at(TRANSFER_TO_HOST_3D, T_LAYER, l.w, l.h, 0) { return Err(()); }
                 if self.layer_hdr().map(|h| h.0) != Some(g) { continue; }
-                self.layer_pix = pix;
+                self.layer_pix = l.seq;
             }
-            return Ok(Some((x, y, w, h)));
+            return Ok(Some(l));
         }
         // The kernel keeps writing: what it wrote last comes with its damage.
         Ok(None)
@@ -1019,17 +1042,14 @@ impl Gpu {
 
     /// Blends the layer over the areas of the composed screen copied before in this command stream. False if it touches
     /// none of them.
-    fn compose_layer(&mut self, (lx, ly, lw, lh): Layer, areas: &[Area]) -> bool {
+    fn compose_layer(&mut self, l: &Layer, areas: &[Area]) -> bool {
         let mut any = false;
         for &(x0, y0, x1, y1) in areas {
-            let ix0 = (x0 as i32).max(lx).max(0);
-            let iy0 = (y0 as i32).max(ly).max(0);
-            let ix1 = (x1 as i32).min(lx + lw as i32).min(self.w as i32);
-            let iy1 = (y1 as i32).min(ly + lh as i32).min(self.h as i32);
-            if ix0 >= ix1 || iy0 >= iy1 { continue; }
-            if !any { self.blend_onto(S_COMPOSED, self.stride, self.h, V_LAYER); }
-            any = true;
-            self.blend_quad((self.stride, self.h), (ix0 as u32, iy0 as u32), (self.w, self.h), ((ix0 - lx) as u32, (iy0 - ly) as u32), ((ix1 - ix0) as u32, (iy1 - iy0) as u32));
+            let area = (x0, y0, x1.min(self.w), y1.min(self.h));
+            for part in l.parts.iter().filter(|p| p.within(area).is_some()) {
+                if !any { self.blend_onto(S_COMPOSED, self.stride, self.h, V_LAYER); }
+                any |= self.blend_part((self.stride, self.h), room(self.w, self.h), part, area);
+            }
         }
         any
     }
@@ -1142,14 +1162,14 @@ fn main() -> i32 {
     let mut bars = [None; 6];
     let Some((common, notify, mul, device, window)) = find(&mut bars) else { return fail("no virtio 1.0 PCI capabilities") };
     let Some((qva, qphys)) = drv::dma(3) else { return fail("no DMA memory for the queue") };
-    let Some((rva, rphys)) = drv::dma(2) else { return fail("no DMA memory for commands") };
+    let Some((rva, rphys)) = drv::dma(REQ_PAGES + 1) else { return fail("no DMA memory for commands") };
     let Some((screen, w, h, stride)) = drv::screen_strided() else { return fail("no screen buffer (the firmware framebuffer is in use)") };
     let mut nbars = 0;
     for b in bars.iter() { if b.is_some() { nbars += 1; } }
     Line::new().s("[ ok ] virtio-gpu: pid ").u(pid()).s(", device bus ").u(dev.bus as u64).s(" slot ").u(dev.dev as u64).s(" fn ").u(dev.func as u64)
         .s(", virtio 1.0 capabilities in ").u(nbars).s(" BAR(s), control queue polled, cpu").u(cpu()).say();
     let mut g = Gpu { common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, out: queue::Out::default(), back: None,
-        req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, fence: 0, screen, w, h, stride, device, mirrors: 0,
+        req: rva, req_phys: rphys, resp: rva + REQ, resp_phys: rphys + REQ, fence: 0, screen, w, h, stride, device, mirrors: 0,
         on: 0, pending: 0, modes: [(0, 0); 16], ext: 0, ext_x: [0; 16], dark: 0,
         virgl: false, edid: false, blobs: false, vk: vulkan::Vulkan::new(window), gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0, cs: 0, blend: false,
         glass: drv::dma(4).unwrap_or((0, 0)), layer: (0, 0), layered: false, layer_pix: 0, layer_blends: 0,

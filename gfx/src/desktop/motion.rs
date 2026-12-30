@@ -3,6 +3,8 @@
 //! between the windows and the shelf, and what the desktop knows of the window is already as it will be: it takes keys and
 //! presses at once.
 //!
+//! Where the display driver composes GPU layers (`gpulayer.rs`) the window is on one of these, and the computer need not be fast.
+//!
 //! There is one at a time, and it goes by the clock, so a slow frame shortens the way and never the wait. It is for computers
 //! that draw the desktop fast enough (`Pace`) and need not save power; `theme effects windows on|off` says it for good.
 
@@ -27,6 +29,18 @@ const QUICK_MS: u64 = 8;
 #[derive(Default)]
 struct Pace { seen: u64, px: u64, ms: u64 }
 
+/// Where the window moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum How {
+    /// In the desktop layer, below the bar and the shelf: for one that these lie over.
+    Under,
+    /// Over the finished desktop, of which nothing is put together again meanwhile. (That the shelf's glass has a little of a
+    /// shadow in its blur is not seen for so short a time.)
+    Over,
+    /// The same on a GPU layer.
+    Float,
+}
+
 struct Run {
     way: Way,
     app: App,
@@ -36,13 +50,12 @@ struct Run {
     /// The picture with its layer, its edge around the window, and which drawing of the window it shows.
     shown: Option<(ImageHandle, LayerId, i32)>,
     gen: u32,
-    /// It moves over the finished desktop, of which nothing is put together again meanwhile. Not so where the bar or the shelf
-    /// lies over the window: there it moves under them. (That the shelf's glass has a little of a shadow in its blur is not seen
-    /// for so short a time.)
-    over: bool,
+    how: How,
+    /// Its picture and place on a GPU layer.
+    float: Option<(Vec<u32>, gpulayer::Layer)>,
     /// Where it was drawn last, in pixels: left, top, width, height.
     at: (i32, i32, i32, i32),
-    /// When it began (0: it begins with the next tick), and in how many frames it has been.
+    /// When it began (0: it begins with the first tick after the first frame), and in how many frames it has been.
     since: u64,
     frames: u32,
 }
@@ -54,16 +67,19 @@ impl Motion {
         Motion { pool: ImagePool::new(Capabilities::software(ROOM), ROOM), queue: SoftwareQueue::default(), scene: scene::Scene::new(w as u32, h as u32), run: None, pace: Pace::default(), held: false, sparing: false }
     }
     pub(super) fn on(&self) -> bool { self.run.is_some() }
+    /// The window is on a GPU layer.
+    pub(super) fn floats(&self) -> bool { self.run.as_ref().is_some_and(|r| r.how == How::Float) }
+    pub(super) fn layer(&self) -> Option<(gpulayer::Layer, &[u32])> { self.run.as_ref()?.float.as_ref().map(|(px, l)| (*l, &px[..])) }
     /// The window that is not among the others for now, though it is open.
     pub(super) fn coming(&self) -> Option<App> { self.run.as_ref().filter(|r| r.way.comes()).map(|r| r.app) }
     /// Draws the window that moves, inside the canvas's clip, if it goes `over` the desktop or if it does not. (An image that is gone
     /// draws nothing: the frame after puts it right.)
     pub(super) fn draw(&mut self, cv: &mut Canvas, over: bool) {
-        if self.run.as_ref().is_some_and(|r| r.over == over) { let _ = self.scene.draw(&mut self.queue, &self.pool, cv); }
+        if self.run.as_ref().is_some_and(|r| r.how == if over { How::Over } else { How::Under }) { let _ = self.scene.draw(&mut self.queue, &self.pool, cv); }
     }
     /// Where that is over the desktop, in points.
     pub(super) fn over(&self, s: Scale) -> Vec<crate::compositor::Clip> {
-        self.run.iter().filter(|r| r.over && r.shown.is_some()).map(|r| {
+        self.run.iter().filter(|r| r.how == How::Over && r.shown.is_some()).map(|r| {
             let r = in_points(s, Region::from_i32(r.at.0, r.at.1, r.at.0.saturating_add(r.at.2), r.at.1.saturating_add(r.at.3)));
             (r.x0 as usize, r.y0 as usize, r.x1 as usize, r.y1 as usize)
         }).collect()
@@ -110,11 +126,14 @@ pub(super) fn layer_of(win: &Win) -> Option<WinLayer<'_>> {
 }
 
 impl Desktop {
-    /// Whether a window would move now.
-    pub(super) fn moves_windows(&self) -> bool {
-        self.fx.animations && !self.access.reduce_motion && self.fx.windows.unwrap_or(!self.motion.held && !self.motion.sparing && self.motion.pace.quick())
+    /// Whether a window would move now, drawn by the processor.
+    pub(super) fn moves_windows(&self) -> bool { self.may_move() && (self.fx.windows == Some(true) || self.motion.pace.quick()) }
+    fn may_move(&self) -> bool {
+        self.fx.animations && !self.access.reduce_motion && self.fx.windows.unwrap_or(!self.motion.held && !self.motion.sparing)
             && self.comp.fold.is_none() && self.zoom <= 1 && self.locked.is_none()
     }
+    /// Whether one would, on a GPU layer: that is over everything, so nothing else may be over the windows.
+    fn floats_windows(&self) -> bool { self.layers_ok && self.may_move() && !self.covered() && self.toast.is_none() && !self.shots.waits() }
     /// Test images: windows move only when they are told to, however fast the computer is.
     pub fn hold_motion(&mut self) { self.motion.held = true; }
     /// The last frame took `ms` milliseconds.
@@ -123,7 +142,9 @@ impl Desktop {
     /// Window `i`, the one in front, begins to move. One that goes is drawn as it looks now, so this comes before it is taken away.
     pub(super) fn move_window(&mut self, way: Way, i: usize) {
         self.settle_motion_now();
-        if !self.moves_windows() || self.wins.iter().rposition(|w| !w.min) != Some(i) { return; }
+        if self.wins.iter().rposition(|w| !w.min) != Some(i) { return; }
+        let how = if !self.stands_clear(i, 0.0) { How::Under } else if self.floats_windows() && !self.fades.on() { How::Float } else { How::Over };
+        if how != How::Float && !self.moves_windows() { return; }
         let (app, r, gen) = (self.wins[i].app, self.wins[i].r, self.wins[i].gen);
         let place = self.shelf_place();
         let x = place.middle_of(self.item_of(app)).unwrap_or(self.w as f32 * 0.5);
@@ -131,10 +152,10 @@ impl Desktop {
         // (Its size may be another one than last time.)
         self.motion.scene = scene::Scene::new(self.screen.0 as u32, self.screen.1 as u32);
         let k = self.scale.times();
-        let mut run = Run { way, app, r, shelf: (x * k, (place.y + chrome::SHELF_MID) * k, place.icon * k), shown: None, gen, over: self.stands_clear(i, 0.0), at: (0, 0, 0, 0), since: 0, frames: 0 };
+        let mut run = Run { way, app, r, shelf: (x * k, (place.y + chrome::SHELF_MID) * k, place.icon * k), shown: None, gen, how, float: None, at: (0, 0, 0, 0), since: 0, frames: 0 };
         if !way.comes() {
-            let Some(shown) = self.picture_of(i, None) else { return };
-            run.shown = Some(shown);
+            if how == How::Float { run.float = self.floating(i); } else { run.shown = self.picture_of(i, None); }
+            if run.float.is_none() && run.shown.is_none() { return; }
         }
         self.motion.run = Some(run);
     }
@@ -167,25 +188,30 @@ impl Desktop {
         let (way, app, r) = (run.way, run.app, run.r);
         let p = if run.since == 0 { 0.0 } else { self.now.saturating_sub(run.since) as f32 / way.lasts() as f32 };
         let win = if way.comes() { self.wins.iter().rposition(|w| !w.min).filter(|&i| self.wins[i].app == app && self.wins[i].r == r) } else { None };
-        if p >= 1.0 || !self.moves_windows() || way.comes() && win.is_none() { return self.settle_motion_now(); }
+        let float = run.how == How::Float;
+        let goes_on = if float { self.floats_windows() } else { self.moves_windows() };
+        if p >= 1.0 || !goes_on || way.comes() && win.is_none() { return self.settle_motion_now(); }
         if let Some(i) = win {
             if self.wins[i].dirty || self.wins[i].body.is_none() { self.render_body(i); }
             self.fit_shadow(i, true);
             let run = self.motion.run.as_mut().unwrap();
             let gen = self.wins[i].gen;
-            if run.shown.is_none() || run.gen != gen {
+            if run.shown.is_none() && run.float.is_none() || run.gen != gen {
                 run.gen = gen;
                 let old = run.shown.take();
-                let shown = self.picture_of(i, old);
-                if shown.is_none() { return self.settle_motion_now(); }
-                self.motion.run.as_mut().unwrap().shown = shown;
+                let (shown, float) = if float { (None, self.floating(i)) } else { (self.picture_of(i, old), None) };
+                if shown.is_none() && float.is_none() { return self.settle_motion_now(); }
+                let run = self.motion.run.as_mut().unwrap();
+                (run.shown, run.float) = (shown, float);
             }
         }
         let s = self.scale;
+        let own = Rect::new(s.first(r.x as i32) as f32, s.first(r.y as i32) as f32, s.px(r.w as usize) as f32, s.px(r.h as usize) as f32);
+        if float { return self.float_goes(p, own); }
         let Motion { pool, scene, run: Some(run), .. } = &mut self.motion else { return };
         let Some((_, id, m)) = run.shown else { return };
         run.frames += 1;
-        let (place, opacity) = at(way, Rect::new(s.first(r.x as i32) as f32, s.first(r.y as i32) as f32, s.px(r.w as usize) as f32, s.px(r.h as usize) as f32), m as f32, run.shelf, p);
+        let (place, opacity) = at(way, own, m as f32, run.shelf, p);
         let moved = scene.change().is_ok_and(|mut c| {
             let Ok(l) = c.layer(id) else { return false };
             (l.place, l.opacity) = (place, opacity);
@@ -193,7 +219,21 @@ impl Desktop {
         });
         if !moved { return self.settle_motion_now(); }
         run.at = place;
-        for r in scene.take_damage() { if run.over { self.comp.present(in_points(s, r)) } else { self.comp.recompose(in_points(s, r)) } }
+        for r in scene.take_damage() { if run.how == How::Over { self.comp.present(in_points(s, r)) } else { self.comp.recompose(in_points(s, r)) } }
+    }
+
+    /// The same on a GPU layer: it is told where the window is by now, and the pointer over it.
+    fn float_goes(&mut self, p: f32, own: Rect) {
+        let Some(l) = self.motion.layer().map(|l| l.0) else { return };
+        let pointer = self.pointer_part(l.parts[1]);
+        // (The pointer leaves the desktop's picture.)
+        if let (0, Some(at)) = (self.motion.run.as_ref().map_or(0, |r| r.frames), self.saved_at) { let r = self.sprite_from(at, at); self.comp.also(r); }
+        let Some(run) = self.motion.run.as_mut() else { return };
+        let Some((_, l)) = &mut run.float else { return };
+        run.frames += 1;
+        let m = (l.parts[0].from.2 as f32 - own.w) * 0.5;
+        let ((x, y, w, h), opacity) = at(run.way, own, m, run.shelf, p);
+        (l.parts[0].to, l.parts[0].opacity, l.parts[1]) = ((x, y, w as u32, h as u32), opacity, pointer);
     }
 
     /// The end of a movement: the window is where it belongs, or gone.
@@ -203,17 +243,19 @@ impl Desktop {
         // (Without asking for memory: a layer that stayed without its image would be in the way of every movement after this one.)
         scene.clear();
         if let Some((image, ..)) = run.shown { let _ = pool.destroy(image); }
-        for r in scene.take_damage() { let r = in_points(self.scale, r); if run.over { self.comp.present(r) } else { self.comp.recompose(r) } }
+        for r in scene.take_damage() { let r = in_points(self.scale, r); if run.how == How::Over { self.comp.present(r) } else { self.comp.recompose(r) } }
+        // (The pointer is in the desktop's picture again.)
+        if run.how == How::Float { let at = self.sprite_origin(); let r = self.sprite_from(at, at); self.comp.present(r); }
         if run.way.comes() { if let Some(i) = self.idx(run.app) { self.dirty_region(self.win_extent(i)); } }
-        self.trace.push(format!("wm: {} {} in {} step(s)", run.app.name(), run.way.word(), run.frames));
+        self.trace.push(format!("wm: {} {} in {} step(s){}", run.app.name(), run.way.word(), run.frames, if run.how == How::Float { " on a GPU layer" } else { "" }));
     }
 
     /// The next frame of a movement is due with every tick while there is one.
     pub(super) fn motion_tick(&mut self) -> bool {
         let Some(run) = self.motion.run.as_mut() else { return false };
-        // The first frame has shown what it begins with.
-        if run.since == 0 { run.since = self.now.saturating_sub(FRAME_MS).max(1); }
-        if run.over { self.comp.layer_moved() } else { self.comp.recompose_later() }
+        // The way begins when the first frame has shown what it begins with: that one takes the longest.
+        if run.since == 0 && run.frames > 0 { run.since = self.now.saturating_sub(FRAME_MS).max(1); }
+        if run.how == How::Under { self.comp.recompose_later() } else { self.comp.layer_moved() }
         true
     }
     pub(super) fn motion_wake(&self) -> Option<u64> { self.motion.run.as_ref().map(|r| if r.since == 0 { 0 } else { self.now + FRAME_MS }) }

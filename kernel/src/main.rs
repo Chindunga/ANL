@@ -300,13 +300,12 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         s.phys = fb.ptr as u64; s.w = fb.w as u32; s.h = fb.h as u32; s.stride = fb.stride as u32;
         s.regions.resize(fb.w as u32, fb.h as u32);
         drop(s);
-        // The GPU layer buffer (`video::layer`): a header page and room for a layer as large as the screen.
-        let pages = 1 + (fb.w * fb.h * 4).div_ceil(4096);
+        // The GPU layer buffer (`video::layer`): a header page and room for a window as large as the screen.
+        let pages = video::layer::pages(fb.w, fb.h);
         if let Some(p) = low_pages(pages) {
             // SAFETY: the pages just allocated.
             unsafe { core::ptr::write_bytes(p.as_ptr(), 0, pages * 4096) };
-            video::layer::BUF.store(p.as_ptr() as u64, Ordering::Relaxed);
-            video::layer::CAP.store((fb.w * fb.h) as u64, Ordering::Relaxed);
+            video::layer::use_pages(p.as_ptr() as u64, fb.w, fb.h);
         }
     }
 

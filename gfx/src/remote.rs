@@ -2,6 +2,7 @@
 //! reports back (see `abi/deskipc.rs` for how they travel). [`apply`] runs one command on a [`Desktop`];
 //! the kernel keeps a mirror of the few fields its event loop looks at (pointer, magnifier, lock state).
 use crate::desktop::{App, Desktop, Event, Key, MediaDraw, MediaTick, Redraw};
+use crate::gpulayer::{self, Layer};
 use crate::provider::{Effect, MediaCtl, Provider};
 use crate::text::Fonts;
 use crate::wire::{Wire, R, W};
@@ -136,9 +137,9 @@ pub struct Outcome {
     /// The reply to an application service command (`SurfaceNotify`, `ClipSet`, `ClipGet`, `Appearance`,
     /// `OpenFile`): `ok ...`, or `err <errno> <why>`.
     pub answer: String,
-    /// After `Render`: the GPU layer, if a window is lifted onto one (seq, x, y, w, h), and where its
+    /// After `Render`: the GPU layer, if a window is on one, and where its
     /// premultiplied pixels are in `desktopd` (`w` x `h`, packed). A new `seq` means new pixels.
-    pub layer: Option<(u32, i32, i32, u32, u32)>,
+    pub layer: Option<Layer>,
     pub layer_addr: u64,
 }
 
@@ -338,9 +339,13 @@ impl Wire for Outcome {
             surface_addr: r.get()?, surface_events: r.get()?, wake: r.get()?, answer: r.get()?, layer: r.get()?, layer_addr: r.get()? })
     }
 }
-impl Wire for (u32, i32, i32, u32, u32) {
-    fn put(&self, w: &mut W) { self.0.put(w); self.1.put(w); self.2.put(w); self.3.put(w); self.4.put(w); }
-    fn get(r: &mut R) -> Option<Self> { Some((r.get()?, r.get()?, r.get()?, r.get()?, r.get()?)) }
+impl Wire for Layer {
+    fn put(&self, w: &mut W) { for v in self.words() { v.put(w); } }
+    fn get(r: &mut R) -> Option<Self> {
+        let mut v = [0u32; gpulayer::WORDS];
+        for v in &mut v { *v = r.get()?; }
+        Layer::of(&v)
+    }
 }
 impl Wire for (u32, u32, u32, u32) {
     fn put(&self, w: &mut W) { self.0.put(w); self.1.put(w); self.2.put(w); self.3.put(w); }
@@ -508,7 +513,7 @@ mod tests {
         }
         let o = Outcome { redraw: 2, rect: Some((1, 2, 3, 4)), media: 1, cursor: (5, -6), zoom: 2, chosen: (true, false), view: (40, -1), smooth: true, locked: true, last_input: 77,
             status: "s".into(), trace: vec!["t".into()], media_requests: vec![MediaCtl::Stop, MediaCtl::Seek(7)], damage: vec![(0, 0, 8, 8), (9, 9, 10, 10)],
-            surface_addr: 0x1000, surface_events: vec![(3, 1, 'q' as u32, 0), (3, 3, 5, (-1i32) as u32)], wake: 12345, answer: "ok 1".into(), layer: Some((3, -40, 70, 600, 480)), layer_addr: 0x2000 };
+            surface_addr: 0x1000, surface_events: vec![(3, 1, 'q' as u32, 0), (3, 3, 5, (-1i32) as u32)], wake: 12345, answer: "ok 1".into(), layer: Some(Layer { seq: 3, w: 600, h: 500, parts: [gpulayer::Part { from: (0, 0, 600, 480), to: (-40, 70, 300, 240), opacity: 99 }, Default::default()] }), layer_addr: 0x2000 };
         let mut w = W::new(); o.put(&mut w);
         assert_eq!(Outcome::get(&mut R::new(&w.0)), Some(o));
         assert!(Cmd::get(&mut R::new(&[99])).is_none());

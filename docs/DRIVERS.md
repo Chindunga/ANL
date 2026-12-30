@@ -207,7 +207,7 @@ the saving, not input.
    copied into it on the GPU after step 4's transfer. A self-test read back pixel for pixel comes first; see
    [GRAPHICS.md](GRAPHICS.md#gpu-composition-stage-1-2026-12-23).
 6. With blending, the driver also composes GPU layers: it maps the kernel's layer buffer (`screen` op 10),
-   says so (op 7), and blends a dragged window's layer over each changed rectangle (GRAPHICS.md, stage 3).
+   says so (op 7), and blends the layer of a window on its way over each changed rectangle (GRAPHICS.md, "Windows on a GPU layer").
 7. The areas of a frame go out together, with one wait for the GPU. A device that is silent for 5 s is reset and set up again,
    then without 3D (GRAPHICS.md, stage 5).
 8. Where the device takes Vulkan calls (capset 4, Venus) and has a window to the host's memory (`hostmem`), it offers four places

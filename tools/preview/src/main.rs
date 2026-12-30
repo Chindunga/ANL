@@ -1100,7 +1100,7 @@ fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
     let r = d.print(&["output under an overlapping window".into()]); step(d, "print under", r);
     // GPU layers (GPU composition, stage 3): a dragged window is lifted onto a layer that the display driver blends
     // over the desktop. Moves then damage nothing, and the desktop plus the layer must look like the window
-    // composed in (within 3 per channel: the layer's coverage comes from drawing over black and over white).
+    // composed in (within 3 per channel).
     let mut layer_bad = 0u64;
     d.layers_ok = true;
     let r = ev(d, s, Event::Pointer { x: 660, y: 232 }); step(d, "layer pointer", r);
@@ -1118,20 +1118,9 @@ fn damage(d: &mut Desktop, s: &mut Session<RamDisk, Sim>) -> i32 {
         moves += 1;
     }
     let shown = match d.layer() {
-        Some(((_, lx, ly, lw, lh), lpx)) => {
+        Some((l, picture)) => {
             let mut v = d.back().px.clone();
-            for j in 0..lh as i32 {
-                for i in 0..lw as i32 {
-                    let (x, y) = (lx + i, ly + j);
-                    if x < 0 || y < 0 || x as usize >= w || y as usize >= h { continue; }
-                    let p = lpx[(j * lw as i32 + i) as usize];
-                    let a = p >> 24;
-                    let b = v[y as usize * w + x as usize];
-                    let mut o = 0;
-                    for sh in [0, 8, 16] { o |= (((p >> sh) & 0xFF) + ((b >> sh) & 0xFF) * (255 - a) / 255).min(255) << sh; }
-                    v[y as usize * w + x as usize] = o;
-                }
-            }
+            l.show(picture, &mut v, w as u32, h as u32);
             v
         }
         None => { layer_bad += 1; println!("FAIL: the layer went away while the window was dragged"); d.back().px.clone() }

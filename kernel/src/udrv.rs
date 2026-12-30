@@ -765,7 +765,7 @@ pub fn serve(media_topology: crate::intel_media::Topology, log: &mut dyn FnMut(S
             // The GPU layer buffer (`video::layer`): its address and room in pixels.
             proc::SYS_SCREEN if r.a == 10 => {
                 use crate::video::layer;
-                let (phys, cap) = (layer::BUF.load(core::sync::atomic::Ordering::Relaxed), layer::CAP.load(core::sync::atomic::Ordering::Relaxed));
+                let (phys, cap) = (layer::BUF.load(core::sync::atomic::Ordering::Relaxed), layer::cap());
                 if !display || phys == 0 { proc::answer(r.pid, |_| (u64::MAX, None)); continue; }
                 let len = (4096 + cap * 4 + 0xFFF) & !0xFFF;
                 if !crate::iommu::allow((bus, dev, func), phys, len, false) { proc::answer(r.pid, |_| (u64::MAX, None)); continue; }

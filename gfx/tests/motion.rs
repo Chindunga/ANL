@@ -90,6 +90,136 @@ fn windows_move_and_end_as_without_it() {
     }
 }
 
+/// The screen with what the display driver puts over it.
+fn on_the_screen(d: &Desktop) -> Vec<u32> {
+    let mut px = d.back().px.clone();
+    if let Some((l, picture)) = d.layer() {
+        assert_eq!(l.pixels(aurora_gfx::gpulayer::room(1280, 800)), Some(picture.len()), "{l:?}");
+        l.show(picture, &mut px, 1280, 800);
+    }
+    px
+}
+
+/// Where the display driver composes layers, the window goes its way on one: the picture is the same, and of the desktop nothing
+/// is drawn again meanwhile.
+#[test]
+fn on_a_gpu_layer_it_looks_the_same() {
+    let (mut gpu, mut cpu) = (moving(), moving());
+    gpu.layers_ok = true;
+    let mut now = 1000;
+    let mut both = |what: &dyn Fn(&mut Desktop), way: &str, steps: usize| {
+        what(&mut gpu);
+        what(&mut cpu);
+        let mut pictures = std::collections::HashSet::new();
+        for step in 0..=steps {
+            // (The pointer goes over it all the while.)
+            for d in [&mut gpu, &mut cpu] {
+                d.handle(Event::Pointer { x: 700 + 9 * step as i32, y: 380 - 7 * step as i32 }, &mut System);
+                d.render();
+            }
+            let told: u32 = gpu.take_damage().iter().map(|r| (r.x1 - r.x0) * (r.y1 - r.y0)).sum();
+            cpu.take_damage();
+            assert_eq!(gpu.layer().is_some(), step < steps, "{way}, step {step} of {steps}");
+            if let Some((l, _)) = gpu.layer() { pictures.insert(l.seq); }
+            assert!(step == 0 || step == steps || told == 0, "{way}, step {step}: {told} pixels of the desktop were presented");
+            let (a, b) = (on_the_screen(&gpu), on_the_screen(&cpu));
+            // Both smooth in their own way, and the processor's window stops at the bar; at rest there is no difference.
+            let far = if step == steps { 0 } else { 6 };
+            let off = |i: &usize| [0, 8, 16].iter().any(|s| (a[*i] >> s & 255).abs_diff(b[*i] >> s & 255) > far);
+            let wrong: Vec<usize> = (1280 * 40..a.len()).filter(off).collect();
+            assert!(wrong.len() <= if step == steps { 0 } else { 300 }, "{way}, step {step}: {} pixels, first at {:?}", wrong.len(), wrong.first().map(|i| (i % 1280, i / 1280)));
+            now += 16;
+            for d in [&mut gpu, &mut cpu] { d.tick(now, &mut System); }
+        }
+        assert_eq!(pictures.len(), 1, "{way}: its picture was made again");
+        let said = format!("{way} in {steps} step(s) on a GPU layer");
+        assert!(gpu.trace.iter().any(|l| l.starts_with("wm: ") && l.ends_with(&said)), "{way}: {:?}", gpu.trace);
+        let wrong: Vec<&String> = gpu.trace.iter().filter(|l| l.contains("differ from a full composition") || l.contains("changed outside")).collect();
+        assert!(wrong.is_empty(), "{wrong:?}");
+        gpu.trace.clear();
+    };
+    both(&|d| d.ensure_open(App::Terminal, &mut System), "opened", 10);
+    both(&|d| d.ensure_open(App::Files, &mut System), "opened", 10);
+    both(&|d| { d.handle(Event::Key(Key::Place(aurora_gfx::desktop::Way::Down)), &mut System); }, "went down", 13);
+    both(&|d| d.ensure_open(App::Files, &mut System), "came up", 13);
+    both(&|d| d.close(App::Files), "closed", 8);
+}
+
+/// It is over everything, so it is not used where something else is over the windows, and a computer need not be fast for it.
+#[test]
+fn a_gpu_layer_is_used_when_it_can_be() {
+    let steps = |d: &mut Desktop, app: App| {
+        let mut now = 1000;
+        d.trace.clear();
+        d.ensure_open(app, &mut System);
+        frames(d, &mut now);
+        let said = d.trace.iter().find(|l| l.contains("opened in")).cloned();
+        d.close(app);
+        frames(d, &mut now);
+        said.map(|l| l.ends_with("on a GPU layer"))
+    };
+    let mut d = moving();
+    d.layers_ok = true;
+    assert_eq!(steps(&mut d, App::Files), Some(true));
+    // As nothing says how fast it is: with layers, but not without.
+    d.set_effect("all", true);
+    assert_eq!(steps(&mut d, App::Files), Some(true));
+    d.layers_ok = false;
+    assert_eq!(steps(&mut d, App::Files), None);
+    d.set_effect("windows", true);
+    assert_eq!(steps(&mut d, App::Files), Some(false));
+    d.layers_ok = true;
+    // The notifications are open: the window goes below them.
+    d.handle(Event::Key(Key::Notifications), &mut System);
+    assert_eq!(steps(&mut d, App::Files), Some(false));
+    d.handle(Event::Key(Key::Notifications), &mut System);
+    // What comes over it on its way ends that; and it draws no more once the driver cannot.
+    for ends in [&(|d: &mut Desktop| { d.handle(Event::Key(Key::Notifications), &mut System); }) as &dyn Fn(&mut Desktop), &|d| d.layers_ok = false, &|d| d.lock("test", &mut System)] {
+        let (mut d, mut now) = (moving(), 1000);
+        d.layers_ok = true;
+        d.ensure_open(App::Files, &mut System);
+        for _ in 0..4 { d.render(); d.take_damage(); now += 16; d.tick(now, &mut System); }
+        assert!(d.layer().is_some());
+        ends(&mut d);
+        d.render();
+        assert!(d.layer().is_none());
+        frames(&mut d, &mut now);
+    }
+}
+
+/// A dragged window is on a layer, too: what is painted for it once holds for all of the way.
+#[test]
+fn a_dragged_window_is_painted_once() {
+    let (mut gpu, mut cpu) = (moving(), moving());
+    gpu.layers_ok = true;
+    let mut grab = (0, 0);
+    for d in [&mut gpu, &mut cpu] {
+        d.set_effect("windows", false);
+        d.ensure_open(App::Terminal, &mut System);
+        d.render();
+        let r = d.wins[0].r;
+        grab = (r.x as i32 + r.w as i32 / 2, r.y as i32 + 10);
+        d.handle(Event::Pointer { x: grab.0, y: grab.1 }, &mut System);
+        d.handle(Event::Button(true), &mut System);
+    }
+    let mut pictures = std::collections::HashSet::new();
+    for k in 0..14 {
+        for d in [&mut gpu, &mut cpu] {
+            // (Not near the bar or the shelf: there it is back in the desktop layer, below them.)
+            d.handle(Event::Pointer { x: grab.0 + 20 * k, y: grab.1 + 60 + 5 * k }, &mut System);
+            d.render();
+        }
+        let told = gpu.take_damage();
+        cpu.take_damage();
+        assert!(k < 1 || told.is_empty(), "step {k}: {told:?}");
+        if let Some((l, _)) = gpu.layer() { pictures.insert(l.seq); }
+        let (a, b) = (on_the_screen(&gpu), on_the_screen(&cpu));
+        let off = (0..b.len()).filter(|&i| [0, 8, 16].iter().any(|s| (a[i] >> s & 255).abs_diff(b[i] >> s & 255) > 4)).count();
+        assert_eq!(off, 0, "step {k}");
+    }
+    assert_eq!(pictures.len(), 1);
+}
+
 #[test]
 fn a_window_that_opens_takes_keys_and_presses_at_once() {
     let mut d = moving();
@@ -114,6 +244,22 @@ fn a_window_that_opens_takes_keys_and_presses_at_once() {
     assert!(d.trace.iter().any(|l| l.starts_with("wm: Terminal opened in")), "{:?}", d.trace);
     let after: Rect = d.wins.iter().find(|w| w.app == App::Terminal).unwrap().r;
     assert!(after.x > r.x + 20.0 && d.next_wake() > 1016 + 16);
+}
+
+/// A tick that comes before the first frame is drawn (which may take long) takes nothing from the way.
+#[test]
+fn a_slow_first_frame_shortens_nothing() {
+    for layers in [false, true] {
+        let mut d = moving();
+        d.layers_ok = layers;
+        d.ensure_open(App::Files, &mut System);
+        d.tick(1016, &mut System);
+        d.render();
+        d.take_damage();
+        let mut now = 1300;
+        d.tick(now, &mut System);
+        assert!(frames(&mut d, &mut now).len() > 8, "layers: {layers}");
+    }
 }
 
 #[test]

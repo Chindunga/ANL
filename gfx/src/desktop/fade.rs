@@ -86,7 +86,7 @@ impl Desktop {
         let was = core::mem::replace(&mut self.fades.shown, now);
         let cut = core::mem::take(&mut self.fades.cut) || self.fades.who != self.user;
         if cut { self.fades.who = self.user.clone(); }
-        let none = cut || was.is_empty() || !self.moves_windows() || self.prompt.is_some() || self.elevate.is_some() || self.lift.is_some() || self.shots.waits() || self.saved_at.is_none();
+        let none = cut || was.is_empty() || !self.moves_windows() || self.prompt.is_some() || self.elevate.is_some() || self.floats() || self.shots.waits() || self.saved_at.is_none();
         if none {
             for f in core::mem::take(&mut self.fades.run) { self.comp.present(f.r); }
             return;

@@ -7687,6 +7687,26 @@ def gpu_compose_smoke():
         if moved < 0.05: failures.append(f"gpu: the drag hardly changed the screen ({moved:.1%})")
         if same > 0.005: failures.append(f"gpu: the screen with the window on a GPU layer differs from the composed one in {same:.2%} of pixels")
     except Exception as e: failures.append(f"gpu: layer screendumps unreadable ({e})")
+    # A window that opens, goes to the shelf, comes back and closes is on such a layer meanwhile, smaller and fainter than it is.
+    # Each step is one more place and size: of the desktop nothing is copied for it, and the window's picture once.
+    q.run("theme effects windows on", r"effects: shadows on, blur on, animations on, windows on")
+    # (Files is open since the sign-in, behind the Terminal.)
+    n = q.mark(); q.run("open /home"); wait_for(r"wm: focus Files", n, 15); time.sleep(0.5)
+    for what, do in (("closed", lambda: q.mon("sendkey esc")), ("opened", lambda: q.run("open /home")), ("went down", lambda: q.mon("sendkey meta_l-down")), ("came up", lambda: q.run("open /home"))):
+        n = q.mark(); do()
+        m = wait_for(rf"wm: Files {what} in (\d+) step\(s\) on a GPU layer", n, 15)
+        if not m: failures.append(f"gpu: Files {what}, but not on a GPU layer"); continue
+        d = wait_for(r"layer: down after (\d+) move\(s\) and (\d+) paint\(s\) composed by the GPU; (\d+) KiB of the desktop copied from desktopd meanwhile", n, 10)
+        if not d: failures.append(f"gpu: the layer stayed after Files {what}"); continue
+        moves, paints, kib = map(int, d.groups())
+        print(f"host: gpu layer: Files {what} in {m.group(1)} step(s): {moves} move(s), {paints} paint(s), {kib} KiB of the desktop copied")
+        # How many steps fit into its 120 to 200 ms depends on the computer (here QEMU reads the whole screen back for each);
+        # `gfx/tests/motion.rs` counts them. Here it must be seen on its way at all.
+        if moves < 1: failures.append(f"gpu: Files {what} without a step on its way on the GPU layer")
+        if paints > 2: failures.append(f"gpu: the picture of Files was sent {paints} times while it {what}")
+    time.sleep(1.0); q.shot("gpu-layer-back"); check_lit("gpu-layer-back")
+    q.mon("sendkey esc"); time.sleep(1.0)
+    q.run("theme effects windows off", r"effects: shadows on, blur on, animations on, windows off")
     for i in range(30):
         if re.search(r"virtio-gpu: \d+ screen updates sent", log()): break
         q.run(f"echo more-{i}", rf"more-{i}")

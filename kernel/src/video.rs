@@ -274,35 +274,41 @@ impl Framebuffer {
     }
 }
 
-/// GPU layers (docs/GRAPHICS.md, GPU composition stage 3). While a window is dragged, `desktopd` lifts it off the
-/// desktop layer onto a layer of its own (premultiplied B8G8R8A8: the window, its shadow and the pointer). The
+/// GPU layers (docs/GRAPHICS.md, "Windows on a GPU layer"). While a window is dragged, opens, closes or goes to the shelf,
+/// `desktopd` has it on a layer of its own (`gpulayer.rs`: the window with its shadow, and the pointer). The
 /// kernel keeps that layer in a buffer the display driver maps (screen op 10). The driver says it composes
-/// layers (op 7) and blends the layer over the desktop on the GPU, so a move changes only the layer's place:
+/// layers (op 7) and blends the layer over the desktop on the GPU, so a step changes only where and how large it is:
 /// nothing under the window is composed, copied or sent to the device again.
 ///
-/// The buffer: one header page (u32 words, below), then the pixels, packed rows of the layer's width. The kernel
+/// The buffer: one header page (u32 words, below), then the pixels, packed rows of the picture's width. The kernel
 /// writes it, the driver reads it: `H_GEN` is odd while the kernel writes, so a driver that reads it even, then
 /// the header (and transfers the pixels), then the same `H_GEN` again, read a consistent layer.
 pub mod layer {
     use super::{damage, SCREEN};
     use alloc::format;
     use alloc::string::String;
+    use aurora_gfx::gpulayer::{room, Layer, Part, WORDS};
     use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}};
     use x86_64::instructions::interrupts::without_interrupts;
 
     pub const H_GEN: usize = 0;
-    pub const H_ON: usize = 1;
-    pub const H_X: usize = 2;
-    pub const H_Y: usize = 3;
-    pub const H_W: usize = 4;
-    pub const H_H: usize = 5;
-    /// Changes when the pixels do.
-    pub const H_PIX: usize = 6;
+    /// From here on `Layer::words`, all of them 0 while there is no layer.
+    pub const H_LAYER: usize = 1;
 
-    /// The buffer's address (identity mapped, so also its physical address) and its room in pixels; 0 when the
+    /// The buffer's address (identity mapped, so also its physical address) and the screen it has `room` for; 0 when the
     /// screen is the firmware's framebuffer.
     pub static BUF: AtomicU64 = AtomicU64::new(0);
-    pub static CAP: AtomicU64 = AtomicU64::new(0);
+    static SIZE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    fn most() -> (u32, u32) { room(SIZE[0].load(Relaxed), SIZE[1].load(Relaxed)) }
+    /// How many pixels a picture may have.
+    pub fn cap() -> u64 { let (w, h) = most(); u64::from(w) * u64::from(h) }
+    /// The pages for a screen of `w` x `h` pixels.
+    pub fn pages(w: usize, h: usize) -> usize { let (w, h) = room(w as u32, h as u32); 1 + (w as usize * h as usize * 4).div_ceil(4096) }
+    /// These are `pages(w, h)` at `at`, all zero, for good.
+    pub fn use_pages(at: u64, w: usize, h: usize) {
+        SIZE[0].store(w as u32, Relaxed); SIZE[1].store(h as u32, Relaxed);
+        BUF.store(at, Relaxed);
+    }
     /// The display driver that composes layers (op 7); it must also be the one showing the screen.
     pub static DRIVER: AtomicU32 = AtomicU32::new(0);
     /// Layers put up, moves and paints the GPU composed, and layer pixels copied from `desktopd` (bytes).
@@ -313,9 +319,9 @@ pub mod layer {
 
     /// `pulled_at_up` and `pulled_seen`: what had been copied from `desktopd` when the layer went up, and at the
     /// last frame it stayed up (the frame that takes it down copies the window back, which is not "meanwhile").
-    struct State { on: bool, seq: u32, x: i32, y: i32, w: u32, h: u32, moves: u32, paints: u32, pulled_at_up: u64, pulled_seen: u64 }
+    struct State { on: Option<Layer>, moves: u32, paints: u32, pulled_at_up: u64, pulled_seen: u64 }
     /// Comes before SCHED: `update` holds it while it copies the window's pixels out of `desktopd`.
-    static STATE: crate::klock::Mutex<State> = crate::klock::outer(State { on: false, seq: 0, x: 0, y: 0, w: 0, h: 0, moves: 0, paints: 0, pulled_at_up: 0, pulled_seen: 0 });
+    static STATE: crate::klock::Mutex<State> = crate::klock::outer(State { on: None, moves: 0, paints: 0, pulled_at_up: 0, pulled_seen: 0 });
 
     /// May `desktopd` lift windows onto a layer now?
     pub fn ok() -> bool {
@@ -327,62 +333,55 @@ pub mod layer {
     fn get(i: usize) -> u32 { crate::drivers::mmio::r32(BUF.load(Relaxed) + i as u64 * 4) }
     fn begin() { put(H_GEN, get(H_GEN).wrapping_add(1) | 1); fence(SeqCst); }
     fn end() { fence(SeqCst); put(H_GEN, get(H_GEN).wrapping_add(1)); }
+    fn write(words: &[u32; WORDS]) { for (i, &v) in words.iter().enumerate() { put(H_LAYER + i, v); } }
 
-    /// The screen area the layer covers, for the driver to compose again.
-    fn damage_at(x: i32, y: i32, w: u32, h: u32) {
-        let (sw, sh) = without_interrupts(|| { let s = SCREEN.lock(); (s.w as i32, s.h as i32) });
-        let (x0, y0, x1, y1) = (x.max(0), y.max(0), x.saturating_add(w.min(i32::MAX as u32) as i32).min(sw), y.saturating_add(h.min(i32::MAX as u32) as i32).min(sh));
-        if x0 < x1 && y0 < y1 { damage(x0 as usize, y0 as usize, x1 as usize, y1 as usize); }
+    /// The screen area that a part covers, for the driver to compose again.
+    fn damage_at(p: &Part) {
+        let size = without_interrupts(|| { let s = SCREEN.lock(); (0, 0, s.w, s.h) });
+        if let Some(((x0, y0, x1, y1), _)) = p.within(size) { damage(x0 as usize, y0 as usize, x1 as usize, y1 as usize); }
     }
 
-    /// The layer `desktopd` reported after a frame (seq, x, y, w, h; its pixels at `addr` in process `pid`), or
-    /// none. Returns a line for the test log when a layer goes up or comes down.
-    pub fn update(pid: u32, want: Option<(u32, i32, i32, u32, u32)>, addr: u64) -> Option<String> {
+    /// The layer `desktopd` reported after a frame (its pixels at `addr` in process `pid`), or none. Returns a line for the
+    /// test log when a layer goes up or comes down.
+    pub fn update(pid: u32, want: Option<Layer>, addr: u64) -> Option<String> {
         if BUF.load(Relaxed) == 0 { return None; }
         let mut st = STATE.lock();
         let pulled_now = super::stats::get(&super::stats::PULLED);
-        let fits = |x: i32, y: i32, w: u32, h: u32| w > 0 && h > 0 && (w as u64) * (h as u64) <= CAP.load(Relaxed)
-            && i32::try_from(w).ok().and_then(|w| x.checked_add(w)).is_some()
-            && i32::try_from(h).ok().and_then(|h| y.checked_add(h)).is_some();
-        if let Some((seq, x, y, w, h)) = want.filter(|l| ok() && fits(l.1, l.2, l.3, l.4)) {
-            let old = st.on.then_some((st.x, st.y, st.w, st.h));
-            if !st.on || seq != st.seq || (w, h) != (st.w, st.h) {
-                let n = w as usize * h as usize * 4;
-                // SAFETY: the layer buffer holds a header page and `CAP` pixels, and `fits` checked the size; it is
-                // never freed, and `STATE` makes this the only writer.
+        if let Some((l, pixels)) = want.filter(|_| ok()).and_then(|l| Some((l, l.pixels(most())?))) {
+            let old = st.on;
+            if old.is_none_or(|o| (l.seq, l.w, l.h) != (o.seq, o.w, o.h)) {
+                let n = pixels * 4;
+                // SAFETY: the layer buffer holds a header page and `cap()` pixels, and `pixels` checked the size against its
+                // room; it is never freed, and `STATE` makes this the only writer.
                 let px = unsafe { core::slice::from_raw_parts_mut((BUF.load(Relaxed) + 4096) as *mut u8, n) };
                 begin();
                 let copied = crate::proc::peek(pid, addr, px);
-                if copied {
-                    put(H_X, x as u32); put(H_Y, y as u32); put(H_W, w); put(H_H, h); put(H_PIX, seq); put(H_ON, 1);
-                } else { put(H_ON, 0); }
+                write(&if copied { l.words() } else { [0; WORDS] });
                 end();
                 if !copied { drop(st); return update(pid, None, 0); }
                 BYTES.fetch_add(n as u64, Relaxed);
                 PAINTS.fetch_add(1, Relaxed);
                 st.paints = st.paints.saturating_add(1);
-            } else if (x, y) != (st.x, st.y) {
-                begin(); put(H_X, x as u32); put(H_Y, y as u32); end();
+            } else if old != Some(l) {
+                begin(); write(&l.words()); end();
                 MOVES.fetch_add(1, Relaxed);
                 st.moves = st.moves.saturating_add(1);
             } else { st.pulled_seen = pulled_now; return None; }
             st.pulled_seen = pulled_now;
-            if let Some((ox, oy, ow, oh)) = old { damage_at(ox, oy, ow, oh); }
-            damage_at(x, y, w, h);
-            let up = !st.on;
-            (st.on, st.seq, st.x, st.y, st.w, st.h) = (true, seq, x, y, w, h);
-            if up {
+            for p in old.iter().chain([&l]).flat_map(|l| &l.parts) { damage_at(p); }
+            st.on = Some(l);
+            if old.is_none() {
                 LIFTS.fetch_add(1, Relaxed);
                 st.moves = 0; st.paints = 1;
                 st.pulled_at_up = pulled_now;
+                let (x, y, w, h) = l.parts[0].to;
                 return Some(format!("layer: up, {}x{} at {},{}, composed over the desktop by the display driver (pid {})", w, h, x, y, DRIVER.load(Relaxed)));
             }
             return None;
         }
-        if !st.on { return None; }
-        begin(); put(H_ON, 0); end();
-        st.on = false;
-        damage_at(st.x, st.y, st.w, st.h);
+        let old = st.on.take()?;
+        begin(); write(&[0; WORDS]); end();
+        for p in &old.parts { damage_at(p); }
         let pulled = st.pulled_seen.saturating_sub(st.pulled_at_up);
         Some(format!("layer: down after {} move(s) and {} paint(s) composed by the GPU; {} KiB of the desktop copied from desktopd meanwhile", st.moves, st.paints, pulled / 1024))
     }

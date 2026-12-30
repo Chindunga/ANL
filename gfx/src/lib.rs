@@ -32,6 +32,8 @@ pub mod printers;
 pub mod printsheet;
 pub mod filelist;
 pub mod filesheet;
+#[path = "../../abi/gpulayer.rs"]
+pub mod gpulayer;
 pub mod remote;
 pub mod scale;
 pub mod shot;

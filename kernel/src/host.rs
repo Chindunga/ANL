@@ -155,7 +155,7 @@ impl Host for Kernel {
         v.push(format!("  pictures: {} KiB copied once, from the decoder straight to desktopd", proc::COPIED.load(Ordering::Relaxed) / 1024));
         {
             use video::layer as ly;
-            v.push(format!("  gpu layers: {}; {} window(s) lifted while dragged, {} move(s) and {} paint(s) composed by the GPU, {} KiB of layer pixels",
+            v.push(format!("  gpu layers: {}; {} window(s) on one while dragged or on their way, {} move(s) and {} paint(s) composed by the GPU, {} KiB of layer pixels",
                 if ly::ok() { "composed by the display driver" } else { "off (the display driver does not compose them)" },
                 get(&ly::LIFTS), get(&ly::MOVES), get(&ly::PAINTS), get(&ly::BYTES) / 1024));
         }
