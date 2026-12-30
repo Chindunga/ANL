@@ -24,14 +24,14 @@ fn block((l, t, r, b): (u32, u32, u32, u32), z: f32, color: [f32; 4]) -> Vec<u8>
 }
 fn drawing(depth: Option<Depth>, format: Format, space: ColorSpace) -> Drawing {
     let corner = VertexBuffer { stride: 32, per_copy: false, attributes: [0, 1].map(|n| Attribute { location: n, offset: 16 * n, format: VertexFormat::Float(4) }).to_vec() };
-    Drawing { buffers: vec![corner], topology: Topology::Triangles, cull: Cull::None, front: Front::CounterClockwise, depth, blend: ColorBlend::Replace, space, format }
+    Drawing { buffers: vec![corner], depth, space, ..Drawing::new(format) }
 }
 fn pipeline<H: Host>(w: &mut Worker<H>, fragment: &str, how: Drawing) -> Result<u32, Error> { w.render((spirv("plain.vert.o"), "main"), (spirv(fragment), "main"), how) }
 fn draw(pipeline: u32, group: Option<u32>, push: Vec<u8>, corners: u32) -> Draw {
-    Draw { pipeline, group, push, vertices: vec![(corners, 0)], indices: None, range: 0..6, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(SIZE.0, SIZE.1), scissor: None }
+    Draw { pipeline, group, push, vertices: vec![(corners, 0)], indices: None, range: 0..6, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(SIZE.0, SIZE.1), scissor: None, mark: 0 }
 }
 fn pass(target: u32, depth_image: Option<u32>, color: Load<[f32; 4]>, draws: Vec<Draw>) -> Pass {
-    Pass { target, depth_image, area: all(SIZE), color, space: ColorSpace::Encoded, depth: if depth_image.is_some() { Load::Clear(1.0) } else { Load::Keep }, draws }
+    Pass { target, depth_image, area: all(SIZE), color, space: ColorSpace::Encoded, depth: if depth_image.is_some() { Load::Clear(1.0) } else { Load::Keep }, stencil: Load::Keep, draws }
 }
 const BLACK: Load<[f32; 4]> = Load::Clear([0.0, 0.0, 0.0, 1.0]);
 
@@ -39,7 +39,7 @@ const BLACK: Load<[f32; 4]> = Load::Clear([0.0, 0.0, 0.0, 1.0]);
 pub fn broken<H: Host>(w: &mut Worker<H>) -> Vec<String> {
     let mut s = Seen { wrong: Vec::new() };
     type Part<H> = fn(&mut Worker<H>, &mut Seen) -> Result<(), Error>;
-    let parts: [(&str, Part<H>); 6] = [("images", images), ("order", order), ("depths", depths), ("textures", textures), ("marks", marks), ("refusals", refusals)];
+    let parts: [(&str, Part<H>); 7] = [("images", images), ("order", order), ("depths", depths), ("stencils", stencils), ("textures", textures), ("marks", marks), ("refusals", refusals)];
     for (name, part) in parts {
         let from = w.last();
         part(w, &mut s).unwrap_or_else(|e| s.wrong.push(format!("{name}: {e:?}")));
@@ -131,6 +131,70 @@ fn depths<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
     s.is("depths to clear that are not there", w.pass(&Pass { depth: Load::Clear(1.0), ..pass(t, None, BLACK, vec![]) }), Err(Error::Target));
     s.is("no such depth", w.pass(&Pass { depth: Load::Clear(1.5), ..pass(t, Some(z), BLACK, vec![]) }), Err(Error::Range));
     s.is("after what was refused", pixels(w, t, SIZE)? == got, true);
+    Ok(())
+}
+
+/// Marks: every way to compare and to change them, by the sides that triangles show, and beside depths.
+fn stencils<H: Host>(w: &mut Worker<H>, s: &mut Seen) -> Result<(), Error> {
+    let (t, z) = (w.image(SIZE.0, SIZE.1, RGBA)?, w.image(SIZE.0, SIZE.1, Holds::DepthStencil)?);
+    s.is("the depths of a new one", pixels(w, z, SIZE)? == floats(&[1.0; 192]), true);
+    let (all, left) = (filled(w, &block((0, 0, 16, 12), 0.5, [1.0; 4]), Use::Vertex)?, filled(w, &block((0, 0, 8, 12), 0.5, [0.0, 1.0, 0.0, 1.0]), Use::Vertex)?);
+    let near = filled(w, &block((0, 0, 16, 6), 0.25, [0.0, 0.0, 1.0, 1.0]), Use::Vertex)?;
+    let with = |w: &mut Worker<H>, stencil: Stencil, depth: Option<Depth>| pipeline(w, "plain.frag.o", Drawing { stencil: Some(stencil), ..drawing(depth, Format::Rgba8, ColorSpace::Encoded) });
+    let equal = with(w, Stencil::both(StencilFace { compare: Compare::Equal, ..StencilFace::NONE }), None)?;
+    let one = |p, v, mark| Draw { mark, ..draw(p, None, words(&[0]), v) };
+    // Where the marks are this one, by what is drawn there and changes none.
+    let there = |w: &mut Worker<H>, mark: u8| -> Result<Vec<bool>, Error> {
+        w.pass(&Pass { depth: Load::Keep, ..pass(t, Some(z), BLACK, vec![one(equal, all, mark)]) })?;
+        Ok(pixels(w, t, SIZE)?.chunks(4).map(|p| p[0] == 255).collect())
+    };
+    s.is("new marks", there(w, 0)? == vec![true; 192], true);
+    let ops: [(StencilOp, fn(u8) -> u8); 8] = [(StencilOp::Keep, |m| m), (StencilOp::Zero, |_| 0), (StencilOp::Replace, |_| 0x5A), (StencilOp::IncrementClamp, |m| m.saturating_add(1)), (StencilOp::DecrementClamp, |m| m.saturating_sub(1)),
+        (StencilOp::Invert, |m| !m), (StencilOp::IncrementWrap, |m| m.wrapping_add(1)), (StencilOp::DecrementWrap, |m| m.wrapping_sub(1))];
+    let halves = |f: &dyn Fn(bool) -> bool| (0..192).map(|i| f(i % 16 < 8)).collect::<Vec<_>>();
+    for (op, does) in ops {
+        for write in [255u8, 0x3C] {
+            let p = with(w, Stencil { write, ..Stencil::both(StencilFace { pass: op, ..StencilFace::NONE }) }, None)?;
+            for m in [0u8, 1, 0x5A, 254, 255] {
+                w.pass(&Pass { stencil: Load::Clear(m), ..pass(t, Some(z), BLACK, vec![one(p, left, 0x5A)]) })?;
+                let new = m & !write | does(m) & write;
+                s.is(&format!("{op:?} of {m} with {write:#x}"), there(w, new)? == halves(&|l| l || m == new), true);
+            }
+        }
+    }
+    let compares: [(Compare, fn(u8, u8) -> bool); 8] = [(Compare::Never, |_, _| false), (Compare::Less, |a, b| a < b), (Compare::Equal, |a, b| a == b), (Compare::LessEqual, |a, b| a <= b),
+        (Compare::Greater, |a, b| a > b), (Compare::NotEqual, |a, b| a != b), (Compare::GreaterEqual, |a, b| a >= b), (Compare::Always, |_, _| true)];
+    for (compare, yes) in compares {
+        // (Only the lower half of a mark counts here. What is not drawn is marked, too.)
+        let p = with(w, Stencil { read: 15, ..Stencil::both(StencilFace { compare, fail: StencilOp::Zero, ..StencilFace::NONE }) }, None)?;
+        for m in [0x12u8, 0x13, 0x74] {
+            w.pass(&Pass { stencil: Load::Clear(m), ..pass(t, Some(z), BLACK, vec![one(p, left, 0x53)]) })?;
+            let drawn = yes(3, m & 15);
+            s.is(&format!("{compare:?} with {m:#x}"), pixels(w, t, SIZE)?.chunks(4).map(|p| p[1] == 255).collect::<Vec<_>>() == halves(&|l| l && drawn), true);
+            s.is(&format!("{compare:?} with {m:#x}, after it"), there(w, 0)? == halves(&|l| l && !drawn), true);
+        }
+    }
+    // By side, by depth, and only in the area; and for the pass after it.
+    let (front, back) = (StencilFace { depth_fail: StencilOp::Invert, pass: StencilOp::IncrementWrap, ..StencilFace::NONE }, StencilFace { depth_fail: StencilOp::Zero, ..StencilFace::NONE });
+    let depth = Some(Depth { compare: Compare::Less, write: true });
+    let sides = pipeline(w, "plain.frag.o", Drawing { front: Front::Clockwise, stencil: Some(Stencil { front, back, read: 255, write: 255 }), ..drawing(depth, Format::Rgba8, ColorSpace::Encoded) })?;
+    let mut turned = one(sides, left, 0);
+    (turned.viewport.y, turned.viewport.height) = (12.0, -12.0);
+    let first = pass(t, Some(z), BLACK, vec![one(sides, near, 0), one(sides, all, 0), turned]);
+    w.pass(&Pass { stencil: Load::Clear(8), ..first.clone() })?;
+    let show = |w: &mut Worker<H>, m| there(w, m).map(|v| [(1, 1), (14, 1), (1, 10), (14, 10)].map(|(x, y)| v[y * 16 + x]));
+    // The blue one passes (9), and the white one behind it does not, but passes below (9). The green one, on the left, shows its other side and
+    // is behind the blue and not before the white.
+    let sides_of = [246, 9, 0].map(|m| show(w, m));
+    s.is("by side and depth", sides_of, [Ok([false, true, false, false]), Ok([false, false, false, true]), Ok([true, false, true, false])]);
+    let plain = pipeline(w, "plain.frag.o", drawing(depth, Format::Rgba8, ColorSpace::Encoded))?;
+    let over = pipeline(w, "plain.frag.o", drawing(None, Format::Rgba8, ColorSpace::Encoded))?;
+    w.pass(&Pass { area: part(0, 0, 4, 12), stencil: Load::Clear(3), ..pass(t, Some(z), Load::Keep, vec![one(plain, near, 0), one(over, all, 9)]) })?;
+    s.is("pipelines that leave them", [there(w, 3)?.iter().filter(|m| **m).count(), there(w, 9)?.iter().filter(|m| **m).count()], [48, 48]);
+    let no = w.image(SIZE.0, SIZE.1, Holds::Depth)?;
+    s.is("no marks", w.pass(&pass(t, Some(no), BLACK, vec![one(equal, all, 0)])), Err(Error::Target));
+    s.is("no depths and no marks", w.pass(&pass(t, None, BLACK, vec![one(equal, all, 0)])), Err(Error::Target));
+    s.is("marks to clear that are not there", w.pass(&Pass { stencil: Load::Clear(0), ..pass(t, Some(no), BLACK, vec![]) }), Err(Error::Target));
     Ok(())
 }
 

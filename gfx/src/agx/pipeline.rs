@@ -250,6 +250,35 @@ pub enum Compare { Never, Less, Equal, LessEqual, Greater, NotEqual, GreaterEqua
 /// A pixel is drawn if its depth compares so with what is there, and leaves its own if `write`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Depth { pub compare: Compare, pub write: bool }
+/// What happens to a pixel's mark.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StencilOp { #[default] Keep, Zero,
+    /// It becomes the draw's own.
+    Replace,
+    /// One more, or one less, until there is no more.
+    IncrementClamp, DecrementClamp,
+    /// Every bit of it the other way.
+    Invert,
+    /// One more, or one less: after 255 comes 0.
+    IncrementWrap, DecrementWrap }
+/// What a triangle does with marks. A pixel is drawn if the draw's mark compares so with the one that is there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StencilFace { pub compare: Compare,
+    /// If it does not; if it does, and the depth does not; and if both do.
+    pub fail: StencilOp, pub depth_fail: StencilOp, pub pass: StencilOp }
+impl StencilFace {
+    /// Drawn everywhere, and no mark changes.
+    pub const NONE: Self = Self { compare: Compare::Always, fail: StencilOp::Keep, depth_fail: StencilOp::Keep, pass: StencilOp::Keep };
+}
+/// A mark for every pixel, a number of 8 bits beside its depth, says where is drawn. `front` and `back`: for triangles that show that side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stencil { pub front: StencilFace, pub back: StencilFace,
+    /// The bits that are compared, and those that change.
+    pub read: u8, pub write: u8 }
+impl Stencil {
+    /// The same for both sides, and with all bits.
+    pub fn both(how: StencilFace) -> Self { Self { front: how, back: how, read: 255, write: 255 } }
+}
 /// How a colour goes over what is there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ColorBlend {
@@ -265,7 +294,7 @@ pub enum ColorBlend {
 /// The fixed part of drawing.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Drawing {
-    pub buffers: Vec<VertexBuffer>, pub topology: Topology, pub cull: Cull, pub front: Front, pub depth: Option<Depth>, pub blend: ColorBlend,
+    pub buffers: Vec<VertexBuffer>, pub topology: Topology, pub cull: Cull, pub front: Front, pub depth: Option<Depth>, pub stencil: Option<Stencil>, pub blend: ColorBlend,
     /// [`ColorSpace::Srgb`]: the fragment shader gives light, which is mixed as light and encoded as the image has it.
     /// `Encoded`: it gives the image's numbers.
     pub space: ColorSpace,
@@ -274,7 +303,7 @@ pub struct Drawing {
 impl Drawing {
     /// Triangles that replace what is there, without vertex buffers and depth.
     pub fn new(format: Format) -> Self {
-        Self { buffers: Vec::new(), topology: Topology::Triangles, cull: Cull::None, front: Front::CounterClockwise, depth: None, blend: ColorBlend::Replace, space: ColorSpace::Encoded, format }
+        Self { buffers: Vec::new(), topology: Topology::Triangles, cull: Cull::None, front: Front::CounterClockwise, depth: None, stencil: None, blend: ColorBlend::Replace, space: ColorSpace::Encoded, format }
     }
 }
 
@@ -365,10 +394,12 @@ pub struct Draw {
     /// Of the indices if there are any, else of the vertices.
     pub range: core::ops::Range<u32>, pub copies: core::ops::Range<u32>, pub base_vertex: i32,
     pub viewport: Viewport, pub scissor: Option<Area>,
+    /// The draw's own mark, for a pipeline with a [`Stencil`].
+    pub mark: u8,
 }
 impl Draw {
     pub fn new(pipeline: Arc<RenderPipeline>, viewport: Viewport, vertices: core::ops::Range<u32>) -> Self {
-        Self { pipeline, groups: Vec::new(), push: Vec::new(), vertex_buffers: Vec::new(), indices: None, range: vertices, copies: 0..1, base_vertex: 0, viewport, scissor: None }
+        Self { pipeline, groups: Vec::new(), push: Vec::new(), vertex_buffers: Vec::new(), indices: None, range: vertices, copies: 0..1, base_vertex: 0, viewport, scissor: None, mark: 0 }
     }
 }
 
@@ -376,12 +407,12 @@ impl Draw {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Load<T> { Keep, Clear(T) }
 
-/// Draws on one image, inside `area`. `color`: what a clear leaves, given as the pipeline's shaders give colours, in `space`.
+/// Draws on one image, inside `area`. `stencil`: the marks at first. `color`: what a clear leaves, given as the pipeline's shaders give colours, in `space`.
 #[derive(Clone)]
-pub struct Pass { pub area: Area, pub color: Load<[f32; 4]>, pub space: ColorSpace, pub depth: Load<f32>, pub draws: Vec<Draw> }
+pub struct Pass { pub area: Area, pub color: Load<[f32; 4]>, pub space: ColorSpace, pub depth: Load<f32>, pub stencil: Load<u8>, pub draws: Vec<Draw> }
 
-/// How near each pixel is, from 0 to 1.
-pub struct DepthImage { width: u32, height: u32, values: Vec<f32> }
+/// How near each pixel is, from 0 to 1, and its mark if there are such.
+pub struct DepthImage { width: u32, height: u32, values: Vec<f32>, marks: Option<Vec<u8>> }
 impl DepthImage {
     /// All as far as can be.
     pub fn new(width: u32, height: u32) -> Result<Self, Error> {
@@ -390,9 +421,19 @@ impl DepthImage {
         let mut values = Vec::new();
         values.try_reserve_exact(n).map_err(|_| Error::Allocation)?;
         values.resize(n, 1.0);
-        Ok(Self { width, height, values })
+        Ok(Self { width, height, values, marks: None })
+    }
+    /// The same with marks, all 0, for pipelines with a [`Stencil`].
+    pub fn with_marks(width: u32, height: u32) -> Result<Self, Error> {
+        let mut all = Self::new(width, height)?;
+        let mut marks = Vec::new();
+        marks.try_reserve_exact(all.values.len()).map_err(|_| Error::Allocation)?;
+        marks.resize(all.values.len(), 0);
+        all.marks = Some(marks);
+        Ok(all)
     }
     pub fn values(&self) -> &[f32] { &self.values }
+    pub fn marks(&self) -> Option<&[u8]> { self.marks.as_deref() }
 }
 
 /// A compute pipeline run for `count` workgroups in each direction.
@@ -420,11 +461,12 @@ impl SoftwareQueue {
         super::inside(pass.area, desc).map_err(refused)?;
         if depth.as_ref().is_some_and(|d| (d.width, d.height) != (desc.width, desc.height)) { return Err(RunError::Target { draw: 0 }); }
         if pass.draws.len() > MAX_DRAWS { return Err(RunError::Range { draw: MAX_DRAWS }); }
-        if !matches!(pass.depth, Load::Keep) && depth.is_none() { return Err(RunError::Target { draw: 0 }); }
+        let marks = depth.as_ref().is_some_and(|d| d.marks.is_some());
+        if pass.depth != Load::Keep && depth.is_none() || pass.stencil != Load::Keep && !marks { return Err(RunError::Target { draw: 0 }); }
         if let Load::Clear(z) = pass.depth { if !(0.0..=1.0).contains(&z) { return Err(RunError::Range { draw: 0 }); } }
         for (n, d) in pass.draws.iter().enumerate() {
             check_groups(&d.pipeline.layout, &d.groups, &d.push, n)?;
-            if d.pipeline.how.format != desc.format || d.pipeline.how.depth.is_some() && depth.is_none() { return Err(RunError::Target { draw: n }); }
+            if d.pipeline.how.format != desc.format || d.pipeline.how.depth.is_some() && depth.is_none() || d.pipeline.how.stencil.is_some() && !marks { return Err(RunError::Target { draw: n }); }
             if !d.viewport.valid() || d.vertex_buffers.len() != d.pipeline.how.buffers.len() { return Err(RunError::Range { draw: n }); }
             if d.range.start > d.range.end || d.copies.start > d.copies.end || d.range.len() as u64 * d.copies.len().max(1) as u64 > u64::from(MAX_VERTICES) { return Err(RunError::Range { draw: n }); }
         }
@@ -433,11 +475,14 @@ impl SoftwareQueue {
         let mut canvas = draw::Canvas::new(pass, images, target, depth.as_deref())?;
         let mut left = self.steps_left();
         for (n, d) in pass.draws.iter().enumerate() { canvas.draw(d, n, &mut world, images, buffers, &mut left)?; }
-        let (pixels, depths) = canvas.done();
+        let (pixels, depths, marks) = canvas.done();
         self.run(|| {
             world.keep(images, buffers);
             if let Ok((_, to)) = images.color_attachment_mut(target) { to.copy_from_slice(&pixels); }
-            if let (Some(d), Some(new)) = (depth, depths) { d.values = new; }
+            if let Some(d) = depth {
+                if let Some(new) = depths { d.values = new; }
+                if marks.is_some() { d.marks = marks; }
+            }
         }).map_err(refused)
     }
 

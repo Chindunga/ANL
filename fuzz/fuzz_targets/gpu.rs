@@ -35,6 +35,8 @@ fn drawing(f: &mut From) -> Drawing {
     Drawing {
         buffers: vec![corner], topology: if f.byte() < 128 { Topology::Triangles } else { Topology::Strip }, cull: [Cull::None, Cull::Front, Cull::Back][f.byte() as usize % 3], front: Front::Clockwise,
         depth: (f.byte() > 128).then_some(Depth { compare: [Compare::Less, Compare::Always, Compare::GreaterEqual][f.byte() as usize % 3], write: true }),
+        stencil: (f.byte() > 160).then(|| Stencil { read: f.byte(), write: f.byte(), ..Stencil::both(StencilFace { compare: [Compare::Less, Compare::Always, Compare::NotEqual][f.byte() as usize % 3],
+            fail: [StencilOp::Zero, StencilOp::Replace, StencilOp::DecrementClamp][f.byte() as usize % 3], depth_fail: StencilOp::Invert, pass: [StencilOp::IncrementWrap, StencilOp::IncrementClamp, StencilOp::DecrementWrap][f.byte() as usize % 3] }) }),
         blend: [ColorBlend::Replace, ColorBlend::Over, ColorBlend::Add][f.byte() as usize % 3], space, format: if f.byte() < 200 { Format::Rgba8 } else { Format::Bgra8 },
     }
 }
@@ -57,7 +59,7 @@ fn asked(mut f: From) {
         let mut more = Vec::new();
         match q.op {
             ipc::BUFFER => q.b = 1 + q.b % 5,
-            ipc::IMAGE => q.c = 1 + q.c % 4,
+            ipc::IMAGE => q.c = 1 + q.c % 5,
             ipc::UPLOAD | ipc::DOWNLOAD => { (q.b, q.c) = (q.b % 64 | (q.b >> 6) << 16, q.c % 64 | (q.c >> 6) << 16); m.0[0] = f.byte(); }
             ipc::WRITE => for i in 0..8 { m.0[i] = f.byte(); },
             ipc::COMPUTE => {
@@ -97,12 +99,12 @@ fn asked(mut f: From) {
                 let of = |b: u8| given.iter().rev().nth(b as usize % 16).copied().unwrap_or(b.into());
                 let draw = |f: &mut From| compute::Draw {
                     pipeline: of(f.byte()), group: Some(f.byte()).filter(|b| *b < 160).map(of), push: vec![f.byte(); [4, 16, 8, 0][f.byte() as usize % 4]], vertices: vec![(of(f.byte()), u32::from(f.byte()) & !3)],
-                    indices: Some(f.byte()).filter(|b| *b < 60).map(|b| (of(b), 0, IndexFormat::U16)), range: 0..f.byte().into(), copies: 0..1 + u32::from(f.byte() > 250), base_vertex: 0, viewport: viewport(f), scissor: None,
+                    indices: Some(f.byte()).filter(|b| *b < 60).map(|b| (of(b), 0, IndexFormat::U16)), range: 0..f.byte().into(), copies: 0..1 + u32::from(f.byte() > 250), base_vertex: 0, viewport: viewport(f), scissor: None, mark: f.byte(),
                 };
                 let (target, depth_image) = (of(f.byte()), Some(f.byte()).filter(|b| *b > 100).map(of));
                 let area = Area::new(0, 0, 1 + f.byte() as usize % 32, 1 + f.byte() as usize % 32).unwrap();
                 let draws = (0..f.byte() % 4).map(|_| draw(&mut f)).collect();
-                let mut b = wire::pass(&compute::Pass { target, depth_image, area, color: Load::Clear([0.5; 4]), space: ColorSpace::Encoded, depth: if depth_image.is_some() { Load::Clear(1.0) } else { Load::Keep }, draws });
+                let mut b = wire::pass(&compute::Pass { target, depth_image, area, color: Load::Clear([0.5; 4]), space: ColorSpace::Encoded, depth: if depth_image.is_some() { Load::Clear(1.0) } else { Load::Keep }, stencil: if depth_image.is_some() && f.byte() > 128 { Load::Clear(3) } else { Load::Keep }, draws });
                 if f.byte() % 4 == 0 { let at = f.word() as usize % b.len(); b[at] = f.byte(); }
                 m.0[..b.len()].copy_from_slice(&b);
                 q.a = b.len() as u32;
@@ -161,14 +163,15 @@ fn answered(mut f: From) {
             5 => if let Some(g) = groups.get(i % groups.len().max(1)) { q.run(*g, &vec![1; b as usize * 2], [a.into(), 1, 1]); },
             6 => if let Some(x) = buffers.get(i % buffers.len().max(1)) { q.drop_buffer(*x); },
             7 => if let Some(x) = groups.get(i % groups.len().max(1)) { q.drop_group(*x); },
-            8 => images.push(if a > 200 { q.depth_image(b.into(), 9) } else { q.image(a.into(), b.into(), Format::Bgra8) }),
+            8 => images.push(if a > 230 { q.depth_stencil_image(b.into(), 9) } else if a > 200 { q.depth_image(b.into(), 9) } else { q.image(a.into(), b.into(), Format::Bgra8) }),
             9 => if let Some(to) = images.get(i % images.len().max(1)) { let (w, h) = (1 + b as usize % 7 * 100, 1 + i); q.upload(*to, Area::new(0, 3, w, h).unwrap(), vec![op; if b == 255 { 3 } else { w * h * 4 }]); },
             10 => if let Some(of) = images.get(i % images.len().max(1)) { let (w, h) = (if b == 255 { 70_000 } else { 1 + b as usize % 7 * 100 }, 1 + i); reads.push((q.download(*of, Area::new(1, 0, w, h).unwrap()), w * h * 4)); },
             11 => pipelines.push(q.render((&vec![op; i * 8], "main"), (&vec![op; if a > 250 { PART } else { b as usize }], "main"), drawing(&mut From(&[a, b, op, a, b])))),
             12 => if let (Some(p), Some(x)) = (pipelines.get(i % pipelines.len().max(1)), images.get(b as usize % images.len().max(1))) { groups.push(q.group(*p, &[(0, 0, Bound::Image(*x)), (0, 1, Bound::Texture(*x, ColorSpace::Srgb))])); },
             13 => if let (Some(p), Some(x)) = (pipelines.get(i % pipelines.len().max(1)), images.get(b as usize % images.len().max(1))) {
                 let d = Draw { group: groups.last().copied(), vertices: buffers.iter().map(|b| (*b, 0)).collect(), push: vec![op; i], ..Draw::new(*p, Viewport::whole(9, 9), 0..3) };
-                q.pass(Pass { target: *x, depth_image: images.first().copied().filter(|_| b > 128), area: Area::new(0, 0, 9, 9).unwrap(), color: Load::Keep, space: ColorSpace::Encoded, depth: Load::Keep, draws: vec![d; if a > 253 { 9000 } else { a as usize % 5 }] });
+                let draws = vec![d; if a > 253 { 9000 } else { a as usize % 5 }];
+                q.pass(Pass { depth_image: images.first().copied().filter(|_| b > 128), stencil: if b > 200 { Load::Clear(b) } else { Load::Keep }, draws, ..Pass::new(*x, Area::new(0, 0, 9, 9).unwrap()) });
             },
             _ => for _ in 0..a % 4 { if let Some(s) = q.step() { heard(s, &mut reads, &mut lost); } },
         }

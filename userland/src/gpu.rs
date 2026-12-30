@@ -151,7 +151,7 @@ impl Gpu {
     /// Runs the pipeline of a group for so many workgroups, and returns when that is done.
     pub fn run(&mut self, g: Group, push: &[u8], count: [u32; 3]) -> Result<(), Error> { self.ask(ipc::RUN, [g.0, count[0], count[1], count[2]], push).map(|_| ()) }
 
-    /// An image of `ipc::RGBA`, `BGRA` or `DEPTH`.
+    /// An image of `ipc::RGBA`, `BGRA`, `DEPTH` or `DEPTH_MARKS`.
     pub fn image(&mut self, width: u32, height: u32, holds: u32) -> Result<Image, Error> { Ok(Image(self.ask(ipc::IMAGE, [width, height, holds, 0], &[])?.a)) }
     /// Pixels into a part of an image (`at` column and row, `size` width and height), and back: what the shared memory has room for.
     pub fn upload(&mut self, i: Image, at: (u32, u32), size: (u32, u32), data: &[u8]) -> Result<(), Error> { self.put(data)?; self.ask(ipc::UPLOAD, [i.0, at.0 | at.1 << 16, size.0 | size.1 << 16, 0], &[]).map(|_| ()) }

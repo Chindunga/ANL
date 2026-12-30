@@ -19,6 +19,7 @@ impl In<'_> {
     fn f(&mut self) -> Option<f32> { self.u().map(f32::from_bits) }
     fn area(&mut self) -> Option<Area> { Area::new(self.u()? as usize, self.u()? as usize, self.u()? as usize, self.u()? as usize).ok() }
     fn range(&mut self) -> Option<Range<u32>> { Some(self.u()?..self.u()?) }
+    fn byte(&mut self) -> Option<u8> { self.u()?.try_into().ok() }
     fn yes(&mut self) -> Option<bool> { match self.u()? { 0 => Some(false), 1 => Some(true), _ => None } }
     /// So many of something that takes `words` at least.
     fn many(&mut self, words: usize) -> Option<usize> { let n = self.u()? as usize; (n <= self.0.len() / 4 / words).then_some(n) }
@@ -36,6 +37,7 @@ const CULLS: [Cull; 3] = [Cull::None, Cull::Front, Cull::Back];
 const FRONTS: [Front; 2] = [Front::CounterClockwise, Front::Clockwise];
 const BLENDS: [ColorBlend; 4] = [ColorBlend::Replace, ColorBlend::Over, ColorBlend::Premultiplied, ColorBlend::Add];
 const COMPARES: [Compare; 8] = [Compare::Never, Compare::Less, Compare::Equal, Compare::LessEqual, Compare::Greater, Compare::NotEqual, Compare::GreaterEqual, Compare::Always];
+const OPS: [StencilOp; 8] = [StencilOp::Keep, StencilOp::Zero, StencilOp::Replace, StencilOp::IncrementClamp, StencilOp::DecrementClamp, StencilOp::Invert, StencilOp::IncrementWrap, StencilOp::DecrementWrap];
 const NUMBERS: [VertexFormat; 18] = {
     use VertexFormat::*;
     [Float(1), Float(2), Float(3), Float(4), Int(1), Int(2), Int(3), Int(4), Uint(1), Uint(2), Uint(3), Uint(4), Unorm8x4, Snorm8x4, Uint8x4, Unorm16x2, Snorm16x2, Float16x2]
@@ -53,6 +55,11 @@ pub fn drawing(d: &Drawing) -> Vec<u8> {
         o.u(b.stride); o.u(b.per_copy.into()); o.u(b.attributes.len() as u32);
         for a in &b.attributes { o.u(a.location); o.u(a.offset); o.u(NUMBERS.iter().position(|n| *n == a.format).map_or(u32::MAX, |n| n as u32)); }
     }
+    // (What there was not from the beginning comes at the end, and only if it is there.)
+    if let Some(s) = d.stencil {
+        for m in [s.front, s.back] { o.u(place(COMPARES, m.compare)); for op in [m.fail, m.depth_fail, m.pass] { o.u(place(OPS, op)); } }
+        o.u(s.read.into()); o.u(s.write.into());
+    }
     o.0
 }
 pub fn read_drawing(b: &[u8]) -> Option<Drawing> {
@@ -60,7 +67,9 @@ pub fn read_drawing(b: &[u8]) -> Option<Drawing> {
     let (format, space, topology, cull, front, blend) = (at(FORMATS, i.u()?)?, at(SPACES, i.u()?)?, at(TOPOLOGIES, i.u()?)?, at(CULLS, i.u()?)?, at(FRONTS, i.u()?)?, at(BLENDS, i.u()?)?);
     let depth = if i.yes()? { Some(Depth { compare: at(COMPARES, i.u()?)?, write: i.yes()? }) } else { None };
     let buffers = i.list(3, |i| Some(VertexBuffer { stride: i.u()?, per_copy: i.yes()?, attributes: i.list(3, |i| Some(Attribute { location: i.u()?, offset: i.u()?, format: at(NUMBERS, i.u()?)? }))? }))?;
-    i.end(Drawing { buffers, topology, cull, front, depth, blend, space, format })
+    let marking = |i: &mut In| Some(StencilFace { compare: at(COMPARES, i.u()?)?, fail: at(OPS, i.u()?)?, depth_fail: at(OPS, i.u()?)?, pass: at(OPS, i.u()?)? });
+    let stencil = if i.0.is_empty() { None } else { Some(Stencil { front: marking(&mut i)?, back: marking(&mut i)?, read: i.byte()?, write: i.byte()? }) };
+    i.end(Drawing { buffers, topology, cull, front, depth, stencil, blend, space, format })
 }
 
 pub fn pass(p: &Pass) -> Vec<u8> {
@@ -82,6 +91,10 @@ pub fn pass(p: &Pass) -> Vec<u8> {
         o.0.extend_from_slice(&d.push);
         o.0.resize(o.0.len().next_multiple_of(4), 0);
     }
+    if p.stencil != Load::Keep || p.draws.iter().any(|d| d.mark != 0) {
+        match p.stencil { Load::Keep => o.u(0), Load::Clear(m) => { o.u(1); o.u(m.into()); } }
+        for d in &p.draws { o.u(d.mark.into()); }
+    }
     o.0
 }
 /// (0 is the number of nothing.)
@@ -91,7 +104,7 @@ pub fn read_pass(b: &[u8]) -> Option<Pass> {
     let (target, depth_image, area, space) = (i.u()?, some(i.u()?), i.area()?, at(SPACES, i.u()?)?);
     let color = if i.yes()? { Load::Clear([i.f()?, i.f()?, i.f()?, i.f()?]) } else { Load::Keep };
     let depth = if i.yes()? { Load::Clear(i.f()?) } else { Load::Keep };
-    let draws = i.list(17, |i| {
+    let mut draws = i.list(17, |i| {
         let (pipeline, group) = (i.u()?, some(i.u()?));
         let viewport = Viewport { x: i.f()?, y: i.f()?, width: i.f()?, height: i.f()?, near: i.f()?, far: i.f()? };
         let scissor = if i.yes()? { Some(i.area()?) } else { None };
@@ -101,9 +114,14 @@ pub fn read_pass(b: &[u8]) -> Option<Pass> {
         let n = i.u()? as usize;
         let (push, rest) = i.0.split_at_checked(n.checked_next_multiple_of(4)?)?;
         i.0 = rest;
-        Some(Draw { pipeline, group, push: push[..n].into(), vertices, indices, range, copies, base_vertex, viewport, scissor })
+        Some(Draw { pipeline, group, push: push[..n].into(), vertices, indices, range, copies, base_vertex, viewport, scissor, mark: 0 })
     })?;
-    i.end(Pass { target, depth_image, area, color, space, depth, draws })
+    let mut stencil = Load::Keep;
+    if !i.0.is_empty() {
+        if i.yes()? { stencil = Load::Clear(i.byte()?); }
+        for d in &mut draws { d.mark = i.byte()?; }
+    }
+    i.end(Pass { target, depth_image, area, color, space, depth, stencil, draws })
 }
 
 /// Bytes of one thing of a group.

@@ -55,7 +55,7 @@ fn done<H: Host>(w: &mut Worker<H>, q: &Ask, more: &[u8], m: &mut impl Shared) -
             w.group(q.a, &with).map(id)
         }
         ipc::RUN => w.run(q.a, more, [q.b, q.c, q.d]).map(|()| (0, 0)),
-        ipc::IMAGE => w.image(q.a, q.b, match q.c { ipc::RGBA => Holds::Color(Format::Rgba8), ipc::BGRA => Holds::Color(Format::Bgra8), ipc::DEPTH => Holds::Depth, _ => return Err(Error::Unknown) }).map(id),
+        ipc::IMAGE => w.image(q.a, q.b, match q.c { ipc::RGBA => Holds::Color(Format::Rgba8), ipc::BGRA => Holds::Color(Format::Bgra8), ipc::DEPTH => Holds::Depth, ipc::DEPTH_MARKS => Holds::DepthStencil, _ => return Err(Error::Unknown) }).map(id),
         ipc::UPLOAD => { let (part, n) = part(q)?; let d = taken(m, n)?; w.upload(q.a, part, &d).map(|()| (0, 0)) }
         ipc::DOWNLOAD => { let (part, n) = part(q)?; let mut d = alloc::vec![0; n as usize]; w.download(q.a, part, &mut d)?; m.give(&d); Ok((0, 0)) }
         ipc::RENDER => {

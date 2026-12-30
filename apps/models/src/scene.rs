@@ -30,7 +30,7 @@ pub struct Scene {
 impl Scene {
     pub fn new(gpu: &mut Gpu) -> Scene {
         let corner = VertexBuffer { stride: 16, per_copy: false, attributes: Vec::from([Attribute { location: 0, offset: 0, format: VertexFormat::Float(3) }, Attribute { location: 1, offset: 12, format: VertexFormat::Snorm8x4 }]) };
-        let flat = Drawing { buffers: Vec::new(), topology: Topology::Triangles, cull: Cull::None, front: Front::CounterClockwise, depth: None, blend: ColorBlend::Replace, space: ColorSpace::Srgb, format: Format::Bgra8 };
+        let flat = Drawing { space: ColorSpace::Srgb, ..Drawing::new(Format::Bgra8) };
         let solid = Drawing { buffers: Vec::from([corner]), depth: Some(Depth { compare: Compare::Less, write: true }), ..flat.clone() };
         Scene {
             model: gpu.render((MODEL[0], "main"), (MODEL[1], "main"), solid),
@@ -75,11 +75,11 @@ impl Scene {
         let behind = Draw { push: floats(&[r, g, b, c.middle, x, y, z, 1.0]), ..Draw::new(self.behind, place, 0..3) };
         let [r, g, b] = light(c.model);
         let model = Draw { push: v.constants(size, [r, g, b, 1.0]).into(), vertices: Vec::from([(corners, 0)]), ..Draw::new(self.model, place, 0..count) };
-        gpu.pass(Pass { target: color, depth_image: Some(depth), area: area(size)?, color: Load::Clear([0.0; 4]), space: ColorSpace::Srgb, depth: Load::Clear(1.0), draws: Vec::from([behind, model]) });
+        gpu.pass(Pass { depth_image: Some(depth), color: Load::Clear([0.0; 4]), space: ColorSpace::Srgb, depth: Load::Clear(1.0), draws: Vec::from([behind, model]), ..Pass::new(color, area(size)?) });
         let (from, size) = match (d, small) {
             (Detail::Smooth, Some((small, group))) => {
                 let mix = Draw { group: Some(group), ..Draw::new(self.smooth, Viewport::whole(self.finest.0, self.finest.1), 0..3) };
-                gpu.pass(Pass { target: small, depth_image: None, area: area(self.finest)?, color: Load::Keep, space: ColorSpace::Srgb, depth: Load::Keep, draws: Vec::from([mix]) });
+                gpu.pass(Pass { space: ColorSpace::Srgb, draws: Vec::from([mix]), ..Pass::new(small, area(self.finest)?) });
                 (small, self.finest)
             }
             _ => (color, size),

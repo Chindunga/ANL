@@ -18,11 +18,11 @@ pub struct Draw {
     pub indices: Option<(u32, u32, IndexFormat)>,
     /// Of the indices if there are any, else of the vertices.
     pub range: Range<u32>, pub copies: Range<u32>, pub base_vertex: i32,
-    pub viewport: Viewport, pub scissor: Option<Area>,
+    pub viewport: Viewport, pub scissor: Option<Area>, pub mark: u8,
 }
 /// Draws on an image, inside `area`. (See [`pipeline::Pass`].)
 #[derive(Clone, Debug, PartialEq)]
-pub struct Pass { pub target: u32, pub depth_image: Option<u32>, pub area: Area, pub color: Load<[f32; 4]>, pub space: ColorSpace, pub depth: Load<f32>, pub draws: Vec<Draw> }
+pub struct Pass { pub target: u32, pub depth_image: Option<u32>, pub area: Area, pub color: Load<[f32; 4]>, pub space: ColorSpace, pub depth: Load<f32>, pub stencil: Load<u8>, pub draws: Vec<Draw> }
 
 /// An image of the processor's.
 pub(super) struct Seen { pixels: Pixels, size: (u32, u32), holds: Holds }
@@ -46,7 +46,7 @@ impl Processor {
             match self.seen.swap_remove(i).pixels { Pixels::Color(h) => { let _ = self.images.destroy(h); } Pixels::Depth(n) => { self.depths.remove(&n); } }
         }
     }
-    pub(super) fn image_bytes(&self) -> u64 { self.seen.iter().map(|s| u64::from(s.size.0) * u64::from(s.size.1) * 4).sum() }
+    pub(super) fn image_bytes(&self) -> u64 { self.seen.iter().map(|s| u64::from(s.size.0) * u64::from(s.size.1) * s.holds.pixel()).sum() }
     fn image(&mut self, width: u32, height: u32, holds: Holds) -> Result<Arc<Seen>, Error> {
         let pixels = match holds {
             Holds::Color(f) => {
@@ -54,9 +54,10 @@ impl Processor {
                 let _ = self.images.barrier(h, ImageBarrier { before: ImageState::Undefined, after: ImageState::TransferDst });
                 Pixels::Color(h)
             }
-            Holds::Depth => {
+            Holds::Depth | Holds::DepthStencil => {
                 self.last_depth = self.last_depth.checked_add(1).ok_or(Error::Limit)?;
-                self.depths.insert(self.last_depth, pipeline::DepthImage::new(width, height).map_err(|_| Error::Limit)?);
+                let new = if holds == Holds::Depth { pipeline::DepthImage::new(width, height) } else { pipeline::DepthImage::with_marks(width, height) };
+                self.depths.insert(self.last_depth, new.map_err(|_| Error::Limit)?);
                 Pixels::Depth(self.last_depth)
             }
         };
@@ -88,7 +89,7 @@ impl<H: Host> Worker<H> {
     pub fn image(&mut self, width: u32, height: u32, holds: Holds) -> Result<u32, Error> {
         self.room()?;
         if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE { return Err(Error::Limit); }
-        let bytes = u64::from(width) * u64::from(height) * 4;
+        let bytes = u64::from(width) * u64::from(height) * holds.pixel();
         let i = match &mut self.place {
             Place::Device(d) => {
                 d.sweep();
@@ -233,9 +234,9 @@ impl<H: Host> Worker<H> {
             let mut vertices = Vec::new();
             for v in &d.vertices { vertices.push((buffer(v.0)?, u64::from(v.1))); }
             let indices = match d.indices { None => None, Some((b, at, f)) => Some((buffer(b)?, u64::from(at), f)) };
-            draws.push(device::Draw { pipeline, group, push: &d.push, vertices, indices, range: d.range.clone(), copies: d.copies.clone(), base_vertex: d.base_vertex, viewport: d.viewport, scissor: d.scissor });
+            draws.push(device::Draw { pipeline, group, push: &d.push, vertices, indices, range: d.range.clone(), copies: d.copies.clone(), base_vertex: d.base_vertex, viewport: d.viewport, scissor: d.scissor, mark: d.mark });
         }
-        Ok(device.pass(&device::Pass { area: pass.area, color: pass.color, space: pass.space, depth: pass.depth, draws }, target, depth)?)
+        Ok(device.pass(&device::Pass { area: pass.area, color: pass.color, space: pass.space, depth: pass.depth, stencil: pass.stencil, draws }, target, depth)?)
     }
     fn pass_here(&mut self, pass: &Pass, target: &Arc<Seen>, depth: Option<&Arc<Seen>>) -> Result<(), Error> {
         let Place::Processor(p) = &mut self.place else { return Err(Error::Unknown) };
@@ -259,11 +260,11 @@ impl<H: Host> Worker<H> {
             let mut vertex_buffers = Vec::new();
             for v in &d.vertices { vertex_buffers.push((buffer(v.0, Use::Vertex)?, v.1 as usize)); }
             let indices = match d.indices { None => None, Some((b, at, f)) => Some((buffer(b, Use::Index)?, at as usize, f)) };
-            draws.push(pipeline::Draw { pipeline: pipeline.clone(), groups, push: d.push.clone(), vertex_buffers, indices, range: d.range.clone(), copies: d.copies.clone(), base_vertex: d.base_vertex, viewport: d.viewport, scissor: d.scissor });
+            draws.push(pipeline::Draw { pipeline: pipeline.clone(), groups, push: d.push.clone(), vertex_buffers, indices, range: d.range.clone(), copies: d.copies.clone(), base_vertex: d.base_vertex, viewport: d.viewport, scissor: d.scissor, mark: d.mark });
         }
         p.arrange(&needs)?;
         p.queue.limit_steps(self.steps);
-        let pass = pipeline::Pass { area: pass.area, color: pass.color, space: pass.space, depth: pass.depth, draws };
+        let pass = pipeline::Pass { area: pass.area, color: pass.color, space: pass.space, depth: pass.depth, stencil: pass.stencil, draws };
         let deep = match deep { None => None, Some(n) => Some(p.depths.get_mut(&n).ok_or(Error::Unknown)?) };
         p.queue.submit_shaded_pass(&pass, &mut p.images, &mut p.buffers, to, deep).map(|_| ()).map_err(run_error)
     }

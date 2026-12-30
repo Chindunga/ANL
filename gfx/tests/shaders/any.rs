@@ -61,7 +61,7 @@ pub fn run(bytes: &[u8], vertex: &Arc<Shader>, fragment: &Arc<Shader>) -> Done {
     (d.groups, d.push, d.vertex_buffers) = (groups, push, vec![(v, 0)]);
     let target = images.create(ImageDesc::new(8, 6, Format::Rgba8)).unwrap();
     images.barrier(target, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
-    let pass = Pass { area: Area::new(0, 0, 8, 6).unwrap(), color: Load::Clear([0.0; 4]), space: ColorSpace::Encoded, depth: Load::Keep, draws: vec![d] };
+    let pass = Pass { area: Area::new(0, 0, 8, 6).unwrap(), color: Load::Clear([0.0; 4]), space: ColorSpace::Encoded, depth: Load::Keep, stencil: Load::Keep, draws: vec![d] };
     let _ = queue.submit_shaded_pass(&pass, &mut images, &mut buffers, target, None);
     Done::Ran
 }

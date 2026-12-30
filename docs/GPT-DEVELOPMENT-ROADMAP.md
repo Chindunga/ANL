@@ -64,7 +64,7 @@ The Linux Vulkan reference now compiles and validates vertex, fragment and
 compute shaders. A compute-generated texture is sampled by an indexed quad.
 See [AGX.md](AGX.md) for the supported subset and native deployment limits.
 
-- [ ] (Done on the software backend but for stencil, see AGX.md, "Pipelines, groups and passes".) Define immutable pipeline layouts, bind groups/descriptors, shader stages,
+- [x] (Done 2026-12-30, on the processor and on a Vulkan device, see AGX.md, "Pipelines, groups and passes".) Define immutable pipeline layouts, bind groups/descriptors, shader stages,
   push constants, vertex input, rasterization, depth/stencil and blend state.
 - [ ] Integrate pinned Slang compiler in host build tools, emitting SPIR-V;
   verify license, reproducibility, diagnostics and cache keys.
@@ -142,7 +142,7 @@ synchronization and isolation tests.
   window controls and Finder/Explorer fusion for Files; Android-inspired
   expressive icon motion; original visual assets only. Preserve Aurora identity.
   (Done in Files: folders as cards or in a list, sorted by any column, dates,
-  a quick look with the space bar. Open: small pictures of pictures.)
+  everything as cards with small pictures, a quick look with the space bar.)
 - [ ] Verify screenshots at multiple sizes, light/dark/high contrast, input
   hit-testing, window resize, multi-display, damage/full redraw equivalence
   and accessibility. Test keyboard navigation and screen reader integration.

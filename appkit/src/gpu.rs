@@ -10,7 +10,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::vec::Vec;
 use gfx::agx::compute::{self, serve::ipc::{self, Answer, Ask}, wire};
-pub use gfx::agx::pipeline::{Attribute, ColorBlend, Compare, Cull, Depth, Drawing, Front, IndexFormat, Load, Sampler, Topology, VertexBuffer, VertexFormat, Viewport, Wrap};
+pub use gfx::agx::pipeline::{Attribute, ColorBlend, Compare, Cull, Depth, Drawing, Front, IndexFormat, Load, Sampler, Stencil, StencilFace, StencilOp, Topology, VertexBuffer, VertexFormat, Viewport, Wrap};
 pub use gfx::agx::{render::{Area, ColorSpace, Filter}, Format};
 use core::ops::Range;
 
@@ -77,22 +77,32 @@ pub struct Draw {
     pub viewport: Viewport,
     /// Nothing is drawn outside of it.
     pub scissor: Option<Area>,
+    /// The draw's own mark, for a pipeline with a [`Stencil`].
+    pub mark: u8,
 }
 impl Draw {
     pub fn new(pipeline: Pipeline, viewport: Viewport, range: Range<u32>) -> Self {
-        Draw { pipeline, group: None, push: Vec::new(), vertices: Vec::new(), indices: None, range, copies: 0..1, base_vertex: 0, viewport, scissor: None }
+        Draw { pipeline, group: None, push: Vec::new(), vertices: Vec::new(), indices: None, range, copies: 0..1, base_vertex: 0, viewport, scissor: None, mark: 0 }
     }
 }
 /// Draws on an image, inside `area`, one after the other: all of them, or nothing if one is refused.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pass {
     pub target: Image,
-    /// Of the same size. Pipelines with a [`Depth`] need one.
+    /// Of the same size. Pipelines with a [`Depth`] need one, and those with a [`Stencil`] one with marks.
     pub depth_image: Option<Image>,
     pub area: Area,
     /// What the area is before the first draw. A colour to clear it to is light where `space` says so.
     pub color: Load<[f32; 4]>, pub space: ColorSpace, pub depth: Load<f32>,
+    /// The marks at first. Only for a depth image that has them.
+    pub stencil: Load<u8>,
     pub draws: Vec<Draw>,
+}
+impl Pass {
+    /// Nothing yet, on what there is of the image. To write only what is different: `Pass { draws, ..Pass::new(image, area) }`.
+    pub fn new(target: Image, area: Area) -> Self {
+        Pass { target, depth_image: None, area, color: Load::Keep, space: ColorSpace::Encoded, depth: Load::Keep, stencil: Load::Keep, draws: Vec::new() }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +227,8 @@ impl<W: Wire> Queue<W> {
     pub fn image(&mut self, width: u32, height: u32, format: Format) -> Image { self.any_image(width, height, match format { Format::Rgba8 => ipc::RGBA, Format::Bgra8 => ipc::BGRA }) }
     /// An image for how near things are, from 0 to 1: as far as can be (1.25).
     pub fn depth_image(&mut self, width: u32, height: u32) -> Image { self.any_image(width, height, ipc::DEPTH) }
+    /// The same with a mark for each pixel, a number from 0 to 255 that says where is drawn (see [`Stencil`]): 0 (1.25). It takes twice the memory.
+    pub fn depth_stencil_image(&mut self, width: u32, height: u32) -> Image { self.any_image(width, height, ipc::DEPTH_MARKS) }
     fn any_image(&mut self, width: u32, height: u32, holds: u32) -> Image { let new = self.name(); self.add(Job::Image { new, size: (width, height), holds }); Image(new) }
     /// Puts pixels into a part of an image of colours, row after row, 4 bytes each in the order of its format (1.25).
     pub fn upload(&mut self, to: Image, area: Area, data: Vec<u8>) {
@@ -407,7 +419,7 @@ fn known(p: &Pass, there: impl Fn(u32) -> Option<u32>) -> Option<compute::Pass> 
     let maybe = |n: Option<u32>| match n { None => Some(None), Some(n) => there(n).map(Some) };
     let draws = p.draws.iter().map(|d| Some(compute::Draw {
         pipeline: there(d.pipeline.0)?, group: maybe(d.group.map(|g| g.0))?, push: d.push.clone(), vertices: d.vertices.iter().map(|v| Some((there(v.0.0)?, v.1))).collect::<Option<_>>()?,
-        indices: match d.indices { None => None, Some((b, at, f)) => Some((there(b.0)?, at, f)) }, range: d.range.clone(), copies: d.copies.clone(), base_vertex: d.base_vertex, viewport: d.viewport, scissor: d.scissor,
+        indices: match d.indices { None => None, Some((b, at, f)) => Some((there(b.0)?, at, f)) }, range: d.range.clone(), copies: d.copies.clone(), base_vertex: d.base_vertex, viewport: d.viewport, scissor: d.scissor, mark: d.mark,
     })).collect::<Option<_>>()?;
-    Some(compute::Pass { target: there(p.target.0)?, depth_image: maybe(p.depth_image.map(|i| i.0))?, area: p.area, color: p.color, space: p.space, depth: p.depth, draws })
+    Some(compute::Pass { target: there(p.target.0)?, depth_image: maybe(p.depth_image.map(|i| i.0))?, area: p.area, color: p.color, space: p.space, depth: p.depth, stencil: p.stencil, draws })
 }

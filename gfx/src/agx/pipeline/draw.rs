@@ -31,7 +31,7 @@ const CUT: usize = 9;
 #[derive(Clone, Copy)]
 struct Point { x: i64, y: i64, z: f32, w: f32 }
 
-pub(super) struct Canvas { area: (usize, usize, usize, usize), desc: ImageDesc, pixels: Vec<u8>, depths: Option<Vec<f32>> }
+pub(super) struct Canvas { area: (usize, usize, usize, usize), desc: ImageDesc, pixels: Vec<u8>, depths: Option<Vec<f32>>, /** None: nothing in the pass looks at them. */ marks: Option<Vec<u8>> }
 
 /// What stays the same for all triangles of a draw.
 struct Job<'d> { draw: &'d Draw, bounds: (usize, usize, usize, usize), n: usize, late: bool }
@@ -51,7 +51,14 @@ impl Canvas {
             v.extend_from_slice(&d.values);
             depths = Some(v);
         }
-        let mut c = Self { area: pass.area.bounds(), desc, pixels, depths };
+        let mut marks = None;
+        if let Some(from) = depth.and_then(|d| d.marks.as_ref()).filter(|_| pass.stencil != Load::Keep || pass.draws.iter().any(|d| d.pipeline.how.stencil.is_some())) {
+            let mut v = Vec::new();
+            v.try_reserve_exact(from.len()).map_err(|_| RunError::Allocation)?;
+            v.extend_from_slice(from);
+            marks = Some(v);
+        }
+        let mut c = Self { area: pass.area.bounds(), desc, pixels, depths, marks };
         let (l, t, r, b) = c.area;
         let w = desc.width as usize;
         if let Load::Clear(v) = pass.color {
@@ -59,9 +66,10 @@ impl Canvas {
             for y in t..b { c.pixels[(y * w + l) * 4..(y * w + r) * 4].as_chunks_mut().0.fill(p); }
         }
         if let (Load::Clear(z), Some(d)) = (pass.depth, &mut c.depths) { for y in t..b { d[y * w + l..y * w + r].fill(z); } }
+        if let (Load::Clear(m), Some(d)) = (pass.stencil, &mut c.marks) { for y in t..b { d[y * w + l..y * w + r].fill(m); } }
         Ok(c)
     }
-    pub fn done(self) -> (Vec<u8>, Option<Vec<f32>>) { (self.pixels, self.depths) }
+    pub fn done(self) -> (Vec<u8>, Option<Vec<f32>>, Option<Vec<u8>>) { (self.pixels, self.depths, self.marks) }
 
     /// A colour as this image has it.
     fn bytes(&self, v: [f32; 4], space: ColorSpace) -> [u8; 4] {
@@ -246,7 +254,7 @@ impl Canvas {
                 let mix = |v: [f32; 3]| k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
                 let (near, far) = (job.draw.viewport.near.min(job.draw.viewport.far), job.draw.viewport.near.max(job.draw.viewport.far));
                 let mut z = mix(p.map(|p| p.z)).clamp(near, far);
-                if !job.late && !self.nearer(pipe, at, z, true) { continue; }
+                if !job.late && !self.shows(job.draw, front, at, z) { continue; }
                 let w = mix(p.map(|p| p.w));
                 m.again();
                 for (v, link) in pipe.links.iter().enumerate() {
@@ -262,7 +270,7 @@ impl Canvas {
                 let stop = some(m, fs, &mut Eye { view, map: &pipe.slots[1] }, left).map_err(|fault| RunError::Shader { draw: job.n, fault })?;
                 if stop == Stop::Discard { continue; }
                 if let Some(r) = fs.gives(BuiltIn::FragDepth) { z = m.get_f::<1>(r)[0].clamp(near, far); }
-                if job.late && !self.nearer(pipe, at, z, true) { continue; }
+                if job.late && !self.shows(job.draw, front, at, z) { continue; }
                 if let Some(o) = out {
                     let mut v = [0.0, 0.0, 0.0, 1.0];
                     for n in 0..o.count as usize { v[o.component as usize + n] = f32::from_bits(m.regs[o.at as usize + n]); }
@@ -273,15 +281,19 @@ impl Canvas {
         Ok(())
     }
 
-    /// Whether a pixel may be drawn at this depth, which stays if so.
-    fn nearer(&mut self, p: &RenderPipeline, at: usize, z: f32, keep: bool) -> bool {
-        let (Some(d), Some(depths)) = (p.how.depth, &mut self.depths) else { return true };
-        let there = depths[at];
-        let yes = match d.compare {
-            Compare::Never => false, Compare::Less => z < there, Compare::Equal => z == there, Compare::LessEqual => z <= there,
-            Compare::Greater => z > there, Compare::NotEqual => z != there, Compare::GreaterEqual => z >= there, Compare::Always => true,
+    /// Whether a pixel may be drawn at this depth, by its mark first. Depth and mark are as they must be after that.
+    fn shows(&mut self, d: &Draw, front: bool, at: usize, z: f32) -> bool {
+        let how = &d.pipeline.how;
+        let Some((s, there)) = how.stencil.zip(self.marks.as_mut().map(|m| &mut m[at])) else { return nearer(how.depth, &mut self.depths, at, z) };
+        let side = if front { s.front } else { s.back };
+        let marked = compares(side.compare, d.mark & s.read, *there & s.read);
+        let yes = marked && nearer(how.depth, &mut self.depths, at, z);
+        let new = match if yes { side.pass } else if marked { side.depth_fail } else { side.fail } {
+            StencilOp::Keep => *there, StencilOp::Zero => 0, StencilOp::Replace => d.mark, StencilOp::Invert => !*there,
+            StencilOp::IncrementClamp => there.saturating_add(1), StencilOp::DecrementClamp => there.saturating_sub(1),
+            StencilOp::IncrementWrap => there.wrapping_add(1), StencilOp::DecrementWrap => there.wrapping_sub(1),
         };
-        if yes && d.write && keep { depths[at] = z; }
+        *there = *there & !s.write | new & s.write;
         yes
     }
 
@@ -300,6 +312,21 @@ impl Canvas {
         let new = self.bytes(out, space);
         if let Some(to) = self.pixels.get_mut(at * 4..at * 4 + 4) { to.copy_from_slice(&new); }
     }
+}
+
+/// Whether `new` compares so with what is there.
+fn compares<T: PartialOrd>(how: Compare, new: T, there: T) -> bool {
+    match how {
+        Compare::Never => false, Compare::Less => new < there, Compare::Equal => new == there, Compare::LessEqual => new <= there,
+        Compare::Greater => new > there, Compare::NotEqual => new != there, Compare::GreaterEqual => new >= there, Compare::Always => true,
+    }
+}
+/// Whether a pixel may be drawn at this depth, which stays if so.
+fn nearer(how: Option<Depth>, depths: &mut Option<Vec<f32>>, at: usize, z: f32) -> bool {
+    let (Some(d), Some(depths)) = (how, depths) else { return true };
+    let yes = compares(d.compare, z, depths[at]);
+    if yes && d.write { depths[at] = z; }
+    yes
 }
 
 /// Four numbers of a vertex, as a shader's registers have them; those that are not there are 0, 0, 0, 1.

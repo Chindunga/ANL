@@ -4,20 +4,29 @@
 //! that names a vertex beyond its buffer gives a vertex of zeros or of that buffer (here all of the pass is refused), and
 //! edges and mixed colours may differ in the last bit.
 use super::{call::{self, Arranged, Fixed, Rearranged}, *};
-use crate::agx::{pipeline::{self, ColorBlend, Compare, Cull, Drawing, Front, IndexFormat, Load, RenderPipeline, Topology, VertexFormat, Viewport, Wrap}, render::{Area, Filter}, Format};
+use crate::agx::{pipeline::{self, ColorBlend, Compare, Cull, Drawing, Front, IndexFormat, Load, StencilFace, RenderPipeline, StencilOp, Topology, VertexFormat, Viewport, Wrap}, render::{Area, Filter}, Format};
 use alloc::vec;
 use core::{ops::Range, sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed}};
 
-/// What an image holds: colours, or how near its pixels are, as numbers from 0 to 1.
+/// What an image holds: colours, or how near its pixels are, as numbers from 0 to 1, alone or with a mark of 8 bits for each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Holds { Color(Format), Depth }
+pub enum Holds { Color(Format), Depth, DepthStencil }
+impl Holds {
+    /// Bytes a pixel takes, as limits count them.
+    pub fn pixel(self) -> u64 { if self == Holds::DepthStencil { 8 } else { 4 } }
+    fn parts(self) -> u32 { match self { Holds::Color(_) => call::COLORS, Holds::Depth => call::DEPTHS, Holds::DepthStencil => call::DEPTHS | call::MARKS } }
+    /// What is copied out of it.
+    fn copied(self) -> u32 { if matches!(self, Holds::Color(_)) { call::COLORS } else { call::DEPTHS } }
+}
 /// All there is.
-pub(super) const HOLDS: [Holds; 3] = [Holds::Color(Format::Rgba8), Holds::Color(Format::Bgra8), Holds::Depth];
+pub(super) const HOLDS: [Holds; 4] = [Holds::Color(Format::Rgba8), Holds::Color(Format::Bgra8), Holds::Depth, Holds::DepthStencil];
 pub(super) const DEPTH_FORMAT: u32 = 126;
+pub(super) const MARKS_FORMAT: u32 = 130;
+fn depth_format(holds: Holds) -> u32 { if holds == Holds::DepthStencil { MARKS_FORMAT } else { DEPTH_FORMAT } }
 pub(super) fn kind(holds: Holds) -> call::Kind {
     match holds {
         Holds::Color(f) => call::Kind { format: formats(f)[0], usage: call::IMAGE_COPY | call::IMAGE_SAMPLED | call::IMAGE_COLOR | if f == Format::Rgba8 { call::IMAGE_STORAGE } else { 0 }, flags: call::IMAGE_MUTABLE },
-        Holds::Depth => call::Kind { format: DEPTH_FORMAT, usage: call::IMAGE_COPY | call::IMAGE_DEPTH, flags: 0 },
+        Holds::Depth | Holds::DepthStencil => call::Kind { format: depth_format(holds), usage: call::IMAGE_COPY | call::IMAGE_DEPTH, flags: 0 },
     }
 }
 /// As its numbers are, and as the light they stand for.
@@ -39,7 +48,7 @@ impl Image {
     pub(super) fn view(&self, space: ColorSpace) -> call::View { self.0.views[(space == ColorSpace::Srgb) as usize] }
 }
 impl Picture {
-    pub(super) fn asked(&self) -> u64 { u64::from(self.size.0) * u64::from(self.size.1) * 4 }
+    pub(super) fn asked(&self) -> u64 { u64::from(self.size.0) * u64::from(self.size.1) * self.holds.pixel() }
     fn is(&self) -> Arranged {
         [Arranged::General, Arranged::Color, Arranged::Depth, Arranged::Read, Arranged::From, Arranged::To].into_iter().find(|a| *a as i32 == self.how.load(Relaxed)).unwrap_or(Arranged::Undefined)
     }
@@ -50,13 +59,24 @@ pub(super) fn need(all: &mut Needed, i: &Arc<Picture>, how: Arranged) -> Result<
     match all.iter().find(|o| Arc::ptr_eq(&o.0, i)) { None => all.push((i.clone(), how)), Some(o) if o.1 == how => {} Some(_) => return Err(Error::Aliased) }
     Ok(())
 }
-pub(super) fn rearranged(all: &Needed) -> Vec<Rearranged> { all.iter().map(|(i, how)| (i.image, i.holds == Holds::Depth, i.is(), *how)).collect() }
+pub(super) fn rearranged(all: &Needed) -> Vec<Rearranged> { all.iter().map(|(i, how)| (i.image, i.holds.parts(), i.is(), *how)).collect() }
 pub(super) fn left(all: &Needed) { for (i, how) in all { i.how.store(*how as i32, Relaxed); } }
 
 /// The parts of a pipeline that draws.
 pub(super) struct Draws { how: Drawing, fixed: Fixing, names: [String; 2],
-    /// The same pipeline for a pass with a depth image that it does not look at; 0: nobody asked for it yet.
-    beside_depth: AtomicU64 }
+    /// The same pipeline for passes with a depth image that holds more than it looks at: without marks, and with them. 0: nobody asked for it yet.
+    others: [AtomicU64; 2] }
+/// The depth image a pipeline looks at, by what it holds.
+fn deep(how: &Drawing) -> Option<Holds> { if how.stencil.is_some() { Some(Holds::DepthStencil) } else { how.depth.map(|_| Holds::Depth) } }
+fn compare(c: Compare) -> u32 {
+    match c { Compare::Never => 0, Compare::Less => 1, Compare::Equal => 2, Compare::LessEqual => 3, Compare::Greater => 4, Compare::NotEqual => 5, Compare::GreaterEqual => 6, Compare::Always => 7 }
+}
+fn marking(m: StencilFace) -> [u32; 4] {
+    let op = |o| match o {
+        StencilOp::Keep => 0, StencilOp::Zero => 1, StencilOp::Replace => 2, StencilOp::IncrementClamp => 3, StencilOp::DecrementClamp => 4, StencilOp::Invert => 5, StencilOp::IncrementWrap => 6, StencilOp::DecrementWrap => 7,
+    };
+    [op(m.fail), op(m.pass), op(m.depth_fail), compare(m.compare)]
+}
 struct Fixing { buffers: Vec<(u32, bool)>, attributes: Vec<(u32, u32, u32, u32)>, color: bool }
 impl Draws {
     fn fixed(&self, modules: &[call::Module], with_depth: bool) -> Option<Fixed<'_>> {
@@ -65,7 +85,7 @@ impl Draws {
         Some(Fixed {
             stages: [(vertex, &self.names[0]), (fragment, &self.names[1])], buffers: &self.fixed.buffers, attributes: &self.fixed.attributes, strip: h.topology == Topology::Strip,
             cull: match h.cull { Cull::None => 0, Cull::Front => 1, Cull::Back => 2 }, clockwise: h.front == Front::Clockwise, with_depth, color: self.fixed.color,
-            depth: h.depth.map(|d| (match d.compare { Compare::Never => 0, Compare::Less => 1, Compare::Equal => 2, Compare::LessEqual => 3, Compare::Greater => 4, Compare::NotEqual => 5, Compare::GreaterEqual => 6, Compare::Always => 7 }, d.write)),
+            depth: h.depth.map(|d| (compare(d.compare), d.write)), stencil: h.stencil.map(|s| ([marking(s.front), marking(s.back)], s.read.into(), s.write.into())),
             // 0: nothing of it, 1: all, 6: as much as the new alpha says, 7: the rest of that.
             blend: match h.blend { ColorBlend::Replace => None, ColorBlend::Over => Some([6, 7, 1, 7]), ColorBlend::Premultiplied => Some([1, 7, 1, 7]), ColorBlend::Add => Some([1, 1, 1, 1]) },
         })
@@ -78,9 +98,11 @@ fn vertex_format(f: VertexFormat) -> u32 {
     }
 }
 
-/// A kind of pass: the format drawn in, and whether the colours, and the depths if there are any, are cleared first.
+/// A kind of pass: the format drawn in, and whether the colours are cleared first; if there is a depth image, what it holds, and whether its
+/// depths and its marks are.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Way { format: u32, clear: bool, depth: Option<bool> }
+struct Way { format: u32, clear: bool, depth: Option<(Holds, bool, bool)> }
+impl Way { fn clears(&self) -> bool { self.clear || self.depth.is_some_and(|d| d.1 || d.2) } }
 /// Things made once and used again.
 #[derive(Default)]
 pub(super) struct Ready { staging: Option<Buffer>, samplers: Vec<(Sampler, call::Sampler)>, passes: Vec<(Way, call::RenderPass)>, frames: Vec<Framed> }
@@ -99,16 +121,16 @@ pub struct Draw<'a> {
     pub indices: Option<(&'a Buffer, u64, IndexFormat)>,
     /// Of the indices if there are any, else of the vertices.
     pub range: Range<u32>, pub copies: Range<u32>, pub base_vertex: i32,
-    pub viewport: Viewport, pub scissor: Option<Area>,
+    pub viewport: Viewport, pub scissor: Option<Area>, pub mark: u8,
 }
 impl<'a> Draw<'a> {
     pub fn new(pipeline: &'a Pipeline, viewport: Viewport, vertices: Range<u32>) -> Self {
-        Self { pipeline, group: None, push: &[], vertices: Vec::new(), indices: None, range: vertices, copies: 0..1, base_vertex: 0, viewport, scissor: None }
+        Self { pipeline, group: None, push: &[], vertices: Vec::new(), indices: None, range: vertices, copies: 0..1, base_vertex: 0, viewport, scissor: None, mark: 0 }
     }
 }
 /// Draws on an image, inside `area`. (See [`pipeline::Pass`].)
 #[derive(Clone)]
-pub struct Pass<'a> { pub area: Area, pub color: Load<[f32; 4]>, pub space: ColorSpace, pub depth: Load<f32>, pub draws: Vec<Draw<'a>> }
+pub struct Pass<'a> { pub area: Area, pub color: Load<[f32; 4]>, pub space: ColorSpace, pub depth: Load<f32>, pub stencil: Load<u8>, pub draws: Vec<Draw<'a>> }
 
 /// Draws that can be one pass of the device: all in one format, and none needs what another writes.
 struct Run { draws: Range<usize>, way: Way }
@@ -122,7 +144,7 @@ impl<H: Host> Device<H> {
         let p = &self.adapter.properties;
         let most = p.image.min(pipeline::MAX_SIDE);
         if width == 0 || height == 0 || width > most || height > most { return Err(Error::Limit); }
-        if holds == Holds::Depth && !self.adapter.draws { return Err(Error::Unsupported); }
+        if holds == Holds::Depth && !self.adapter.draws || holds == Holds::DepthStencil && !self.adapter.marks { return Err(Error::Unsupported); }
         // The least it can take, before the device says how much it is.
         if u64::from(width) * u64::from(height) * 4 > self.limits.images - self.used_images { return Err(Error::Limit); }
         let (d, image, memory) = (self.device, call::Image(self.name()), call::Memory(self.name()));
@@ -131,10 +153,10 @@ impl<H: Host> Device<H> {
         self.done(Until::Called, |s| call::create_image(s, d, (width, height), k, way, image), call::create_image_answer)?;
         let mut views = Vec::new();
         let made = self.image_memory(image, memory).and_then(|whole| {
-            let of = match holds { Holds::Color(f) => vec![(k.format, k.usage & !call::IMAGE_COPY), (formats(f)[1], call::IMAGE_SAMPLED | call::IMAGE_COLOR)], Holds::Depth => vec![(DEPTH_FORMAT, call::IMAGE_DEPTH)] };
+            let of = match holds { Holds::Color(f) => vec![(k.format, k.usage & !call::IMAGE_COPY), (formats(f)[1], call::IMAGE_SAMPLED | call::IMAGE_COLOR)], Holds::Depth | Holds::DepthStencil => vec![(k.format, call::IMAGE_DEPTH)] };
             for (format, usage) in of {
                 let v = call::View(self.name());
-                let r = self.done(Until::Called, |s| call::create_view(s, d, image, format, usage, holds == Holds::Depth, v), call::create_view_answer);
+                let r = self.done(Until::Called, |s| call::create_view(s, d, image, format, usage, holds.parts(), v), call::create_view_answer);
                 if let Err(e) = r { self.tell(|s| call::free(s, d, memory)); return Err(e); }
                 views.push(v);
             }
@@ -144,7 +166,7 @@ impl<H: Host> Device<H> {
         self.used_images += whole;
         let i = Arc::new(Picture { of: self.of.clone(), image, memory, views: [views[0], views[views.len() - 1]], size: (width, height), holds, whole, how: AtomicI32::new(Arranged::Undefined as i32) });
         self.images.push(i.clone());
-        self.work(&vec![(i.clone(), Arranged::To)], |s, c| match holds { Holds::Color(_) => call::clear_color(s, c, image, [0.0; 4]), Holds::Depth => call::clear_depth(s, c, image, 1.0) })?;
+        self.work(&vec![(i.clone(), Arranged::To)], |s, c| match holds { Holds::Color(_) => call::clear_color(s, c, image, [0.0; 4]), Holds::Depth | Holds::DepthStencil => call::clear_depth(s, c, image, 1.0, holds.parts()) })?;
         Ok(Image(i))
     }
     fn image_memory(&mut self, image: call::Image, memory: call::Memory) -> Result<u64, Error> {
@@ -196,7 +218,7 @@ impl<H: Host> Device<H> {
     /// Puts pixels into a part of an image of colours, row after row.
     pub fn upload(&mut self, i: &Image, area: Area, data: &[u8]) -> Result<(), Error> {
         self.copies(i, area, data.len())?;
-        if i.0.holds == Holds::Depth { return Err(Error::Unsupported); }
+        if !matches!(i.0.holds, Holds::Color(_)) { return Err(Error::Unsupported); }
         let (l, t, w, h) = rect(area.bounds());
         let row = u64::from(w) * 4;
         let (b, rows) = self.staging(row, h.into())?;
@@ -204,7 +226,7 @@ impl<H: Host> Device<H> {
         for part in data.chunks((rows * row) as usize) {
             self.write(&b, 0, part)?;
             let to = (l, top, w, (part.len() as u64 / row) as u32);
-            self.work(&vec![(i.0.clone(), Arranged::To)], |s, c| call::copy_in(s, c, b.0.buffer, 0, i.0.image, to, false))?;
+            self.work(&vec![(i.0.clone(), Arranged::To)], |s, c| call::copy_in(s, c, b.0.buffer, 0, i.0.image, to, call::COLORS))?;
             top += to.3;
         }
         Ok(())
@@ -218,7 +240,7 @@ impl<H: Host> Device<H> {
         let mut top = t;
         for part in out.chunks_mut((rows * row) as usize) {
             let from = (l, top, w, (part.len() as u64 / row) as u32);
-            self.work(&vec![(i.0.clone(), Arranged::From)], |s, c| call::copy_out(s, c, i.0.image, from, b.0.buffer, 0, i.0.holds == Holds::Depth))?;
+            self.work(&vec![(i.0.clone(), Arranged::From)], |s, c| call::copy_out(s, c, i.0.image, from, b.0.buffer, 0, i.0.holds.copied()))?;
             self.read(&b, 0, part)?;
             top += from.3;
         }
@@ -253,11 +275,12 @@ impl<H: Host> Device<H> {
             buffers: how.buffers.iter().map(|b| (b.stride, b.per_copy)).collect(), color: !fs.outputs().is_empty(),
             attributes: how.buffers.iter().enumerate().flat_map(|(k, b)| b.attributes.iter().map(move |a| (a.location, k as u32, vertex_format(a.format), a.offset))).collect(),
         };
-        let with_depth = how.depth.is_some();
-        let way = Way { format: format_of(how.format, how.space), clear: false, depth: with_depth.then_some(false) };
-        let draws = Draws { how, fixed, names: [vertex.1.into(), fragment.1.into()], beside_depth: AtomicU64::new(0) };
+        if how.stencil.is_some() && !self.adapter.marks { return Err(Error::Unsupported); }
+        let deep = deep(&how);
+        let way = Way { format: format_of(how.format, how.space), clear: false, depth: deep.map(|h| (h, false, false)) };
+        let draws = Draws { how, fixed, names: [vertex.1.into(), fragment.1.into()], others: Default::default() };
         self.build(&[(vertex.0, &vs), (fragment.0, &fs)], call::STAGES_DRAW, wants, Some(draws), |d, modules, layout, draws| {
-            let f = draws.and_then(|x| x.fixed(modules, with_depth)).ok_or(Error::Unsupported)?;
+            let f = draws.and_then(|x| x.fixed(modules, deep.is_some())).ok_or(Error::Unsupported)?;
             d.graphics(&f, layout, way)
         })
     }
@@ -270,7 +293,7 @@ impl<H: Host> Device<H> {
     fn render_pass(&mut self, way: Way) -> Result<call::RenderPass, Error> {
         if let Some(p) = self.ready.passes.iter().find(|p| p.0 == way) { return Ok(p.1); }
         let (d, id) = (self.device, call::RenderPass(self.name()));
-        self.done(Until::Called, |s| call::create_render_pass(s, d, (way.format, way.clear), way.depth.map(|c| (DEPTH_FORMAT, c)), id), call::create_render_pass_answer)?;
+        self.done(Until::Called, |s| call::create_render_pass(s, d, (way.format, way.clear), way.depth.map(|(h, z, m)| (depth_format(h), z, (h == Holds::DepthStencil).then_some(m))), id), call::create_render_pass_answer)?;
         self.ready.passes.push((way, id));
         Ok(id)
     }
@@ -295,28 +318,30 @@ impl<H: Host> Device<H> {
         if !target.is_of(&self.of) || depth.is_some_and(|d| !d.is_of(&self.of)) { return Err(Error::Foreign); }
         let Holds::Color(format) = target.0.holds else { return Err(Error::Target) };
         let (size, frame) = (target.0.size, self.adapter.properties.frame);
-        if depth.is_some_and(|d| d.0.holds != Holds::Depth || d.0.size != size) || depth.is_none() && pass.depth != Load::Keep { return Err(Error::Target); }
+        if depth.is_some_and(|d| matches!(d.0.holds, Holds::Color(_)) || d.0.size != size) || depth.is_none() && pass.depth != Load::Keep { return Err(Error::Target); }
+        let has = depth.map(|d| d.0.holds);
+        if pass.stencil != Load::Keep && has != Some(Holds::DepthStencil) { return Err(Error::Target); }
         if size.0 > frame[0] || size.1 > frame[1] || !self.adapter.draws { return Err(Error::Unsupported); }
         let area = pass.area.bounds();
         if area.2 > size.0 as usize || area.3 > size.1 as usize { return Err(Error::Range); }
         if pass.draws.len() > pipeline::MAX_DRAWS || matches!(pass.depth, Load::Clear(z) if !(0.0..=1.0).contains(&z)) { return Err(Error::Range); }
         let mut needs = vec![(target.0.clone(), Arranged::Color)];
         if let Some(d) = depth { needs.push((d.0.clone(), Arranged::Depth)); }
-        let clears = |space, first: bool| Way { format: format_of(format, space), clear: first && pass.color != Load::Keep, depth: depth.map(|_| first && pass.depth != Load::Keep) };
+        let clears = |space, first: bool| Way { format: format_of(format, space), clear: first && pass.color != Load::Keep, depth: has.map(|h| (h, first && pass.depth != Load::Keep, first && pass.stencil != Load::Keep)) };
         let (mut runs, mut stored) = (vec![Run { draws: 0..0, way: clears(pass.space, true) }], Vec::<(u64, bool)>::new());
         for (n, d) in pass.draws.iter().enumerate() {
-            let (b, how) = self.checked(d, format, depth.is_some())?;
+            let (b, how) = self.checked(d, format, has)?;
             let theirs = d.group.map_or(&[][..], |g| &g.0.stored);
             if let Some(g) = d.group { for (i, how) in &g.0.images { need(&mut needs, i, *how)?; } }
             let own = format_of(format, how.space);
             let Some(run) = runs.last_mut() else { continue };
             let waits = theirs.iter().any(|(i, w)| stored.iter().any(|(j, v)| i == j && (*w || *v)));
             if waits || run.way.format != own {
-                if n == 0 && !run.way.clear && run.way.depth != Some(true) { run.way.format = own; } else { runs.push(Run { draws: n..n, way: clears(how.space, false) }); stored.clear(); }
+                if n == 0 && !run.way.clears() { run.way.format = own; } else { runs.push(Run { draws: n..n, way: clears(how.space, false) }); stored.clear(); }
             }
             stored.extend_from_slice(theirs);
             if let Some(r) = runs.last_mut() { r.draws.end = n + 1; }
-            if depth.is_some() && how.depth.is_none() { self.beside_depth(b)?; }
+            if let Some(h) = has.filter(|_| has != deep(how)) { self.beside(b, h)?; }
         }
         let mut ways = Vec::new();
         for r in &runs {
@@ -325,25 +350,25 @@ impl<H: Host> Device<H> {
             ways.push((p, self.frame(p, target, space, depth)?));
         }
         let color = match pass.color { Load::Clear(v) => v.map(|v| v.max(0.0).min(1.0)), Load::Keep => [0.0; 4] };
-        let deep = depth.map(|_| match pass.depth { Load::Clear(z) => z, Load::Keep => 1.0 });
+        let first = has.map(|_| (match pass.depth { Load::Clear(z) => z, Load::Keep => 1.0 }, match pass.stencil { Load::Clear(m) => m, Load::Keep => 0 }));
         self.work(&needs, |s, c| {
             let mut bound = (0, 0);
             for (k, (r, (p, f))) in runs.iter().zip(&ways).enumerate() {
                 if k > 0 { let all = (call::PIPELINE_ALL, call::ACCESS_ANY); call::barrier(s, c, all, all); }
-                call::begin_pass(s, c, *p, *f, rect(area), color, deep);
-                for d in &pass.draws[r.draws.clone()] { drawn(s, c, d, area, deep.is_some(), &mut bound); }
+                call::begin_pass(s, c, *p, *f, rect(area), color, first);
+                for d in &pass.draws[r.draws.clone()] { drawn(s, c, d, area, has, &mut bound); }
                 call::end_pass(s, c);
             }
         })
     }
 
     /// Everything a draw asks for is there.
-    fn checked<'d>(&self, d: &'d Draw, format: Format, with_depth: bool) -> Result<(&'d Arc<Built>, &'d Drawing), Error> {
+    fn checked<'d>(&self, d: &'d Draw, format: Format, has: Option<Holds>) -> Result<(&'d Arc<Built>, &'d Drawing), Error> {
         let b = &d.pipeline.0;
         let Some(x) = &b.draws else { return Err(Error::Unsupported) };
         let mine = |of: &Arc<()>| Arc::ptr_eq(of, &self.of);
         if !mine(&b.of) || d.group.is_some_and(|g| !mine(&g.0.of)) || d.vertices.iter().map(|v| v.0).chain(d.indices.map(|i| i.0)).any(|b| !mine(&b.0.of)) { return Err(Error::Foreign); }
-        if x.how.format != format || x.how.depth.is_some() && !with_depth { return Err(Error::Target); }
+        if x.how.format != format || x.how.depth.is_some() && has.is_none() || x.how.stencil.is_some() && has != Some(Holds::DepthStencil) { return Err(Error::Target); }
         match d.group {
             // (Sets go with every pipeline whose layout is the same.)
             Some(g) => if g.0.with.wants != b.wants || g.0.with.draws.is_none() { return Err(Error::Foreign); },
@@ -374,11 +399,13 @@ impl<H: Host> Device<H> {
         }
         Ok((b, &x.how))
     }
-    fn beside_depth(&mut self, b: &Built) -> Result<(), Error> {
-        let Some(x) = b.draws.as_ref().filter(|x| x.beside_depth.load(Relaxed) == 0) else { return Ok(()) };
+    /// Makes the same pipeline for a pass whose depth image `has` this.
+    fn beside(&mut self, b: &Built, has: Holds) -> Result<(), Error> {
+        let of = (has == Holds::DepthStencil) as usize;
+        let Some(x) = b.draws.as_ref().filter(|x| x.others[of].load(Relaxed) == 0) else { return Ok(()) };
         let f = x.fixed(&b.modules, true).ok_or(Error::Unsupported)?;
-        let id = self.graphics(&f, b.layout, Way { format: format_of(x.how.format, x.how.space), clear: false, depth: Some(false) })?;
-        x.beside_depth.store(id.raw(), Relaxed);
+        let id = self.graphics(&f, b.layout, Way { format: format_of(x.how.format, x.how.space), clear: false, depth: Some((has, false, false)) })?;
+        x.others[of].store(id.raw(), Relaxed);
         Ok(())
     }
 
@@ -396,16 +423,21 @@ impl<H: Host> Device<H> {
         if !samplers.is_empty() { self.tell(|s| for x in samplers { call::destroy_sampler(s, d, x.1) }); }
     }
 }
-impl Built { pub(super) fn beside_depth(&self) -> Option<call::Pipeline> { self.draws.as_ref().map(|d| d.beside_depth.load(Relaxed)).filter(|p| *p != 0).map(call::Pipeline) } }
+impl Built {
+    pub(super) fn others(&self) -> [Option<call::Pipeline>; 2] {
+        [0, 1].map(|i| self.draws.as_ref().map(|d| d.others[i].load(Relaxed)).filter(|p| *p != 0).map(call::Pipeline))
+    }
+}
 
 /// `bound`: the pipeline and the sets that are bound already.
-fn drawn(s: &mut Stream, c: call::Commands, d: &Draw, area: (usize, usize, usize, usize), with_depth: bool, bound: &mut (u64, u64)) {
+fn drawn(s: &mut Stream, c: call::Commands, d: &Draw, area: (usize, usize, usize, usize), has: Option<Holds>, bound: &mut (u64, u64)) {
     let mut a = area;
     if let Some(s) = d.scissor { let s = s.bounds(); a = (a.0.max(s.0), a.1.max(s.1), a.2.min(s.2), a.3.min(s.3)); }
     if a.0 >= a.2 || a.1 >= a.3 || d.range.is_empty() || d.copies.is_empty() { return; }
     let b = &d.pipeline.0;
-    let own = with_depth == b.draws.as_ref().is_some_and(|x| x.how.depth.is_some());
-    let p = if own { b.pipeline } else { b.beside_depth().unwrap_or(b.pipeline) };
+    let how = b.draws.as_ref().map(|x| &x.how);
+    let other = has.filter(|_| has != how.and_then(deep)).and_then(|h| b.others()[(h == Holds::DepthStencil) as usize]);
+    let p = other.unwrap_or(b.pipeline);
     let sets = d.group.map_or(&[][..], |g| &g.0.sets);
     if bound.0 != p.raw() { call::bind(s, c, true, p); *bound = (p.raw(), 0); }
     if let Some(first) = sets.first().filter(|x| x.raw() != bound.1) { call::bind_sets(s, c, true, b.layout, sets); bound.1 = first.raw(); }
@@ -413,6 +445,7 @@ fn drawn(s: &mut Stream, c: call::Commands, d: &Draw, area: (usize, usize, usize
     let v = &d.viewport;
     call::viewport(s, c, [v.x, v.y, v.width, v.height, v.near, v.far]);
     call::scissor(s, c, rect(a));
+    if how.is_some_and(|h| h.stencil.is_some()) { call::mark(s, c, d.mark); }
     if !d.vertices.is_empty() { call::bind_vertices(s, c, &d.vertices.iter().map(|v| (v.0.0.buffer, v.1)).collect::<Vec<_>>()); }
     let (n, copies) = (d.range.len() as u32, d.copies.len() as u32);
     match d.indices {

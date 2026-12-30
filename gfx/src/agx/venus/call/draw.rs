@@ -21,6 +21,7 @@ mod number {
     pub const DESTROY_RENDER_PASS: u32 = 83;
     pub const SET_VIEWPORT: u32 = 94;
     pub const SET_SCISSOR: u32 = 95;
+    pub const SET_STENCIL_REFERENCE: u32 = 102;
     pub const BIND_INDICES: u32 = 104;
     pub const BIND_VERTICES: u32 = 105;
     pub const DRAW: u32 = 106;
@@ -79,8 +80,10 @@ pub const IMAGE_MUTABLE: u32 = 0x8;
 pub const QUEUE_GRAPHICS: u32 = 1;
 /// What a format must be able to do for a depth image: be drawn with, and be copied from and to.
 pub const FORMAT_DEPTH: u32 = 0x200 | 0x4000 | 0x8000;
-const COLOR: u32 = 1;
-const DEPTH: u32 = 2;
+/// Parts of an image: its colours, its depths, and its marks.
+pub const COLORS: u32 = 1;
+pub const DEPTHS: u32 = 2;
+pub const MARKS: u32 = 4;
 
 /// How an image's pixels are arranged in memory: by what is done with it next. (`VkImageLayout`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,11 +160,10 @@ pub fn image_requirements_answer(r: &mut Reply) -> Result<(u64, u64, u32), Garbl
 pub fn bind_image(s: &mut Stream, d: Device, i: Image, m: Memory, at: u64) { call(s, BIND_IMAGE_MEMORY, ANSWER); s.u64(d.0); s.u64(i.0); s.u64(m.0); s.u64(at) }
 pub fn bind_image_answer(r: &mut Reply) -> Result<i32, Garbled> { result(r, BIND_IMAGE_MEMORY) }
 
-fn aspect(depth: bool) -> u32 { if depth { DEPTH } else { COLOR } }
-fn whole(s: &mut Stream, depth: bool) { for v in [aspect(depth), 0, 1, 0, 1] { s.u32(v); } }
+fn whole(s: &mut Stream, parts: u32) { for v in [parts, 0, 1, 0, 1] { s.u32(v); } }
 
-/// An image seen as `format`, for `usage`.
-pub fn create_view(s: &mut Stream, d: Device, i: Image, format: u32, usage: u32, depth: bool, id: View) {
+/// These parts of an image seen as `format`, for `usage`.
+pub fn create_view(s: &mut Stream, d: Device, i: Image, format: u32, usage: u32, parts: u32, id: View) {
     create(s, CREATE_VIEW, d.0, id.0, |s| {
         s.i32(kind::VIEW);
         s.some();
@@ -169,7 +171,7 @@ pub fn create_view(s: &mut Stream, d: Device, i: Image, format: u32, usage: u32,
         s.u32(usage);
         s.u32(0); s.u64(i.0); s.i32(1); s.u32(format);
         for _ in 0..4 { s.u32(0); }
-        whole(s, depth);
+        whole(s, parts);
     });
 }
 pub fn create_view_answer(r: &mut Reply) -> Result<i32, Garbled> { made(r, CREATE_VIEW, 1) }
@@ -188,16 +190,20 @@ pub fn create_sampler(s: &mut Stream, d: Device, linear: bool, wrap: [u32; 2], i
 pub fn create_sampler_answer(r: &mut Reply) -> Result<i32, Garbled> { made(r, CREATE_SAMPLER, 1) }
 pub fn destroy_sampler(s: &mut Stream, d: Device, x: Sampler) { destroy(s, DESTROY_SAMPLER, d.0, x.0) }
 
-/// Drawing on an image of `color`, and a depth image of `depth` if there is one; each (format, whether it is cleared first).
-pub fn create_render_pass(s: &mut Stream, d: Device, color: (u32, bool), depth: Option<(u32, bool)>, id: RenderPass) {
+/// Drawing on an image of `color`, and a depth image of `depth` if there is one; each (format, whether it is cleared first). For the
+/// marks of the depth image, if it has them, whether they are.
+pub fn create_render_pass(s: &mut Stream, d: Device, color: (u32, bool), depth: Option<(u32, bool, Option<bool>)>, id: RenderPass) {
+    let color = (color.0, color.1, None);
     let both = [Some((color, Arranged::Color)), depth.map(|d| (d, Arranged::Depth))];
     let all = if depth.is_some() { &both[..] } else { &both[..1] };
     create(s, CREATE_RENDER_PASS, d.0, id.0, |s| {
         s.plain(kind::RENDER_PASS);
         s.u32(0);
         s.list(all, |s, a| {
-            let ((format, clear), how) = a.unwrap_or((color, Arranged::Color));
-            for v in [0, format, 1, clear as u32, 0, 2, 1] { s.u32(v); }
+            let ((format, clear, marks), how) = a.unwrap_or((color, Arranged::Color));
+            // (0: kept, 1: cleared; without marks nobody cares about them, before and after.)
+            let (first, last) = marks.map_or((2, 1), |clear| (clear as u32, 0));
+            for v in [0, format, 1, clear as u32, 0, first, last] { s.u32(v); }
             s.i32(how as i32); s.i32(how as i32);
         });
         s.list(&[()], |s, _| {
@@ -237,6 +243,9 @@ pub struct Fixed<'a> {
     pub strip: bool, pub cull: u32, pub clockwise: bool,
     /// None: it is not looked at and stays. (compare, write)
     pub depth: Option<(u32, bool)>,
+    /// What is done with marks, for triangles that show their front and their back: in each (fail, pass, depth fail, compare), then the bits
+    /// that are compared and those that change.
+    pub stencil: Option<([[u32; 4]; 2], u32, u32)>,
     /// Whether the pass has a depth image, though.
     pub with_depth: bool,
     /// None: replaced. Factors of the colour that comes and the one that is there, then those of their alphas.
@@ -272,8 +281,10 @@ pub fn create_graphics(s: &mut Stream, d: Device, f: &Fixed, l: PipelineLayout, 
         if f.with_depth {
             head(s, kind::DEPTH);
             let (compare, write) = f.depth.unwrap_or((0, false));
-            for v in [f.depth.is_some() as u32, write as u32, compare, 0, 0] { s.u32(v); }
-            for _ in 0..2 * 7 { s.u32(0); }
+            for v in [f.depth.is_some() as u32, write as u32, compare, 0, f.stencil.is_some() as u32] { s.u32(v); }
+            // (The draw's own mark is said when drawing.)
+            let (sides, read, write) = f.stencil.unwrap_or_default();
+            for v in sides.iter().flat_map(|side| side.iter().chain([&read, &write, &0])) { s.u32(*v); }
             s.f32(0.0); s.f32(1.0);
         } else { s.none(); }
         head(s, kind::BLEND);
@@ -284,7 +295,7 @@ pub fn create_graphics(s: &mut Stream, d: Device, f: &Fixed, l: PipelineLayout, 
         });
         s.array(&[0.0; 4], |s, v| s.f32(*v));
         head(s, kind::DYNAMIC);
-        s.list(&[0, 1], |s, v| s.i32(*v));
+        s.list(if f.stencil.is_some() { &[0, 1, 8][..] } else { &[0, 1] }, |s, v| s.i32(*v));
         s.u64(l.0); s.u64(p.0); s.u32(0);
         s.u64(0); s.i32(-1);
     });
@@ -297,7 +308,7 @@ pub fn create_graphics_answer(r: &mut Reply) -> Result<i32, Garbled> { made(r, C
 pub type Rect = (u32, u32, u32, u32);
 fn rect(s: &mut Stream, a: Rect) { for v in [a.0, a.1, a.2, a.3] { s.u32(v); } }
 /// `clear`: what is there first, where the pass clears.
-pub fn begin_pass(s: &mut Stream, c: Commands, p: RenderPass, f: Frame, area: Rect, color: [f32; 4], depth: Option<f32>) {
+pub fn begin_pass(s: &mut Stream, c: Commands, p: RenderPass, f: Frame, area: Rect, color: [f32; 4], depth: Option<(f32, u8)>) {
     call(s, BEGIN_PASS, 0);
     s.u64(c.0);
     s.some();
@@ -308,7 +319,7 @@ pub fn begin_pass(s: &mut Stream, c: Commands, p: RenderPass, f: Frame, area: Re
     s.u32(n as u32);
     s.count(n);
     s.u32(0); numbers(s, color);
-    if let Some(z) = depth { s.u32(1); s.f32(z); s.u32(0); }
+    if let Some((z, mark)) = depth { s.u32(1); s.f32(z); s.u32(mark.into()); }
     s.i32(0);
 }
 /// A `VkClearColorValue` of floats.
@@ -317,40 +328,43 @@ pub fn end_pass(s: &mut Stream, c: Commands) { call(s, END_PASS, 0); s.u64(c.0) 
 /// x, y, width, height, near and far.
 pub fn viewport(s: &mut Stream, c: Commands, v: [f32; 6]) { call(s, SET_VIEWPORT, 0); s.u64(c.0); s.u32(0); s.list(&[v], |s, v| for v in v { s.f32(*v) }) }
 pub fn scissor(s: &mut Stream, c: Commands, a: Rect) { call(s, SET_SCISSOR, 0); s.u64(c.0); s.u32(0); s.list(&[a], |s, a| rect(s, *a)) }
+/// The mark of the draws from here on, for both sides.
+pub fn mark(s: &mut Stream, c: Commands, m: u8) { call(s, SET_STENCIL_REFERENCE, 0); s.u64(c.0); s.u32(3); s.u32(m.into()) }
 pub fn bind_vertices(s: &mut Stream, c: Commands, all: &[(Buffer, u64)]) { call(s, BIND_VERTICES, 0); s.u64(c.0); s.u32(0); s.list(all, |s, b| s.u64(b.0.0)); s.array(all, |s, b| s.u64(b.1)) }
 pub fn bind_indices(s: &mut Stream, c: Commands, b: Buffer, at: u64, wide: bool) { call(s, BIND_INDICES, 0); s.u64(c.0); s.u64(b.0); s.u64(at); s.u32(wide as u32) }
 pub fn draw(s: &mut Stream, c: Commands, vertices: u32, copies: u32, first: u32, first_copy: u32) { call(s, DRAW, 0); s.u64(c.0); for v in [vertices, copies, first, first_copy] { s.u32(v); } }
 pub fn draw_indexed(s: &mut Stream, c: Commands, indices: u32, copies: u32, first: u32, base: i32, first_copy: u32) { call(s, DRAW_INDEXED, 0); s.u64(c.0); for v in [indices, copies, first] { s.u32(v); } s.i32(base); s.u32(first_copy) }
 
 /// Rows of pixels, one after another from `at` on in the buffer, and their place in the image.
-fn copied(s: &mut Stream, at: u64, area: Rect, depth: bool) {
+fn copied(s: &mut Stream, at: u64, area: Rect, part: u32) {
     s.list(&[()], |s, _| {
         s.u64(at); s.u32(0); s.u32(0);
-        for v in [aspect(depth), 0, 0, 1, area.0, area.1, 0, area.2, area.3, 1] { s.u32(v); }
+        for v in [part, 0, 0, 1, area.0, area.1, 0, area.2, area.3, 1] { s.u32(v); }
     });
 }
 /// The image is arranged as [`Arranged::To`].
-pub fn copy_in(s: &mut Stream, c: Commands, from: Buffer, at: u64, to: Image, area: Rect, depth: bool) { call(s, COPY_BUFFER_TO_IMAGE, 0); s.u64(c.0); s.u64(from.0); s.u64(to.0); s.i32(Arranged::To as i32); copied(s, at, area, depth) }
+pub fn copy_in(s: &mut Stream, c: Commands, from: Buffer, at: u64, to: Image, area: Rect, part: u32) { call(s, COPY_BUFFER_TO_IMAGE, 0); s.u64(c.0); s.u64(from.0); s.u64(to.0); s.i32(Arranged::To as i32); copied(s, at, area, part) }
 /// The image is arranged as [`Arranged::From`].
-pub fn copy_out(s: &mut Stream, c: Commands, from: Image, area: Rect, to: Buffer, at: u64, depth: bool) { call(s, COPY_IMAGE_TO_BUFFER, 0); s.u64(c.0); s.u64(from.0); s.i32(Arranged::From as i32); s.u64(to.0); copied(s, at, area, depth) }
+pub fn copy_out(s: &mut Stream, c: Commands, from: Image, area: Rect, to: Buffer, at: u64, part: u32) { call(s, COPY_IMAGE_TO_BUFFER, 0); s.u64(c.0); s.u64(from.0); s.i32(Arranged::From as i32); s.u64(to.0); copied(s, at, area, part) }
 /// All of an image that is arranged as [`Arranged::To`].
-pub fn clear_color(s: &mut Stream, c: Commands, i: Image, v: [f32; 4]) { call(s, CLEAR_COLOR, 0); s.u64(c.0); s.u64(i.0); s.i32(Arranged::To as i32); s.some(); numbers(s, v); s.list(&[()], |s, _| whole(s, false)) }
-pub fn clear_depth(s: &mut Stream, c: Commands, i: Image, z: f32) { call(s, CLEAR_DEPTH, 0); s.u64(c.0); s.u64(i.0); s.i32(Arranged::To as i32); s.some(); s.f32(z); s.u32(0); s.list(&[()], |s, _| whole(s, true)) }
+pub fn clear_color(s: &mut Stream, c: Commands, i: Image, v: [f32; 4]) { call(s, CLEAR_COLOR, 0); s.u64(c.0); s.u64(i.0); s.i32(Arranged::To as i32); s.some(); numbers(s, v); s.list(&[()], |s, _| whole(s, COLORS)) }
+/// Marks, if they are among the `parts`, become 0.
+pub fn clear_depth(s: &mut Stream, c: Commands, i: Image, z: f32, parts: u32) { call(s, CLEAR_DEPTH, 0); s.u64(c.0); s.u64(i.0); s.i32(Arranged::To as i32); s.some(); s.f32(z); s.u32(0); s.list(&[()], |s, _| whole(s, parts)) }
 
-/// An image, whether it holds depths, and how it was and is to be arranged.
-pub type Rearranged = (Image, bool, Arranged, Arranged);
+/// An image, its parts, and how it was and is to be arranged.
+pub type Rearranged = (Image, u32, Arranged, Arranged);
 /// The same as [`barrier`], and everything done to the images before is there for whatever comes after.
 pub fn arrange(s: &mut Stream, c: Commands, from: (u32, u32), to: (u32, u32), images: &[Rearranged]) {
     call(s, BARRIER, 0);
     s.u64(c.0); s.u32(from.0); s.u32(to.0); s.u32(0);
     s.list(&[()], |s, _| { s.plain(super::kind::MEMORY_BARRIER); s.u32(from.1); s.u32(to.1) });
     s.u32(0); s.none();
-    s.list(images, |s, &(i, depth, was, now)| {
+    s.list(images, |s, &(i, parts, was, now)| {
         s.plain(kind::IMAGE_BARRIER);
         s.u32(ACCESS_WRITTEN); s.u32(ACCESS_ANY);
         s.i32(was as i32); s.i32(now as i32);
         s.u32(u32::MAX); s.u32(u32::MAX);
         s.u64(i.0);
-        whole(s, depth);
+        whole(s, parts);
     });
 }

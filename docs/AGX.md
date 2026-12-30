@@ -657,8 +657,13 @@ says) and every invocation 2^22 of them.
 - `RenderPipeline::new` and `ComputePipeline::new` check everything that does not change from draw to draw: stages, resources
   and their kinds and sizes, vertex formats, the values between the stages, push constants. A vertex shader may not write to
   memory.
-- `Pass` holds draws with viewport, scissor, indices (16 or 32 bits), copies, depth and blending. `Dispatch` holds one compute
+- `Pass` holds draws with viewport, scissor, indices (16 or 32 bits), copies, depth, marks and blending. `Dispatch` holds one compute
   job. Both are checked again with the images and buffers of the moment, before anything is done.
+- **Marks** (a stencil buffer) are 8 bits beside each depth, in a `DepthImage::with_marks`. A `Stencil` in the pipeline says for each side
+  a triangle can show how the draw's `mark` compares with the one that is there, and what becomes of that one when it does not, when
+  only the depth does not, and when both do; and which bits are compared and changed. A shader for pixels that may discard them, gives
+  their depth or writes to memory is asked first, as Vulkan has it. On a device such an image is `D32_SFLOAT_S8_UINT`; without that format (every known desktop
+  driver has it) such images are refused as unsupported, and everything else works.
 - **All or nothing:** shaders write to copies, which take the places of the images and buffers when the whole submission is
   done. After a fault (`Fault::Fuel`, `Unreachable`, `Barrier`) or a refusal everything is as it was.
 - A buffer bound at two places of a submission is one and the same. Vertices and indices may not come from a buffer that the
@@ -668,9 +673,9 @@ says) and every invocation 2^22 of them.
 
 ### How it is checked
 
-`scripts/test-agx-shaders.sh` runs ten jobs, each with the shaders as `glslang` makes them and after `spirv-opt -O`, on the
+`scripts/test-agx-shaders.sh` runs twelve jobs, each with the shaders as `glslang` makes them and after `spirv-opt -O`, on the
 interpreter and on the machine's Vulkan 1.3 device through `tools/agx-vulkan/shade.cpp`, with the validation layers, and
-compares numbers, pixels and depths. `--keep` writes what the device made to `gfx/shaders/expected`, which the host test
+compares numbers, pixels, depths and marks. `--keep` writes what the device made to `gfx/shaders/expected`, which the host test
 `shaders` compares with where there is no Vulkan. `--compile` makes the SPIR-V anew. With lavapipe (Mesa 25.2.8) all ten agree.
 
 Where a triangle reaches behind the viewer, lavapipe's values for `noperspective` inputs are off the screen, some of them
@@ -689,7 +694,7 @@ and the fuzz target `spirv` change words of these shaders and run what still pas
 
 ### What is open here
 
-- Mip levels and derivatives, multisampling, several colour targets, stencil, indirect draws.
+- Mip levels and derivatives, multisampling, several colour targets, indirect draws.
 - Speed. The interpreter is for comparing and for small pictures; the desktop's own drawing does not go through it.
 
 ## A Vulkan device behind messages (Venus) · 2026-12-29
@@ -725,8 +730,8 @@ What holds:
 How it is checked:
 
 - `scripts/test-agx-venus.sh` talks to the real other side, virglrenderer with its render server and lavapipe behind it, with
-  Vulkan's validation and synchronization layers on. All ten jobs of `gfx/tests/shaders/jobs.rs`, plain and optimized,
-  leave what the interpreter leaves, and the rules in `gfx/tests/compute/rules.rs` (clearing, depths, textures, shaders that write, some 50 refusals)
+  Vulkan's validation and synchronization layers on. All twelve jobs of `gfx/tests/shaders/jobs.rs`, plain and optimized,
+  leave what the interpreter leaves, and the rules in `gfx/tests/compute/rules.rs` (clearing, depths, marks with every comparison and operation, textures, shaders that write, some 50 refusals)
   get the answers they get from the processor in the host test `compute`; nonsense in the stream loses the device within its time limit. The layers found three
   faults the results had not shown: a command buffer begun again without a pool that allows it, and buffers, then images, that were not
   declared shareable. The workflow `agx-vulkan.yml` runs it.

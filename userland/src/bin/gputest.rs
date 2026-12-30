@@ -83,18 +83,26 @@ fn computes(g: &mut Gpu) -> Result<bool, Error> {
 
 const WIDE: u32 = 320;
 const HIGH: u32 = 200;
-/// What is drawn: 40 blocks, near and far, on one picture with depths, and that picture turned over on another, by the numbers
-/// that the things of it have: the pictures, the depths, the corners, the two pipelines, the group of the second.
-fn picture([first, second, depths, corners, blocks, show, group]: [u32; 7]) -> [compute::Pass; 2] {
+/// What is drawn: 40 blocks, near and far, on one picture with depths, which mark where they are; one more over all that where the
+/// marks are odd; and that picture turned over on another. By the numbers that the things of it have: the pictures, the depths, the
+/// corners, the three pipelines, the group of the last.
+fn picture([first, second, depths, corners, blocks, odd, show, group]: [u32; 8]) -> [compute::Pass; 2] {
     let area = Area::new(0, 0, WIDE as usize, HIGH as usize).unwrap_or_else(|_| exit(1));
-    let draw = |pipeline, group, push: Vec<u8>, range| compute::Draw { pipeline, group, push, vertices: alloc::vec![(corners, 0)], indices: None, range, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(WIDE, HIGH), scissor: None };
+    let draw = |pipeline, group, push: Vec<u8>, range| compute::Draw { pipeline, group, push, vertices: alloc::vec![(corners, 0)], indices: None, range, copies: 0..1, base_vertex: 0, viewport: Viewport::whole(WIDE, HIGH), scissor: None, mark: 1 };
     let by = [1.0 / WIDE as f32, -1.0 / HIGH as f32, 0.0, -(HIGH as f32)].iter().flat_map(|f| f.to_le_bytes()).collect();
-    let pass = |target, depth_image, depth, draw| compute::Pass { target, depth_image, area, color: Load::Clear([0.0, 0.2, 0.4, 1.0]), space: ColorSpace::Encoded, depth, draws: alloc::vec![draw] };
-    [pass(first, Some(depths), Load::Clear(1.0), draw(blocks, None, alloc::vec![0; 4], 6..246)), pass(second, None, Load::Keep, draw(show, Some(group), by, 0..6))]
+    let pass = |target, depth_image, depth, stencil, draws| compute::Pass { target, depth_image, area, color: Load::Clear([0.0, 0.2, 0.4, 1.0]), space: ColorSpace::Encoded, depth, stencil, draws };
+    let two = alloc::vec![draw(blocks, None, alloc::vec![0; 4], 6..246), draw(odd, None, alloc::vec![0; 4], 0..6)];
+    [pass(first, Some(depths), Load::Clear(1.0), Load::Clear(4), two), pass(second, None, Load::Keep, Load::Keep, alloc::vec![draw(show, Some(group), by, 0..6)])]
 }
-fn drawing(depth: bool, format: Format) -> Drawing {
+/// How the pipelines of the first picture draw: every block one more, or the other way round where it is behind another.
+fn blocks() -> Drawing {
+    let how = StencilFace { pass: StencilOp::IncrementWrap, depth_fail: StencilOp::Invert, ..StencilFace::NONE };
+    Drawing { depth: Some(Depth { compare: Compare::Less, write: true }), stencil: Some(Stencil::both(how)), ..drawing(Format::Rgba8) }
+}
+fn odd() -> Drawing { Drawing { stencil: Some(Stencil { read: 1, ..Stencil::both(StencilFace { compare: Compare::Equal, ..StencilFace::NONE }) }), ..drawing(Format::Rgba8) } }
+fn drawing(format: Format) -> Drawing {
     let corner = VertexBuffer { stride: 32, per_copy: false, attributes: [0, 1].map(|n| Attribute { location: n, offset: 16 * n, format: VertexFormat::Float(4) }).to_vec() };
-    Drawing { buffers: alloc::vec![corner], topology: Topology::Triangles, cull: Cull::None, front: Front::CounterClockwise, depth: depth.then_some(Depth { compare: Compare::Less, write: true }), blend: ColorBlend::Replace, space: ColorSpace::Encoded, format }
+    Drawing { buffers: alloc::vec![corner], ..Drawing::new(format) }
 }
 fn looks(first: u32) -> Vec<(u32, u32, With)> { alloc::vec![(0, 0, With::TextureAndSampler(first, ColorSpace::Encoded, Sampler::new(Filter::Nearest, Wrap::Edge)))] }
 /// The corners of a block that is all of the picture, then of the others; each in one colour.
@@ -116,28 +124,28 @@ fn corners() -> Vec<u8> {
 /// The second picture as the interpreter in this process draws it.
 fn drawn_here(corners: &[u8]) -> Result<Vec<u8>, compute::Error> {
     let mut w = Worker::<Nowhere>::on_processor(Limits { images: 2 << 20, ..Limits::default() });
-    let (first, second, depths) = (w.image(WIDE, HIGH, Holds::Color(Format::Rgba8))?, w.image(WIDE, HIGH, Holds::Color(Format::Bgra8))?, w.image(WIDE, HIGH, Holds::Depth)?);
+    let (first, second, depths) = (w.image(WIDE, HIGH, Holds::Color(Format::Rgba8))?, w.image(WIDE, HIGH, Holds::Color(Format::Bgra8))?, w.image(WIDE, HIGH, Holds::DepthStencil)?);
     let b = w.buffer(corners.len() as u64, Use::Vertex)?;
     w.write(b, 0, corners)?;
-    let blocks = w.render((PLAIN[0], "main"), (PLAIN[1], "main"), drawing(true, Format::Rgba8))?;
-    let show = w.render((PLAIN[0], "main"), (SHOW, "main"), drawing(false, Format::Bgra8))?;
+    let [blocks, odd] = [blocks(), odd()].map(|how| w.render((PLAIN[0], "main"), (PLAIN[1], "main"), how));
+    let show = w.render((PLAIN[0], "main"), (SHOW, "main"), drawing(Format::Bgra8))?;
     let group = w.group(show, &looks(first))?;
-    for p in picture([first, second, depths, b, blocks, show, group]) { w.pass(&p)?; }
+    for p in picture([first, second, depths, b, blocks?, odd?, show, group]) { w.pass(&p)?; }
     let mut out = alloc::vec![0; (WIDE * HIGH * 4) as usize];
     w.download(second, Area::new(0, 0, WIDE as usize, HIGH as usize).map_err(|_| compute::Error::Range)?, &mut out)?;
     Ok(out)
 }
 fn draws(g: &mut Gpu) -> Result<bool, Error> {
-    use aurora_userland::gpuipc::{BGRA, DEPTH, RGBA};
+    use aurora_userland::gpuipc::{BGRA, DEPTH_MARKS, RGBA};
     let data = corners();
     let t0 = uptime_ms();
-    let (first, second, depths) = (g.image(WIDE, HIGH, RGBA)?, g.image(WIDE, HIGH, BGRA)?, g.image(WIDE, HIGH, DEPTH)?);
+    let (first, second, depths) = (g.image(WIDE, HIGH, RGBA)?, g.image(WIDE, HIGH, BGRA)?, g.image(WIDE, HIGH, DEPTH_MARKS)?);
     let b = g.buffer(data.len() as u32, Kind::Vertex)?;
     g.write(b, 0, &data)?;
-    let blocks = g.render(PLAIN[0], PLAIN[1], &wire::drawing(&drawing(true, Format::Rgba8)))?;
-    let show = g.render(PLAIN[0], SHOW, &wire::drawing(&drawing(false, Format::Bgra8)))?;
+    let (blocks, odd) = (g.render(PLAIN[0], PLAIN[1], &wire::drawing(&blocks()))?, g.render(PLAIN[0], PLAIN[1], &wire::drawing(&odd()))?);
+    let show = g.render(PLAIN[0], SHOW, &wire::drawing(&drawing(Format::Bgra8)))?;
     let group = g.group_of(show, &wire::group(&looks(first.0)))?;
-    let passes = picture([first.0, second.0, depths.0, b.0, blocks.0, show.0, group.0]).map(|p| wire::pass(&p));
+    let passes = picture([first.0, second.0, depths.0, b.0, blocks.0, odd.0, show.0, group.0]).map(|p| wire::pass(&p));
     let t1 = uptime_ms();
     for _ in 0..8 { for p in &passes { g.pass(p)?; } }
     let mut out = alloc::vec![0; (WIDE * HIGH * 4) as usize];
@@ -145,14 +153,14 @@ fn draws(g: &mut Gpu) -> Result<bool, Error> {
     Line::new().s("gputest: 8 times two pictures of 320x200 in ").u(uptime_ms() - t1).s(" ms, made ready in ").u(t1 - t0).s(" ms").say();
     let mut good = drawn_here(&data).is_ok_and(|h| h == out);
     // A picture on itself, a pass that is cut off, corners that are not there: refused, and nothing else.
-    let mut wrong = wire::pass(&picture([second.0, first.0, depths.0, b.0, blocks.0, show.0, group.0])[1]);
+    let mut wrong = wire::pass(&picture([second.0, first.0, depths.0, b.0, blocks.0, odd.0, show.0, group.0])[1]);
     good &= g.pass(&wrong) == Err(Error::Wrong);
     wrong.truncate(wrong.len() - 4);
     good &= g.pass(&wrong) == Err(Error::Wrong);
-    good &= g.pass(&wire::pass(&picture([first.0, second.0, depths.0, depths.0, blocks.0, show.0, group.0])[0])) == Err(Error::Wrong);
-    good &= g.render(PLAIN[1], PLAIN[0], &wire::drawing(&drawing(false, Format::Rgba8))).is_err() && g.image(20000, 1, RGBA) == Err(Error::Limit);
+    good &= g.pass(&wire::pass(&picture([first.0, second.0, depths.0, depths.0, blocks.0, odd.0, show.0, group.0])[0])) == Err(Error::Wrong);
+    good &= g.render(PLAIN[1], PLAIN[0], &wire::drawing(&drawing(Format::Rgba8))).is_err() && g.image(20000, 1, RGBA) == Err(Error::Limit);
     for i in [first, second, depths] { g.drop_image(i)?; }
-    for p in [blocks, show] { g.drop_pipeline(p)?; }
+    for p in [blocks, odd, show] { g.drop_pipeline(p)?; }
     g.drop_buffer(b)?;
     g.drop_group(group)?;
     Ok(good)

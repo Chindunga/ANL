@@ -12,7 +12,7 @@
 //! [`Answer`] with the same number. What is larger is in the shared memory. Things are named by the numbers the answers give;
 //! a number is never given twice, and never 0. Neither side trusts the other: what is in the shared memory is copied before it is looked at.
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const PAGES: u64 = DATA_BYTES as u64 / 4096;
 pub const BYTES: usize = DATA_BYTES;
 pub const DATA_BYTES: usize = 1 << 20;
@@ -46,7 +46,7 @@ pub const GROUP: u32 = 7;
 pub const RUN: u32 = 8;
 
 /// (From here on: version 2. How the longer descriptions are written is in `gfx/src/agx/compute/wire.rs`.)
-/// An image of `a` x `b` pixels, clear or as far as can be, that holds `c` = [`RGBA`], [`BGRA`] or [`DEPTH`]. Answer: `a` is its number.
+/// An image of `a` x `b` pixels, clear or as far as can be, that holds `c` = [`RGBA`], [`BGRA`], [`DEPTH`] or [`DEPTH_MARKS`]. Answer: `a` is its number.
 pub const IMAGE: u32 = 9;
 /// The pixels of a part of image `a`, row after row, 4 bytes each: from the shared memory, or into it. The part begins at
 /// column `b & 0xFFFF`, row `b >> 16`, and is `c & 0xFFFF` wide and `c >> 16` high.
@@ -67,6 +67,8 @@ pub const INDEX: u32 = 4;
 pub const RGBA: u32 = 1;
 pub const BGRA: u32 = 2;
 pub const DEPTH: u32 = 3;
+/// The same with a mark of 8 bits for each pixel, all 0 at first (version 3; and in `RENDER` and `PASS` what is done with them).
+pub const DEPTH_MARKS: u32 = 4;
 pub const ON_PROCESSOR: u32 = 0;
 pub const ON_DEVICE: u32 = 1;
 

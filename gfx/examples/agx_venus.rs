@@ -144,7 +144,8 @@ fn main() -> ExitCode {
             let t0 = Instant::now();
             let got = match run::run(&mut w, &job, optimized) { Ok(g) => g, Err(e) => { println!("{}: {e:?}", job.name); wrong += 1; break; } };
             let ms = t0.elapsed().as_secs_f32() * 1000.0;
-            let want: HashMap<_, _> = job.run(optimized).unwrap().into_iter().collect();
+            // (Marks do not leave the device. rules.rs looks at them by drawing.)
+            let want: HashMap<_, _> = job.run(optimized).unwrap().into_iter().filter(|r| !r.0.ends_with(".stencil")).collect();
             if got.len() != want.len() { println!("{}: {} results, not {}", job.name, got.len(), want.len()); wrong += 1; }
             for (name, g) in &got {
                 match job.near.check(name, g, &want[name]) { Ok(()) => { println!("{name}{}: the same as the interpreter's ({} bytes, {ms:.1} ms)", if optimized { " (optimized)" } else { "" }, g.len()); same += 1; } Err(e) => { println!("{e}"); wrong += 1; } }

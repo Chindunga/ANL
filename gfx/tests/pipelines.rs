@@ -55,7 +55,7 @@ impl World {
         d
     }
     fn pass(&mut self, color: Load<[f32; 4]>, depth: Load<f32>, draws: Vec<Draw>) -> Result<u64, RunError> {
-        let pass = Pass { area: Area::new(0, 0, W as usize, H as usize).unwrap(), color, space: ColorSpace::Encoded, depth, draws };
+        let pass = Pass { area: Area::new(0, 0, W as usize, H as usize).unwrap(), color, space: ColorSpace::Encoded, depth, stencil: Load::Keep, draws };
         self.queue.submit_shaded_pass(&pass, &mut self.images, &mut self.buffers, self.target, Some(&mut self.depth))
     }
     fn go(&mut self, draws: Vec<Draw>) { self.pass(Load::Clear([0.0; 4]), Load::Clear(1.0), draws).unwrap(); }
@@ -248,7 +248,7 @@ fn nothing_is_drawn_outside_the_scissor_and_the_area() {
         let (x, y) = (i as u32 % W, i as u32 / W);
         assert_eq!(p[0] == 255, (3..8).contains(&x) && y >= 2, "({x}, {y})");
     }
-    let pass = Pass { area: Area::new(4, 0, 2, 4).unwrap(), color: Load::Clear(GREEN), space: ColorSpace::Encoded, depth: Load::Keep, draws: vec![] };
+    let pass = Pass { area: Area::new(4, 0, 2, 4).unwrap(), color: Load::Clear(GREEN), space: ColorSpace::Encoded, depth: Load::Keep, stencil: Load::Keep, draws: vec![] };
     w.queue.submit_shaded_pass(&pass, &mut w.images, &mut w.buffers, w.target, None).unwrap();
     assert_eq!(w.bytes().iter().filter(|p| p[1] == 255).count(), 8);
 }
@@ -392,7 +392,7 @@ fn a_draw_is_checked_with_the_resources_of_the_moment() {
     let other = pipeline(plain(|h| h.format = Format::Bgra8));
     no(&mut w, &|d| d.pipeline = other.clone(), RunError::Target { draw: 1 });
     // Not without a depth image, nor with one of another size.
-    let pass = Pass { area: Area::new(0, 0, 1, 1).unwrap(), color: Load::Keep, space: ColorSpace::Encoded, depth: Load::Keep, draws: vec![good.clone()] };
+    let pass = Pass { area: Area::new(0, 0, 1, 1).unwrap(), color: Load::Keep, space: ColorSpace::Encoded, depth: Load::Keep, stencil: Load::Keep, draws: vec![good.clone()] };
     assert_eq!(w.queue.submit_shaded_pass(&pass, &mut w.images, &mut w.buffers, w.target, None), Err(RunError::Target { draw: 0 }));
     let mut small = DepthImage::new(W, H - 1).unwrap();
     assert_eq!(w.queue.submit_shaded_pass(&pass, &mut w.images, &mut w.buffers, w.target, Some(&mut small)), Err(RunError::Target { draw: 0 }));

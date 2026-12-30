@@ -134,12 +134,14 @@ pub struct Device<H: Host> {
 pub struct Adapter { pub properties: Properties, pub memories: Memories, pub family: u32,
     /// Whether it draws, too: its queue does, and it has depth images.
     pub draws: bool,
+    /// Whether its depth images can have marks.
+    pub marks: bool,
     /// What it can do that not every device can, of what AGX uses: a bit for each feature (call.rs has their numbers).
     pub features: u64,
     /// How its memory is shared.
     way: u32,
     /// The same for images, by [`draw::HOLDS`]; none where they need not be shared.
-    image_ways: [Option<u32>; 3],
+    image_ways: [Option<u32>; draw::HOLDS.len()],
     /// The newest version of Vulkan both sides speak.
     pub version: u32 }
 
@@ -189,14 +191,15 @@ impl<H: Host> Device<H> {
         went(how)?;
         let mut best: Option<(u32, call::PhysicalDevice, Adapter)> = None;
         for &d in &ids[..n] {
-            let (properties, families, memories, features, depth) = ask(&mut host, &mut s, Until::Called,
-                |s| { call::properties(s, d); call::queue_families(s, d, MOST_FAMILIES); call::memories(s, d); call::features(s, d); call::format(s, d, draw::DEPTH_FORMAT) },
-                |r| Ok((call::properties_answer(r)?, call::queue_families_answer(r, MOST_FAMILIES)?, call::memories_answer(r)?, call::features_answer(r)?, call::format_answer(r)?)))?;
+            let (properties, families, memories, features, depth, marks) = ask(&mut host, &mut s, Until::Called,
+                |s| { call::properties(s, d); call::queue_families(s, d, MOST_FAMILIES); call::memories(s, d); call::features(s, d); call::format(s, d, draw::DEPTH_FORMAT); call::format(s, d, draw::MARKS_FORMAT) },
+                |r| Ok((call::properties_answer(r)?, call::queue_families_answer(r, MOST_FAMILIES)?, call::memories_answer(r)?, call::features_answer(r)?, call::format_answer(r)?, call::format_answer(r)?)))?;
             let version = version.min(properties.version);
             // One queue for everything, if there is one.
             let can = |what: u32| families.iter().position(|f| f.0 & what == what && f.1 > 0);
             let all = can(call::QUEUE_COMPUTE | call::QUEUE_GRAPHICS);
             let draws = all.is_some() && depth & call::FORMAT_DEPTH == call::FORMAT_DEPTH;
+            let marks = draws && marks & call::FORMAT_DEPTH == call::FORMAT_DEPTH;
             let family = all.or_else(|| can(call::QUEUE_COMPUTE));
             let shared = memories.kinds.iter().any(|k| k.0 & SHARED == SHARED);
             let (Some(family), true) = (family, shared && version >= VERSION_1_1) else { continue };
@@ -206,14 +209,14 @@ impl<H: Host> Device<H> {
             }
             let Some(way) = way else { continue };
             // The other side makes all memory that this side could see shareable. Where that is all there is, images must say so.
-            let mut ways = [None; 3];
+            let mut ways = [None; draw::HOLDS.len()];
             if memories.kinds.iter().all(|k| k.0 & call::MEMORY_VISIBLE != 0) {
                 for (to, holds) in ways.iter_mut().zip(draw::HOLDS) {
                     if ask(&mut host, &mut s, Until::Called, |s| call::image_shareable(s, d, draw::kind(holds), way), call::image_shareable_answer)? { *to = Some(way); }
                 }
             }
             let rank = match properties.kind { 2 => 4, 1 => 3, 3 => 2, 4 => 1, _ => 0 };
-            if best.as_ref().is_none_or(|b| rank > b.0) { best = Some((rank, d, Adapter { properties, memories, family: family as u32, draws, features: features & FEATURES, way, image_ways: ways, version })); }
+            if best.as_ref().is_none_or(|b| rank > b.0) { best = Some((rank, d, Adapter { properties, memories, family: family as u32, draws, marks, features: features & FEATURES, way, image_ways: ways, version })); }
         }
         let Some((_, physical, adapter)) = best else { return Err(Error::NoDevice) };
         let (device, queue, pool, commands) = (call::Device(name()), call::Queue(name()), call::CommandPool(name()), call::Commands(name()));
@@ -258,7 +261,7 @@ impl<H: Host> Device<H> {
         while let Some(i) = self.pipelines.iter().position(|p| Arc::strong_count(p) == 1) {
             let p = self.pipelines.swap_remove(i);
             self.tell(|s| { 
-                for x in [Some(p.pipeline), p.beside_depth()].into_iter().flatten() { call::destroy_pipeline(s, d, x); }
+                for x in [Some(p.pipeline)].into_iter().chain(p.others()).flatten() { call::destroy_pipeline(s, d, x); }
                 self::gone(s, d, &p.modules, &p.sets, Some(p.layout));
             });
         }
@@ -421,8 +424,8 @@ impl<H: Host> Device<H> {
                     (what, Source::Buffer { buffer: b.0.buffer, at: 0, bytes: b.0.bytes })
                 }
                 (Kind::Sampler, Given::Sampler(x)) => (Descriptor::Sampler, seen(call::View(0), self.sampler(x)?, Arranged::Undefined)),
-                (Kind::Texture, Given::Texture(i, space)) if i.holds() != Holds::Depth => { draw::need(&mut images, &i.0, Arranged::Read)?; (Descriptor::Texture, seen(i.view(space), call::Sampler(0), Arranged::Read)) }
-                (Kind::TextureAndSampler, Given::TextureAndSampler(i, space, x)) if i.holds() != Holds::Depth => { draw::need(&mut images, &i.0, Arranged::Read)?; (Descriptor::TextureAndSampler, seen(i.view(space), self.sampler(x)?, Arranged::Read)) }
+                (Kind::Texture, Given::Texture(i, space)) if matches!(i.holds(), Holds::Color(_)) => { draw::need(&mut images, &i.0, Arranged::Read)?; (Descriptor::Texture, seen(i.view(space), call::Sampler(0), Arranged::Read)) }
+                (Kind::TextureAndSampler, Given::TextureAndSampler(i, space, x)) if matches!(i.holds(), Holds::Color(_)) => { draw::need(&mut images, &i.0, Arranged::Read)?; (Descriptor::TextureAndSampler, seen(i.view(space), self.sampler(x)?, Arranged::Read)) }
                 (Kind::Image, Given::Image(i)) if i.holds() == Holds::Color(crate::agx::Format::Rgba8) => {
                     draw::need(&mut images, &i.0, Arranged::General)?;
                     stored.push((i.id(), true));

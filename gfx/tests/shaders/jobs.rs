@@ -14,13 +14,13 @@ pub enum Res {
 }
 pub struct Vertices { pub stride: u32, pub per_copy: bool, pub attributes: Vec<(u32, u32, VertexFormat)>, pub data: Vec<u8> }
 pub struct Picture {
-    pub shaders: [&'static str; 2], pub size: (u32, u32), pub clear: [f32; 4], pub depth: Option<Depth>, pub vertices: Vec<Vertices>, pub indices: Option<(IndexFormat, Vec<u8>)>,
+    pub shaders: [&'static str; 2], pub size: (u32, u32), pub clear: [f32; 4], pub depth: Option<Depth>, /** With the mark of the draw, and the marks at first. */ pub stencil: Option<(Stencil, u8, u8)>, pub vertices: Vec<Vertices>, pub indices: Option<(IndexFormat, Vec<u8>)>,
     pub count: u32, pub copies: u32, pub first: u32, pub base: i32, pub topology: Topology, pub cull: Cull, pub front: Front, pub blend: ColorBlend, pub space: ColorSpace,
     pub viewport: Option<Viewport>, pub scissor: Option<(u32, u32, u32, u32)>,
 }
 impl Default for Picture {
     fn default() -> Self {
-        Self { shaders: ["world.vert", "world.frag"], size: (96, 72), clear: [0.0, 0.0, 0.0, 1.0], depth: None, vertices: Vec::new(), indices: None, count: 0, copies: 1, first: 0, base: 0, topology: Topology::Triangles,
+        Self { shaders: ["world.vert", "world.frag"], size: (96, 72), clear: [0.0, 0.0, 0.0, 1.0], depth: None, stencil: None, vertices: Vec::new(), indices: None, count: 0, copies: 1, first: 0, base: 0, topology: Topology::Triangles,
             cull: Cull::None, front: Front::CounterClockwise, blend: ColorBlend::Replace, space: ColorSpace::Encoded, viewport: None, scissor: None }
     }
 }
@@ -78,6 +78,7 @@ impl Ready {
         if let What::Draw(_, target, depth) = &self.what {
             out.push((format!("{}.color", self.name), pixels(*target, ImageState::ColorAttachment)));
             out.push((format!("{}.depth", self.name), floats(depth.values())));
+            if let Some(marks) = depth.marks() { out.push((format!("{}.stencil", self.name), marks.to_vec())); }
         }
         for (at, b) in &self.bound {
             let name = format!("{}.{}.{}.out", self.name, at.0, at.1);
@@ -120,7 +121,13 @@ impl Job {
                 }
                 if let Some((f, data)) = &p.indices { writeln!(t, "indices {} {n}.indices", if *f == IndexFormat::U16 { 16 } else { 32 }).unwrap(); files.push((format!("{n}.indices"), data.clone())); }
                 writeln!(t, "draw {} {} {} {}", p.count, p.copies, p.first, p.base).unwrap();
-                let compare = p.depth.map_or(-1, |d| match d.compare { Compare::Never => 0, Compare::Less => 1, Compare::Equal => 2, Compare::LessEqual => 3, Compare::Greater => 4, Compare::NotEqual => 5, Compare::GreaterEqual => 6, Compare::Always => 7 });
+                let how = |c| match c { Compare::Never => 0, Compare::Less => 1, Compare::Equal => 2, Compare::LessEqual => 3, Compare::Greater => 4, Compare::NotEqual => 5, Compare::GreaterEqual => 6, Compare::Always => 7 };
+                let compare = p.depth.map_or(-1, |d| how(d.compare));
+                if let Some((s, mark, first)) = &p.stencil {
+                    let op = |o| match o { StencilOp::Keep => 0, StencilOp::Zero => 1, StencilOp::Replace => 2, StencilOp::IncrementClamp => 3, StencilOp::DecrementClamp => 4, StencilOp::Invert => 5, StencilOp::IncrementWrap => 6, StencilOp::DecrementWrap => 7 };
+                    let [front, back] = [s.front, s.back].map(|f| format!("{} {} {} {}", op(f.fail), op(f.pass), op(f.depth_fail), how(f.compare)));
+                    writeln!(t, "stencil {n}.stencil {first} {mark} {} {} {front} {back}", s.read, s.write).unwrap();
+                }
                 writeln!(t, "state {} {} {} {compare} {} {}", u32::from(p.topology == Topology::Strip), match p.cull { Cull::None => 0, Cull::Front => 1, Cull::Back => 2 }, u32::from(p.front == Front::Clockwise), u32::from(p.depth.is_some_and(|d| d.write)),
                     match p.blend { ColorBlend::Replace => 0, ColorBlend::Over => 1, ColorBlend::Premultiplied => 2, ColorBlend::Add => 3 }).unwrap();
                 if p.space == ColorSpace::Srgb { writeln!(t, "srgb").unwrap(); }
@@ -166,18 +173,18 @@ impl Job {
                 let layout = Arc::new(Layout::of(&[&vs, &fs]).unwrap());
                 let how = Drawing {
                     buffers: p.vertices.iter().map(|v| VertexBuffer { stride: v.stride, per_copy: v.per_copy, attributes: v.attributes.iter().map(|&(location, offset, format)| Attribute { location, offset, format }).collect() }).collect(),
-                    topology: p.topology, cull: p.cull, front: p.front, depth: p.depth, blend: p.blend, space: p.space, format: Format::Rgba8,
+                    topology: p.topology, cull: p.cull, front: p.front, depth: p.depth, stencil: p.stencil.map(|s| s.0), blend: p.blend, space: p.space, format: Format::Rgba8,
                 };
                 let vertex_buffers = p.vertices.iter().map(|v| (buffer(Usage::VERTEX, &v.data), 0)).collect();
                 let indices = p.indices.as_ref().map(|(f, data)| (buffer(Usage::INDEX, data), 0, *f));
                 let d = Draw {
                     groups: groups(&layout, &buffers), pipeline: Arc::new(RenderPipeline::new(layout, vs, fs, how).unwrap()), push: self.push.clone(), vertex_buffers, indices, range: p.first..p.first + p.count, copies: 0..p.copies, base_vertex: p.base,
-                    viewport: p.viewport.unwrap_or(Viewport::whole(p.size.0, p.size.1)), scissor: p.scissor.map(|s| Area::new(s.0 as usize, s.1 as usize, s.2 as usize, s.3 as usize).unwrap()),
+                    viewport: p.viewport.unwrap_or(Viewport::whole(p.size.0, p.size.1)), scissor: p.scissor.map(|s| Area::new(s.0 as usize, s.1 as usize, s.2 as usize, s.3 as usize).unwrap()), mark: p.stencil.map_or(0, |s| s.1),
                 };
                 let target = images.create(ImageDesc::new(p.size.0, p.size.1, Format::Rgba8)).unwrap();
                 images.barrier(target, ImageBarrier { before: ImageState::Undefined, after: ImageState::ColorAttachment }).unwrap();
-                let depth = DepthImage::new(p.size.0, p.size.1).unwrap();
-                let pass = Pass { area: Area::new(0, 0, p.size.0 as usize, p.size.1 as usize).unwrap(), color: Load::Clear(p.clear), space: p.space, depth: Load::Clear(1.0), draws: vec![d] };
+                let depth = if p.stencil.is_some() { DepthImage::with_marks(p.size.0, p.size.1) } else { DepthImage::new(p.size.0, p.size.1) }.unwrap();
+                let pass = Pass { area: Area::new(0, 0, p.size.0 as usize, p.size.1 as usize).unwrap(), color: Load::Clear(p.clear), space: p.space, depth: Load::Clear(1.0), stencil: p.stencil.map_or(Load::Keep, |s| Load::Clear(s.2)), draws: vec![d] };
                 What::Draw(pass, target, depth)
             }
         };
@@ -190,6 +197,11 @@ impl Near {
     pub fn check(self, name: &str, got: &[u8], want: &[u8]) -> Result<(), String> {
         if got.len() != want.len() { return Err(format!("{name}: {} bytes, not {}", got.len(), want.len())); }
         let word = |b: &[u8]| u32::from_le_bytes(b.try_into().unwrap());
+        // Marks are as good as the depths they depend on: each the same, but for a few pixels.
+        if name.ends_with(".stencil") {
+            let (off, few) = (got.iter().zip(want).filter(|(a, b)| a != b).count(), match self { Near::Pixels(_, n) => n, _ => 0 });
+            return if off * 1000 > few * got.len() { Err(format!("{name}: {off} of {} marks differ", got.len())) } else { Ok(()) };
+        }
         let pairs = got.chunks_exact(4).zip(want.chunks_exact(4)).enumerate();
         match if name.ends_with(".depth") { Near::Depths(2.0e-5, match self { Near::Pixels(_, n) => n, _ => 0 }) } else { self } {
             Near::Exact => for (i, (g, w)) in pairs { if g != w { return Err(format!("{name}: word {i} is {:#x}, not {:#x}", word(g), word(w))); } },
@@ -310,6 +322,16 @@ pub fn all() -> Vec<Job> {
     jobs.push(world("strip", &mut r, [0.4, 0.8, 1.0, 1.0], view(1.0, 0.2, 0.5, 4.0), 0.05, ColorSpace::Srgb, |p| {
         (p.blend, p.topology, p.first, p.count, p.base, p.copies, p.cull) = (ColorBlend::Add, Topology::Strip, 3, 21, 1, 1, Cull::Front);
         p.indices = Some((IndexFormat::U32, words(&(0..24).map(|i| (i * 7 + 3) % 23).collect::<Vec<_>>())));
+    }));
+    // How often something is there, in front of what was drawn before and behind it, by the sides that are seen; and only so often is drawn.
+    let face = |compare, fail, depth_fail, pass| StencilFace { compare, fail, depth_fail, pass };
+    jobs.push(world("counted", &mut r, [0.9, 0.7, 1.0, 1.0], view(0.4, -0.7, 0.5, 5.0), 0.05, ColorSpace::Encoded, |p| {
+        let (front, back) = (face(Compare::Always, StencilOp::Keep, StencilOp::Invert, StencilOp::IncrementWrap), face(Compare::Always, StencilOp::Keep, StencilOp::DecrementWrap, StencilOp::IncrementClamp));
+        (p.cull, p.stencil) = (Cull::None, Some((Stencil { front, back, read: 255, write: 0x7F }, 0, 0x81)));
+    }));
+    jobs.push(world("masked", &mut r, [0.8, 1.0, 0.5, 0.7], view(-1.1, 0.6, 0.5, 5.0), 0.05, ColorSpace::Srgb, |p| {
+        let (front, back) = (face(Compare::Greater, StencilOp::DecrementClamp, StencilOp::Zero, StencilOp::IncrementClamp), face(Compare::NotEqual, StencilOp::Invert, StencilOp::Keep, StencilOp::Replace));
+        (p.cull, p.depth, p.blend, p.stencil) = (Cull::None, None, ColorBlend::Over, Some((Stencil { front, back, read: 0x03, write: 0xFF }, 0x42, 0xF0)));
     }));
     jobs
 }

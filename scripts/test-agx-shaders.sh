@@ -27,5 +27,5 @@ if grep -Ei 'validation error|VUID-|SYNC-HAZARD|failed to load layer' "$out/vali
 "${jobs[@]}" compare "$out"
 if [ -n "$keep" ]; then
     mkdir -p gfx/shaders/expected
-    for f in "$out"/*.out "$out"/*.color "$out"/*.depth; do cp "$f" gfx/shaders/expected/; done
+    for f in "$out"/*.out "$out"/*.color "$out"/*.depth "$out"/*.stencil; do cp "$f" gfx/shaders/expected/; done
 fi

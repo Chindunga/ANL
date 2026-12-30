@@ -1,5 +1,5 @@
 //! What an app asks of the GPU worker, against the worker's own side of it (`gfx::agx::compute::serve`) on the processor.
-use appkit::gpu::{Area, Attribute, Bound, ColorBlend, ColorSpace, Compare, Cull, Depth, Draw, Drawing, Error, Filter, Format, Front, Gone, IndexFormat, Kind, Load, Pass, Queue, Said, Sampler, Topology, VertexBuffer, VertexFormat, Viewport, What, Wire, Wrap, PART};
+use appkit::gpu::{Area, Attribute, Bound, ColorSpace, Compare, Depth, Draw, Drawing, Error, Filter, Format, Gone, IndexFormat, Kind, Load, Pass, Queue, Said, Sampler, Stencil, StencilFace, StencilOp, VertexBuffer, VertexFormat, Viewport, What, Wire, Wrap, PART};
 use gfx::agx::compute::{serve::{ipc, serve, Shared}, Limits, Nowhere, Worker};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -150,7 +150,7 @@ fn the_shader_of_the_fractals_app() {
 macro_rules! shader { ($n:literal) => { include_bytes!(concat!("../../gfx/shaders/", $n, ".o.spv")) } }
 fn drawing(depth: Option<Depth>) -> Drawing {
     let corner = VertexBuffer { stride: 32, per_copy: false, attributes: [0, 1].map(|n| Attribute { location: n, offset: 16 * n, format: VertexFormat::Float(4) }).to_vec() };
-    Drawing { buffers: vec![corner], topology: Topology::Triangles, cull: Cull::None, front: Front::CounterClockwise, depth, blend: ColorBlend::Replace, space: ColorSpace::Encoded, format: Format::Rgba8 }
+    Drawing { buffers: vec![corner], depth, ..Drawing::new(Format::Rgba8) }
 }
 fn area(x: usize, y: usize, w: usize, h: usize) -> Area { Area::new(x, y, w, h).unwrap() }
 
@@ -166,7 +166,7 @@ fn a_picture_is_drawn_and_shown_in_another() {
     q.write(order, 0, [0u16, 1, 2, 2, 1, 3].iter().flat_map(|i| i.to_le_bytes()).collect());
     let whole = Viewport::whole(8, 8);
     let d = Draw { push: vec![0; 4], vertices: vec![(corners, 0)], indices: Some((order, 0, IndexFormat::U16)), scissor: Some(area(2, 0, 6, 8)), ..Draw::new(p, whole, 0..6) };
-    let pass = Pass { target: a, depth_image: Some(z), area: area(0, 0, 8, 8), color: Load::Clear([0.0, 0.0, 0.0, 1.0]), space: ColorSpace::Encoded, depth: Load::Clear(1.0), draws: vec![d] };
+    let pass = Pass { depth_image: Some(z), color: Load::Clear([0.0, 0.0, 0.0, 1.0]), depth: Load::Clear(1.0), draws: vec![d], ..Pass::new(a, area(0, 0, 8, 8)) };
     let drawn = q.pass(pass.clone());
     let show = q.render((shader!("plain.vert"), "main"), (shader!("show.frag"), "main"), drawing(None));
     let g = q.group(show, &[(0, 0, Bound::TextureAndSampler(a, ColorSpace::Encoded, Sampler::new(Filter::Nearest, Wrap::Repeat)))]);
@@ -180,6 +180,35 @@ fn a_picture_is_drawn_and_shown_in_another() {
     let floats = |f: [f32; 2]| f.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
     assert_eq!(s[1..3], [Said::Done(drawn), Said::Done(shown)]);
     assert_eq!(s[3..], [Said::Refused(What::Run(on_itself), Error::Wrong), Said::Data(one, [black, blue].concat()), Said::Data(two, [black, blue].concat()), Said::Data(deep, floats([1.0, 0.25]))]);
+}
+
+/// A square is marked, and the next is drawn beside the marks only: with a depth image that has them, and with none else.
+#[test]
+fn marks_say_where_is_drawn() {
+    let mut q = Queue::new(Line::new(Limits::default()));
+    let by = |stencil| Drawing { stencil: Some(stencil), ..drawing(None) };
+    let mut shaders = |how| q.render((shader!("plain.vert"), "main"), (shader!("plain.frag"), "main"), how);
+    let mark = shaders(by(Stencil::both(StencilFace { pass: StencilOp::Replace, ..StencilFace::NONE })));
+    let beside = shaders(by(Stencil::both(StencilFace { compare: Compare::NotEqual, ..StencilFace::NONE })));
+    let (a, z, plain) = (q.image(8, 8, Format::Rgba8), q.depth_stencil_image(8, 8), q.depth_image(8, 8));
+    let corners = q.buffer(128, Kind::Vertex);
+    q.write(corners, 0, [[-1.0f32, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]].iter().flat_map(|c| [c[0], c[1], 0.25, 1.0, 0.2, 0.4, 0.6, 1.0]).flat_map(f32::to_le_bytes).collect());
+    let order = q.buffer(12, Kind::Index);
+    q.write(order, 0, [0u16, 1, 2, 2, 1, 3].iter().flat_map(|i| i.to_le_bytes()).collect());
+    let square = |p, x, y| Draw { push: vec![0; 4], vertices: vec![(corners, 0)], indices: Some((order, 0, IndexFormat::U16)), mark: 7, ..Draw::new(p, Viewport { x, y, width: 4.0, height: 4.0, near: 0.0, far: 1.0 }, 0..6) };
+    let pass = Pass { depth_image: Some(z), color: Load::Clear([0.0; 4]), stencil: Load::Clear(1), draws: vec![square(mark, 0.0, 0.0)], ..Pass::new(a, area(0, 0, 8, 8)) };
+    let (one, two) = (q.pass(pass.clone()), q.pass(Pass { color: Load::Clear([0.0; 4]), stencil: Load::Keep, draws: vec![square(beside, 2.0, 2.0)], ..pass.clone() }));
+    let (without, nowhere) = (q.pass(Pass { depth_image: Some(plain), stencil: Load::Keep, ..pass.clone() }), q.pass(Pass { depth_image: Some(plain), draws: vec![], ..pass.clone() }));
+    let got = q.download(a, area(0, 0, 8, 8));
+    let s = all(&mut q);
+    assert_eq!(s[1..5], [Said::Done(one), Said::Done(two), Said::Refused(What::Run(without), Error::Wrong), Said::Refused(What::Run(nowhere), Error::Wrong)]);
+    let Said::Data(r, d) = &s[5] else { panic!("{:?}", s[5]) };
+    assert_eq!(*r, got);
+    for (i, p) in d.chunks(4).enumerate() {
+        let (x, y) = (i % 8, i / 8);
+        let here = (2..6).contains(&x) && (2..6).contains(&y) && !(x < 4 && y < 4);
+        assert_eq!(p, if here { [51, 102, 153, 255] } else { [0; 4] }, "at {x}, {y}");
+    }
 }
 
 #[test]
@@ -202,7 +231,7 @@ fn large_images_go_in_parts_and_only_whole() {
     let far = q.download(i, area(1 << 20, 0, 2, 1));
     let huge = q.image(1400, 1400, Format::Rgba8);
     let none = q.download(huge, area(0, 0, 1, 1));
-    let on = q.pass(Pass { target: huge, depth_image: None, area: area(0, 0, 1, 1), color: Load::Keep, space: ColorSpace::Encoded, depth: Load::Keep, draws: vec![] });
+    let on = q.pass(Pass::new(huge, area(0, 0, 1, 1)));
     q.drop_image(i);
     let gone = q.download(i, area(0, 0, 1, 1));
     let no = |w, e| Said::Refused(w, e);

@@ -14,24 +14,30 @@ impl Rng {
     fn area(&mut self) -> Area { Area::new(self.next() as usize % 900, self.next() as usize % 900, self.next() as usize % 900 + 1, self.next() as usize % 900 + 1).unwrap() }
     fn sampler(&mut self) -> Sampler { let w = [Wrap::Edge, Wrap::Repeat, Wrap::Mirror, Wrap::Border]; Sampler { filter: self.of(&[Filter::Nearest, Filter::Linear]), wrap: [self.of(&w), self.of(&w)] } }
 }
+const COMPARES: [Compare; 8] = [Compare::Never, Compare::Less, Compare::Equal, Compare::LessEqual, Compare::Greater, Compare::NotEqual, Compare::GreaterEqual, Compare::Always];
+fn face(r: &mut Rng) -> StencilFace {
+    let ops = [StencilOp::Keep, StencilOp::Zero, StencilOp::Replace, StencilOp::IncrementClamp, StencilOp::DecrementClamp, StencilOp::Invert, StencilOp::IncrementWrap, StencilOp::DecrementWrap];
+    StencilFace { compare: r.of(&COMPARES), fail: r.of(&ops), depth_fail: r.of(&ops), pass: r.of(&ops) }
+}
 fn drawing(r: &mut Rng) -> Drawing {
     use VertexFormat::*;
-    let compare = [Compare::Never, Compare::Less, Compare::Equal, Compare::LessEqual, Compare::Greater, Compare::NotEqual, Compare::GreaterEqual, Compare::Always];
     let formats = [Float(1), Float(4), Int(2), Uint(3), Uint(1), Unorm8x4, Snorm8x4, Uint8x4, Unorm16x2, Snorm16x2, Float16x2];
     Drawing {
         buffers: r.list(3, |r| VertexBuffer { stride: r.next(), per_copy: r.yes(), attributes: r.list(4, |r| Attribute { location: r.next(), offset: r.next(), format: r.of(&formats) }) }),
         topology: r.of(&[Topology::Triangles, Topology::Strip]), cull: r.of(&[Cull::None, Cull::Front, Cull::Back]), front: r.of(&[Front::CounterClockwise, Front::Clockwise]),
-        depth: r.maybe(|r| Depth { compare: r.of(&compare), write: r.yes() }), blend: r.of(&[ColorBlend::Replace, ColorBlend::Over, ColorBlend::Premultiplied, ColorBlend::Add]),
+        depth: r.maybe(|r| Depth { compare: r.of(&COMPARES), write: r.yes() }), stencil: r.maybe(|r| Stencil { front: face(r), back: face(r), read: r.next() as u8, write: r.next() as u8 }), blend: r.of(&[ColorBlend::Replace, ColorBlend::Over, ColorBlend::Premultiplied, ColorBlend::Add]),
         space: r.space(), format: r.of(&[Format::Rgba8, Format::Bgra8]),
     }
 }
 fn pass(r: &mut Rng) -> Pass {
-    let draw = |r: &mut Rng| Draw {
+    // (Some have no marks at all.)
+    let marks = if r.yes() { 255 } else { 0 };
+    let draw = move |r: &mut Rng| Draw {
         pipeline: r.id(), group: r.maybe(Rng::id), push: r.list(40, |r| r.next() as u8), vertices: r.list(3, |r| (r.id(), r.next())), indices: r.maybe(|r| (r.id(), r.next(), r.of(&[IndexFormat::U16, IndexFormat::U32]))),
-        range: r.next()..r.next(), copies: r.next()..r.next(), base_vertex: r.next() as i32, viewport: Viewport { x: r.f(), y: r.f(), width: r.f(), height: r.f(), near: r.f(), far: r.f() }, scissor: r.maybe(Rng::area),
+        range: r.next()..r.next(), copies: r.next()..r.next(), base_vertex: r.next() as i32, viewport: Viewport { x: r.f(), y: r.f(), width: r.f(), height: r.f(), near: r.f(), far: r.f() }, scissor: r.maybe(Rng::area), mark: r.next() as u8 & marks,
     };
     Pass { target: r.id(), depth_image: r.maybe(Rng::id), area: r.area(), color: if r.yes() { Load::Clear([r.f(), r.f(), r.f(), r.f()]) } else { Load::Keep }, space: r.space(),
-        depth: if r.yes() { Load::Clear(r.f()) } else { Load::Keep }, draws: r.list(5, draw) }
+        depth: if r.yes() { Load::Clear(r.f()) } else { Load::Keep }, stencil: if marks > 0 && r.yes() { Load::Clear(r.next() as u8) } else { Load::Keep }, draws: r.list(5, draw) }
 }
 fn group(r: &mut Rng) -> Vec<(u32, u32, With)> {
     r.list(12, |r| (r.next(), r.next(), match r.next() % 5 { 0 => With::Buffer(r.id()), 1 => With::Texture(r.id(), r.space()), 2 => With::Sampler(r.sampler()), 3 => With::TextureAndSampler(r.id(), r.space(), r.sampler()), _ => With::Image(r.id()) }))
@@ -46,6 +52,24 @@ fn what_is_written_is_read_as_it_was() {
         assert_eq!(wire::read_pass(&wire::pass(&p)), Some(p));
         assert_eq!(wire::group(&g).len(), g.len() * wire::WITH);
         assert_eq!(wire::read_group(&wire::group(&g)), Some(g));
+    }
+}
+
+/// Programs built before there were marks (SDK 1.25) say nothing of them, and are heard; what says nothing of them is as it was then.
+#[test]
+fn without_marks_it_is_as_before_there_were_any() {
+    let mut r = Rng(11);
+    for _ in 0..500 {
+        let (d, p) = (drawing(&mut r), pass(&mut r));
+        let (old, before) = (Drawing { stencil: None, ..d.clone() }, Pass { stencil: Load::Keep, draws: p.draws.iter().map(|d| Draw { mark: 0, ..d.clone() }).collect(), ..p.clone() });
+        let (all, said) = (wire::drawing(&d), wire::drawing(&old));
+        assert_eq!(all[..said.len()], said);
+        assert_eq!(all.len() - said.len(), if d.stencil.is_some() { 40 } else { 0 });
+        assert_eq!(wire::read_drawing(&said), Some(old));
+        let (all, said) = (wire::pass(&p), wire::pass(&before));
+        assert_eq!(all[..said.len()], said);
+        assert_eq!(all.len() > said.len(), p != before);
+        assert_eq!(wire::read_pass(&said), Some(before));
     }
 }
 
@@ -67,7 +91,7 @@ fn whatever_comes_is_something_or_nothing() {
     }
     assert!(some > 1000 && none > 1000, "{some} were something, {none} nothing");
     // A great number of draws that are not there takes no memory.
-    let mut b = wire::pass(&Pass { draws: vec![], ..pass(&mut r) });
+    let mut b = wire::pass(&Pass { draws: vec![], stencil: Load::Keep, ..pass(&mut r) });
     let n = b.len();
     b[n - 4..].fill(0xFF);
     assert_eq!(wire::read_pass(&b), None);
