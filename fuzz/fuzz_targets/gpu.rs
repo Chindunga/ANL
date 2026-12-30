@@ -13,7 +13,7 @@ mod any;
 macro_rules! ours { ($($n:literal)*) => { [$(include_bytes!(concat!("../../gfx/shaders/", $n, ".spv")), include_bytes!(concat!("../../gfx/shaders/", $n, ".o.spv")),)*] } }
 static OURS: [&[u8]; 14] = ours!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "until.comp");
 static VERTEX: [&[u8]; 4] = ours!("plain.vert" "world.vert");
-static FRAGMENT: [&[u8]; 8] = ours!("plain.frag" "world.frag" "marks.frag" "show.frag");
+static FRAGMENT: [&[u8]; 12] = ours!("plain.frag" "world.frag" "marks.frag" "show.frag" "slopes.frag" "edges.frag");
 const LIMITS: Limits = Limits { bytes: 1 << 20, images: 1 << 20, objects: 24, steps: 200_000 };
 
 /// The input, byte by byte; zeros after its end.
@@ -80,7 +80,7 @@ fn asked(mut f: From) {
                 }
             }
             ipc::RENDER => {
-                let (v, p) = (VERTEX[f.byte() as usize % 4], FRAGMENT[f.byte() as usize % 8]);
+                let (v, p) = (VERTEX[f.byte() as usize % 4], FRAGMENT[f.byte() as usize % FRAGMENT.len()]);
                 let how = wire::drawing(&drawing(&mut f));
                 let mut all = [v, p, &how].concat();
                 if f.byte() % 4 == 0 { let at = f.word() as usize % all.len(); all[at] = f.byte(); }

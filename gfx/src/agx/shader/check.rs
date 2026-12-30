@@ -4,7 +4,7 @@
 //! has the type the instruction asks for, was made on every way to it (its block dominates the one that uses it), and an
 //! address points to something of its type. A value that is only a part of another, or the same bits under another type, is
 //! that one's registers; that is sound because a value is made once on every way to its uses.
-use super::{run::{Atomic, Space, Step, Whole, F1, F2, F3, NONE}, *};
+use super::{run::{Atomic, Slope, Space, Step, Whole, F1, F2, F3, NONE}, *};
 use alloc::{collections::BTreeMap, vec};
 use core::cell::Cell;
 
@@ -125,7 +125,7 @@ pub(super) fn compile(module: &Module, stage: Stage, name: &str) -> Res<Shader> 
         words: module.words(), stage, interface: &entry.interface, defs, deco: BTreeMap::new(), vars: Vec::new(), funs: Vec::new(), constants: BTreeMap::new(),
         here: Here::default(), blocks: 0, labels: Vec::new(), bound: NONE, switches: Vec::new(), first: Vec::new(), queue: Vec::new(), work: Cell::new(0),
         out: Shader { stage, steps: Vec::new(), maps: Vec::new(), start: Vec::new(), shared: 0, inputs: Vec::new(), outputs: Vec::new(), built_in: Vec::new(), built_out: Vec::new(),
-            bindings: Vec::new(), push: 0, group: [1; 3], barriers: false, discards: false },
+            bindings: Vec::new(), push: 0, group: [1; 3], barriers: false, discards: false, slopes: false },
     };
     c.module(entry.function_id)?;
     c.functions(entry.function_id)?;
@@ -227,7 +227,7 @@ impl<'a> Checker<'a> {
         let ty = match i.op {
             // Names, lines, the text a shader was made from; and what was gone through already.
             0 | 2..=8 | 15 | 16 | 71 | 72 | 317 | 330 | 331 | 332 => return Ok(()),
-            17 => return match i.at(0)? { 0 | 1 | 50 | 55 | 56 => Ok(()), _ => Err(i.no()) },
+            17 => return match i.at(0)? { 0 | 1 | 50 | 51 | 55 | 56 => Ok(()), _ => Err(i.no()) },
             // An extension only matters by what it allows, which is refused where it is used.
             10 => return Ok(()),
             11 => {
@@ -1175,6 +1175,15 @@ impl<'a> Checker<'a> {
                 let insert = if put == 1 { self.of(i, i.w[3], I, n)? } else { 0 };
                 let to = self.result(i)?;
                 self.emit(if put == 1 { Step::PutBits { to, a, insert, offset, count, n } } else { Step::Bits { to, a, offset, count, n, signed: i.op == 202 } })
+            }
+            // (Fine or coarse: the finest that there is.)
+            207..=215 => {
+                let (k, n, a) = self.numbers(i, i.at(2)?)?;
+                i.wants(k == F && self.shape(i.w[0]) == Some((F, n)))?;
+                if self.stage != Stage::Fragment { return Err(i.no()); }
+                self.out.slopes = true;
+                let to = self.result(i)?;
+                self.emit(Step::Slope { f: [Slope::X, Slope::Y, Slope::Width][(i.op - 207) as usize % 3], to, a, n })
             }
             224 => {
                 i.len(3)?;

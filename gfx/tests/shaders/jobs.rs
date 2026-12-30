@@ -36,7 +36,7 @@ pub fn words(v: &[u32]) -> Vec<u8> { bytes(v.iter().copied(), u32::to_le_bytes) 
 
 pub fn spirv(name: &str) -> &'static [u8] {
     macro_rules! all { ($($n:literal)*) => { match name { $($n => include_bytes!(concat!("../../shaders/", $n, ".spv")), concat!($n, ".o") => include_bytes!(concat!("../../shaders/", $n, ".o.spv")),)* _ => panic!("no {name}") } } }
-    all!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "world.vert" "world.frag" "plain.vert" "plain.frag" "marks.frag" "show.frag")
+    all!("floats.comp" "ints.comp" "flow.comp" "memory.comp" "group.comp" "picture.comp" "world.vert" "world.frag" "plain.vert" "plain.frag" "marks.frag" "show.frag" "slopes.frag" "edges.frag")
 }
 pub fn shader(name: &str, stage: Stage) -> Arc<Shader> {
     let m = Module::parse(spirv(name)).unwrap();
@@ -343,5 +343,17 @@ pub fn all() -> Vec<Job> {
         (p.viewport, p.scissor) = (Some(Viewport { x: 7.25, y: -3.5, width: 70.0, height: 90.0, near: 0.1, far: 0.9 }), Some((9, 5, 70, 60)));
     }));
     jobs.push(world("smoothed_near", &mut r, [1.0, 0.8, 0.7, 1.0], view(-0.4, 0.3, 0.1, 1.1), 0.0, ColorSpace::Srgb, |p| (p.samples, p.cull, p.copies) = (Samples::Four, Cull::None, 1)));
+    jobs.push(world("slopes", &mut r, [0.9, 1.0, 0.8, 1.0], view(0.5, 0.7, 0.5, 5.0), 0.0, ColorSpace::Encoded, |p| p.shaders[1] = "slopes.frag"));
+    jobs.push(world("slopes_smoothed", &mut r, [1.0, 0.7, 0.9, 0.7], view(-0.9, -0.5, 0.5, 4.5), 0.0, ColorSpace::Srgb, |p| {
+        (p.shaders[1], p.samples, p.blend, p.cull) = ("slopes.frag", Samples::Four, ColorBlend::Over, Cull::None);
+        (p.viewport, p.scissor) = (Some(Viewport { x: 3.25, y: 1.5, width: 91.0, height: 67.0, near: 0.0, far: 1.0 }), Some((5, 3, 80, 61)));
+    }));
+    // Triangles that meet, thin ones, and one behind another: each pixel counts once for each, also where its neighbours are not drawn.
+    let corners: Vec<f32> = [[3, 5, 40], [90, 11, 40], [21, 66, 40], [21, 66, 40], [90, 11, 40], [93, 69, 40], [7, 9, 20], [71, 10, 20], [8, 12, 20], [2, 70, 90], [50, 3, 90], [95, 71, 90]].iter()
+        .flat_map(|&[x, y, z]| [x as f32 / 48.0 - 1.0, y as f32 / 36.0 - 1.0, z as f32 / 100.0, 1.0, 0.2, 0.4, 0.8, 1.0]).collect();
+    jobs.push(Job { name: "edges", push: words(&[96, 0]), near: Near::Exact, res: vec![Res::Buffer { at: (0, 0), uniform: false, data: vec![0; 4 * (1 + 96 * 72)] }], work: Work::Draw(Box::new(Picture {
+        shaders: ["plain.vert", "edges.frag"], count: 12, depth: Some(Depth { compare: Compare::Less, write: true }),
+        vertices: vec![Vertices { stride: 32, per_copy: false, attributes: vec![(0, 0, VertexFormat::Float(4)), (1, 16, VertexFormat::Float(4))], data: floats(&corners) }], ..Picture::default()
+    })) });
     jobs
 }

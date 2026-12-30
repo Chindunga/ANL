@@ -446,3 +446,64 @@ fn a_buffer_bound_twice_is_one_and_is_not_drawn_from_while_it_is_written() {
     w.buffers.read(other, 0, &mut first).unwrap();
     assert_eq!(first, [0; 4]);
 }
+
+/// A pixel is drawn with its neighbours for as long as it compares itself with them. What has ended has nothing to compare with.
+#[test]
+fn towards_a_pixel_that_has_ended_there_is_no_slope() {
+    let (vs, fs) = (jobs::shader("plain.vert", Stage::Vertex), jobs::shader("edges.frag", Stage::Fragment));
+    let layout = Arc::new(Layout::of(&[&vs, &fs]).unwrap());
+    let p = Arc::new(RenderPipeline::new(layout.clone(), vs, fs, plain(|_| {})).unwrap());
+    let mut w = World::small();
+    let marks = w.buffer(Usage::STORAGE, &[0; 4 * (1 + W * H) as usize]);
+    let mut d = w.shapes(&p, &sheet(0.0, BLUE), 0);
+    d.groups = vec![Arc::new(Group::new(&layout, 0, &[(0, Bound::Buffer { buffer: marks, offset: 0, bytes: None })], &w.buffers).unwrap())];
+    d.push = jobs::words(&[W, 1]);
+    // (Not from an even place on, and not to one.)
+    d.scissor = Area::new(1, 0, 14, 7).ok();
+    w.go(vec![d]);
+    let mut got = vec![0; 4 * (1 + W * H) as usize];
+    w.buffers.read(marks, 0, &mut got).unwrap();
+    let got: Vec<u32> = got.as_chunks().0.iter().map(|b| u32::from_le_bytes(*b)).collect();
+    let mut all = 0;
+    for (i, n) in got[1..].iter().enumerate() {
+        let (x, y) = (i as u32 % W, i as u32 / W);
+        // Holes are at 1, 0 of every four by four.
+        let want = match (x % 4, y % 4) { _ if !(1..15).contains(&x) || y > 6 => 0, (1, 0) => 0, (0, 0) => 5, (1, 1) => 3, _ => 8 };
+        assert_eq!(*n, want, "({x}, {y})");
+        all += u32::from(want != 0);
+    }
+    assert_eq!(got[0], all);
+}
+
+#[test]
+fn a_shader_that_compares_pixels_for_ever_is_stopped() {
+    let text = r#"
+        Capability 1
+        MemoryModel 0 1
+        EntryPoint 4 %main "main"
+        ExecutionMode %main 7
+        TypeVoid %void
+        TypeFunction %fn %void
+        TypeFloat %float 32
+        Constant %float %half 0.5f
+        Function %void %main 0 %fn
+        Label %start
+        Branch %head
+        Label %head
+        LoopMerge %out %next 0
+        Branch %next
+        Label %next
+        DPdx %float %d %half
+        Branch %head
+        Label %out
+        Return
+        FunctionEnd"#;
+    let (vs, fs) = (jobs::shader("plain.vert", Stage::Vertex), Arc::new(Shader::parse(&asm::module(text), Stage::Fragment, "main").unwrap()));
+    let p = Arc::new(RenderPipeline::new(Arc::new(Layout::of(&[&vs, &fs]).unwrap()), vs, fs, plain(|_| {})).unwrap());
+    let mut w = World::small();
+    let mut d = w.shapes(&p, &sheet(0.5, RED), 0);
+    d.push = vec![];
+    w.queue.limit_steps(100_000);
+    assert_eq!(w.pass(Load::Clear(RED), Load::Keep, vec![d]), Err(RunError::Shader { draw: 0, fault: Fault::Fuel }));
+    assert!(w.bytes().iter().all(|p| *p == [0; 4]));
+}

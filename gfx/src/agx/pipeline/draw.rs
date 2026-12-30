@@ -1,5 +1,6 @@
 //! Triangles with shaders: corners through the vertex shader, what of a triangle is in sight, its pixels, and the fragment
 //! shader for each of them.
+use core::ops::Range;
 use super::{super::{colors::{Alpha, Encoding}, render::{encode, light}, shader::{run::{Machine, Stop}, Blend}, Format, ImageDesc, SubmitError}, world::{byte, some, Eye, Resources}, *};
 
 /// Most words from corner to pixel.
@@ -48,6 +49,67 @@ fn filled<T: Copy>(n: usize, v: T) -> Result<Vec<T>, RunError> {
     all.try_reserve_exact(n).map_err(|_| RunError::Allocation)?;
     all.resize(n, v);
     Ok(all)
+}
+
+/// A triangle on the image, clockwise, as its pixels need it.
+struct Shape<'t> {
+    p: [&'t Point; 3], c: [&'t Corner; 3], /** The corner that gives what is flat. */ first: &'t Corner,
+    front: bool, /** Twice its size. */ whole: f64, /** Where each side begins, and where it goes. */ sides: [(&'t Point, i64, i64); 3], near: f32, far: f32,
+}
+impl Shape<'_> {
+    /// Where a row of pixels, from `l` to `r`, is inside of all sides, for each of the places in a pixel; and how far inside they are in the first.
+    #[inline(always)]
+    fn row<const N: usize>(&self, places: &[(i64, i64); N], y: usize, l: usize, r: usize) -> ([(i64, i64); N], [[i64; 3]; N]) {
+        let (mut spans, mut e) = ([(0i64, 0i64); N], [[0i64; 3]; N]);
+        for ((span, e), (x, down)) in spans.iter_mut().zip(&mut e).zip(places) {
+            *e = self.inside(l as i64 * PARTS + x, y as i64 * PARTS + down);
+            let (mut lo, mut hi) = (0, r as i64 - l as i64);
+            for i in 0..3 {
+                let (_, dx, dy) = self.sides[i];
+                let step = -dy * PARTS;
+                // What is right on a side is the triangle's if that is a top or left one.
+                let least = i64::from(!(dy < 0 || dy == 0 && dx > 0));
+                if step > 0 { lo = lo.max(-(e[i] - least).div_euclid(step)); }
+                else if step < 0 { hi = hi.min((e[i] - least).div_euclid(-step) + 1); }
+                else if e[i] < least { hi = 0; }
+            }
+            *span = (lo, hi);
+        }
+        (spans, e)
+    }
+    /// How far a place is inside of each side.
+    #[inline(always)]
+    fn inside(&self, x: i64, y: i64) -> [i64; 3] { self.sides.map(|(a, dx, dy)| dx * (y - a.y) - dy * (x - a.x)) }
+    /// How much of each corner is at a place: the side across from it says so.
+    #[inline(always)]
+    fn parts(&self, inside: [i64; 3]) -> [f32; 3] { [inside[1], inside[2], inside[0]].map(|v| (v as f64 / self.whole) as f32) }
+    #[inline(always)]
+    fn deep(&self, k: [f32; 3]) -> f32 { blend(k, self.p.map(|p| p.z)).clamp(self.near, self.far) }
+    /// The numbers that the shader of a pixel gets, whose middle is there.
+    #[inline(always)]
+    fn enter(&self, pipe: &RenderPipeline, m: &mut Machine, k: [f32; 3], z: f32, x: usize, y: usize) {
+        let (fs, p, w) = (&*pipe.fragment, self.p, blend(k, self.p.map(|p| p.w)));
+        m.again();
+        for (v, link) in pipe.links.iter().enumerate() {
+            let of = self.c.map(|c| f32::from_bits(c.words[v]));
+            m.regs[link.to as usize] = match link.blend {
+                Blend::Flat => self.first.words[v],
+                Blend::Linear => blend(k, of).to_bits(),
+                Blend::Smooth => (blend(k, [of[0] * p[0].w, of[1] * p[1].w, of[2] * p[2].w]) / w).to_bits(),
+            };
+        }
+        if let Some(r) = fs.takes(BuiltIn::FragCoord) { m.put_f(r, [x as f32 + 0.5, y as f32 + 0.5, z, w]); }
+        if let Some(r) = fs.takes(BuiltIn::FrontFacing) { m.put(r, [u32::from(self.front)]); }
+    }
+}
+#[inline(always)]
+fn blend(k: [f32; 3], v: [f32; 3]) -> f32 { k[0] * v[0] + k[1] * v[1] + k[2] * v[2] }
+/// The colour that a shader leaves.
+#[inline(always)]
+fn color(o: Port, m: &Machine) -> [f32; 4] {
+    let mut v = [0.0, 0.0, 0.0, 1.0];
+    for n in 0..o.count as usize { v[o.component as usize + n] = f32::from_bits(m.regs[o.at as usize + n]); }
+    v
 }
 
 /// What stays the same for all triangles of a draw.
@@ -168,7 +230,11 @@ impl Canvas {
             sources.push((bytes, b.stride as usize, b.per_copy));
         }
         let (vs, fs) = (&*p.vertex, &*p.fragment);
-        let (mut m, mut pixel) = (Machine::new(vs).ok_or(RunError::Allocation)?, Machine::new(fs).ok_or(RunError::Allocation)?);
+        let mut m = Machine::new(vs).ok_or(RunError::Allocation)?;
+        // One for all pixels, or one for each of four that go together.
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(4).map_err(|_| RunError::Allocation)?;
+        for _ in 0..if fs.slopes { 4 } else { 1 } { pixels.push(Machine::new(fs).ok_or(RunError::Allocation)?); }
         let mut view = world.view(n, &d.push, 0, images, buffers)?;
         let mut bounds = self.area;
         if let Some(s) = d.scissor { let s = s.bounds(); bounds = (bounds.0.max(s.0), bounds.1.max(s.1), bounds.2.min(s.2), bounds.3.min(s.3)); }
@@ -192,7 +258,7 @@ impl Canvas {
                 if let Some(r) = vs.takes(BuiltIn::VertexIndex) { m.put(r, [i as u32]); }
                 if let Some(r) = vs.takes(BuiltIn::InstanceIndex) { m.put(r, [copy]); }
                 *left = left.saturating_sub(32);
-                some(&mut m, vs, &mut Eye { view, map: &p.slots[0] }, left).map_err(|fault| RunError::Shader { draw: n, fault })?;
+                some(&mut m, vs, &mut Eye { view, map: &p.slots[0], looks: false }, left).map_err(|fault| RunError::Shader { draw: n, fault })?;
                 to.at = m.get_f(p.position);
                 for (w, l) in to.words.iter_mut().zip(&p.links) { *w = m.regs[l.from as usize]; }
                 kept[next].set(to, words);
@@ -205,14 +271,14 @@ impl Canvas {
                 // In a strip every other triangle goes round the other way; its first corner stays the first.
                 let k = if p.how.topology == Topology::Strip { [t, t + 1 + t % 2, t + 2 - t % 2] } else { [3 * t, 3 * t + 1, 3 * t + 2] };
                 for (to, k) in three.iter_mut().zip(k) { corner(to, k, &mut view, left)?; }
-                self.triangle(&job, &three, &mut cut, &mut view, &mut pixel, left)?;
+                self.triangle(&job, &three, &mut cut, &mut view, &mut pixels, left)?;
             }
         }
         Ok(())
     }
 
     /// Cuts off what is not in front of the viewer, and draws the rest.
-    fn triangle(&mut self, job: &Job<'_>, corners: &[Corner], cut: &mut Cut, view: &mut world::View<'_>, m: &mut Machine, left: &mut u64) -> Result<(), RunError> {
+    fn triangle(&mut self, job: &Job<'_>, corners: &[Corner], cut: &mut Cut, view: &mut world::View<'_>, m: &mut [Machine], left: &mut u64) -> Result<(), RunError> {
         *left = left.saturating_sub(32);
         // (Triangles whose pixels are all hidden run no shader that would notice.)
         if *left == 0 { return Err(RunError::Shader { draw: job.n, fault: Fault::Fuel }); }
@@ -271,7 +337,7 @@ impl Canvas {
     /// `first`: the corner that gives what is flat. `N` samples for a pixel, whose places are `places`: for the compiler, so that one sample costs
     /// nothing of what four need.
     #[allow(clippy::too_many_arguments)]
-    fn fill<const N: usize>(&mut self, places: &[(i64, i64); N], job: &Job<'_>, mut p: [&Point; 3], mut c: [&Corner; 3], first: &Corner, view: &mut world::View<'_>, m: &mut Machine, left: &mut u64) -> Result<(), RunError> {
+    fn fill<const N: usize>(&mut self, places: &[(i64, i64); N], job: &Job<'_>, mut p: [&Point; 3], mut c: [&Corner; 3], first: &Corner, view: &mut world::View<'_>, m: &mut [Machine], left: &mut u64) -> Result<(), RunError> {
         let pipe = &*job.draw.pipeline;
         let area = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[1].y - p[0].y) * (p[2].x - p[0].x);
         if area == 0 { return Ok(()); }
@@ -285,29 +351,19 @@ impl Canvas {
         let ys = p.map(|p| p.y);
         let (top, bottom) = (ys[0].min(ys[1]).min(ys[2]), ys[0].max(ys[1]).max(ys[2]));
         if bottom < 0 { return Ok(()); }
-        let fs = &*pipe.fragment;
+        let (fs, v) = (&*pipe.fragment, &job.draw.viewport);
         let out = fs.outputs().first().copied();
-        let (near, far) = (job.draw.viewport.near.min(job.draw.viewport.far), job.draw.viewport.near.max(job.draw.viewport.far));
-        let sides: [_; 3] = core::array::from_fn(|i| { let (a, z) = (p[i], p[(i + 1) % 3]); (a, z.x - a.x, z.y - a.y) });
+        let sides = core::array::from_fn(|i| { let (a, z) = (p[i], p[(i + 1) % 3]); (a, z.x - a.x, z.y - a.y) });
+        let shape = Shape { p, c, first, front, whole, sides, near: v.near.min(v.far), far: v.near.max(v.far) };
+        let rows = t.max(row(top))..b.min(row(bottom) + 1);
+        let m = match m {
+            [m] => m,
+            _ => { let Some(m) = m.first_chunk_mut() else { return Ok(()) }; return self.fours(places, job, &shape, rows, view, m, left); }
+        };
         let step = sides.map(|s| -s.2 * PARTS);
-        for y in t.max(row(top))..b.min(row(bottom) + 1) {
-            // How far a place of the row's first pixel is inside of each side.
-            let inside = |(x, down): (i64, i64)| sides.map(|(a, dx, dy)| dx * (y as i64 * PARTS + down - a.y) - dy * (l as i64 * PARTS + x - a.x));
-            // Where the row is inside all three. What is right on a side is the triangle's if that is a top or left one.
-            let (mut spans, mut e) = ([(0i64, 0i64); N], [[0i64; 3]; N]);
-            for ((span, e), place) in spans.iter_mut().zip(&mut e).zip(places) {
-                *e = inside(*place);
-                let (mut lo, mut hi) = (0, r as i64 - l as i64);
-                for i in 0..3 {
-                    let (_, dx, dy) = sides[i];
-                    let least = i64::from(!(dy < 0 || dy == 0 && dx > 0));
-                    if step[i] > 0 { lo = lo.max(-(e[i] - least).div_euclid(step[i])); }
-                    else if step[i] < 0 { hi = hi.min((e[i] - least).div_euclid(-step[i]) + 1); }
-                    else if e[i] < least { hi = 0; }
-                }
-                *span = (lo, hi);
-            }
-            let middle = if N == 1 { e[0] } else { inside(MIDDLE[0]) };
+        for y in rows {
+            let (spans, e) = shape.row(places, y, l, r);
+            let middle = if N == 1 { e[0] } else { shape.inside(l as i64 * PARTS + MIDDLE[0].0, y as i64 * PARTS + MIDDLE[0].1) };
             if *left == 0 { return Err(RunError::Shader { draw: job.n, fault: Fault::Fuel }); }
             let (lo, hi) = spans.iter().filter(|s| s.0 < s.1).fold((i64::MAX, 0), |(a, b), s| (a.min(s.0), b.max(s.1)));
             for x in lo..hi {
@@ -315,48 +371,84 @@ impl Canvas {
                 let mut on = if N == 1 { 1 } else { spans.iter().enumerate().fold(0u8, |on, (i, s)| on | u8::from((s.0..s.1).contains(&x)) << i) };
                 if on == 0 { continue; }
                 *left = left.saturating_sub(8 * N as u64);
-                // How much of each corner is at a place: the side across from it says so.
-                let part = |e: &[i64; 3], i: usize| ((e[i] + x * step[i]) as f64 / whole) as f32;
-                let parts = |e: &[i64; 3]| [part(e, 1), part(e, 2), part(e, 0)];
-                let blend = |k: [f32; 3], v: [f32; 3]| k[0] * v[0] + k[1] * v[1] + k[2] * v[2];
-                let deep = |k| blend(k, p.map(|p| p.z)).clamp(near, far);
+                let parts = |e: &[i64; 3]| shape.parts(core::array::from_fn(|i| e[i] + x * step[i]));
                 // The shader sees the middle, also where that is a little outside.
                 let k = parts(&middle);
-                let mix = |v| blend(k, v);
-                let at = ((y - self.from.1) * self.row + l + x as usize - self.from.0) * N;
-                let z = deep(k);
-                // Whether each place that is `on` may be drawn, at the depth the shader gave or its own.
-                let look = |c: &mut Self, on: u8, given: Option<f32>| (0..N).filter(|i| on >> i & 1 != 0).fold(on, |on, i| {
-                    let z = given.unwrap_or_else(|| if N == 1 { z } else { deep(parts(&e[i])) });
-                    if c.shows(job.draw, front, at + i, z) { on } else { on & !(1 << i) }
-                });
-                if !job.late { on = look(self, on, None); if on == 0 { continue; } }
-                let w = mix(p.map(|p| p.w));
-                m.again();
-                for (v, link) in pipe.links.iter().enumerate() {
-                    let of = c.map(|c| f32::from_bits(c.words[v]));
-                    m.regs[link.to as usize] = match link.blend {
-                        Blend::Flat => first.words[v],
-                        Blend::Linear => mix(of).to_bits(),
-                        Blend::Smooth => (mix([of[0] * p[0].w, of[1] * p[1].w, of[2] * p[2].w]) / w).to_bits(),
-                    };
-                }
-                if let Some(r) = fs.takes(BuiltIn::FragCoord) { m.put_f(r, [(l + x as usize) as f32 + 0.5, y as f32 + 0.5, z, w]); }
-                if let Some(r) = fs.takes(BuiltIn::FrontFacing) { m.put(r, [u32::from(front)]); }
-                let stop = some(m, fs, &mut Eye { view, map: &pipe.slots[1] }, left).map_err(|fault| RunError::Shader { draw: job.n, fault })?;
+                let (at, z) = (self.at::<N>(l + x as usize, y), shape.deep(k));
+                if !job.late { on = self.look::<N>(job, front, at, on, |i| if N == 1 { z } else { shape.deep(parts(&e[i])) }); if on == 0 { continue; } }
+                shape.enter(pipe, m, k, z, l + x as usize, y);
+                let stop = some(m, fs, &mut Eye { view, map: &pipe.slots[1], looks: false }, left).map_err(|fault| RunError::Shader { draw: job.n, fault })?;
                 if stop == Stop::Discard { continue; }
                 if job.late {
-                    on = look(self, on, fs.gives(BuiltIn::FragDepth).map(|r| m.get_f::<1>(r)[0].clamp(near, far)));
+                    let given = fs.gives(BuiltIn::FragDepth).map(|r| m.get_f::<1>(r)[0].clamp(shape.near, shape.far));
+                    on = self.look::<N>(job, front, at, on, |i| given.unwrap_or_else(|| if N == 1 { z } else { shape.deep(parts(&e[i])) }));
                     if on == 0 { continue; }
                 }
-                if let Some(o) = out {
-                    let mut v = [0.0, 0.0, 0.0, 1.0];
-                    for n in 0..o.count as usize { v[o.component as usize + n] = f32::from_bits(m.regs[o.at as usize + n]); }
-                    self.put::<N>(pipe, at, on, v);
+                if let Some(o) = out { self.put::<N>(pipe, at, on, color(o, m)); }
+            }
+        }
+        Ok(())
+    }
+
+    /// The same for a shader that compares pixels: four of them at a time, two next to two from an even place on. Those of the four that are not
+    /// drawn are there for the others to compare with.
+    #[allow(clippy::too_many_arguments)]
+    fn fours<const N: usize>(&mut self, places: &[(i64, i64); N], job: &Job<'_>, shape: &Shape<'_>, rows: Range<usize>, view: &mut world::View<'_>, m: &mut [Machine; 4], left: &mut u64) -> Result<(), RunError> {
+        let pipe = &*job.draw.pipeline;
+        let fs = &*pipe.fragment;
+        let (l, _, r, _) = job.bounds;
+        for top in (rows.start & !1..rows.end).step_by(2) {
+            let spans = [top, top + 1].map(|y| if rows.contains(&y) { shape.row(places, y, l, r).0 } else { [(0, 0); N] });
+            if *left == 0 { return Err(RunError::Shader { draw: job.n, fault: Fault::Fuel }); }
+            let (lo, hi) = spans.iter().flatten().filter(|s| s.0 < s.1).fold((i64::MAX, 0), |(a, b), s| (a.min(s.0), b.max(s.1)));
+            if lo >= hi { continue; }
+            for first in ((l + lo as usize) & !1..l + hi as usize).step_by(2) {
+                let place: [(usize, usize); 4] = core::array::from_fn(|i| (first + i % 2, top + i / 2));
+                let mut on: [u8; 4] = core::array::from_fn(|i| spans[i / 2].iter().enumerate().fold(0, |on, (n, s)| on | u8::from((s.0..s.1).contains(&(place[i].0 as i64 - l as i64))) << n));
+                if on == [0; 4] { continue; }
+                *left = left.saturating_sub(32 * N as u64);
+                let parts = |i: usize, at: (i64, i64)| shape.parts(shape.inside(place[i].0 as i64 * PARTS + at.0, place[i].1 as i64 * PARTS + at.1));
+                let k: [_; 4] = core::array::from_fn(|i| parts(i, MIDDLE[0]));
+                let z = k.map(|k| shape.deep(k));
+                let deep = |i: usize, n: usize| if N == 1 { z[i] } else { shape.deep(parts(i, places[n])) };
+                if !job.late {
+                    for i in 0..4 { if on[i] != 0 { on[i] = self.look::<N>(job, shape.front, self.at::<N>(place[i].0, place[i].1), on[i], |n| deep(i, n)); } }
+                    if on == [0; 4] { continue; }
+                }
+                for i in 0..4 { shape.enter(pipe, &mut m[i], k[i], z[i], place[i].0, place[i].1); }
+                let (mut stops, mut done) = ([Stop::End; 4], [false; 4]);
+                loop {
+                    for i in 0..4 {
+                        if done[i] { continue; }
+                        stops[i] = some(&mut m[i], fs, &mut Eye { view, map: &pipe.slots[1], looks: on[i] == 0 }, left).map_err(|fault| RunError::Shader { draw: job.n, fault })?;
+                        done[i] = stops[i] != Stop::Slope;
+                        if stops[i] == Stop::Discard { on[i] = 0; }
+                    }
+                    // (What is only there for others need not come to its end.)
+                    if (0..4).all(|i| done[i] || on[i] == 0) { break; }
+                    Machine::slopes(m, fs, stops);
+                }
+                for i in (0..4).filter(|&i| on[i] != 0) {
+                    let at = self.at::<N>(place[i].0, place[i].1);
+                    let mut on = on[i];
+                    if job.late {
+                        let given = fs.gives(BuiltIn::FragDepth).map(|r| m[i].get_f::<1>(r)[0].clamp(shape.near, shape.far));
+                        on = self.look::<N>(job, shape.front, at, on, |n| given.unwrap_or_else(|| deep(i, n)));
+                    }
+                    if let (Some(&o), true) = (fs.outputs().first(), on != 0) { self.put::<N>(pipe, at, on, color(o, &m[i])); }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Where the places of a pixel are.
+    #[inline(always)]
+    fn at<const N: usize>(&self, x: usize, y: usize) -> usize { ((y - self.from.1) * self.row + x - self.from.0) * N }
+    /// Which of a pixel's places that are `on` may be drawn, each at its depth.
+    #[inline(always)]
+    fn look<const N: usize>(&mut self, job: &Job<'_>, front: bool, at: usize, on: u8, deep: impl Fn(usize) -> f32) -> u8 {
+        (0..N).filter(|i| on >> i & 1 != 0).fold(on, |on, i| if self.shows(job.draw, front, at + i, deep(i)) { on } else { on & !(1 << i) })
     }
 
     /// Whether a pixel may be drawn at this depth, by its mark first. Depth and mark are as they must be after that.

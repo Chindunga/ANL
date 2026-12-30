@@ -9,9 +9,9 @@
 //! The subset, "profile 1" (docs/AGX.md has it in full):
 //! - vertex, fragment and compute shaders, logical addressing, 32-bit numbers, vectors, matrices, arrays and structures;
 //! - uniform and storage buffers, push constants, 2D colour textures with samplers, storage images, shared memory;
-//! - all structured control flow, functions, GLSL.std.450 without the packed and the matrix functions but for `unorm4x8`.
+//! - all structured control flow, functions, how a value changes from pixel to pixel, GLSL.std.450 without the packed and the matrix functions but for `unorm4x8`.
 //!
-//! Not in it: derivatives (so a texture has one level, and is read at it), 8, 16 and 64-bit numbers, arrays of textures,
+//! Not in it: levels of textures, 8, 16 and 64-bit numbers, arrays of textures,
 //! geometry and tessellation, pointers in variables, subgroups.
 use super::spirv::{self, Module, Stage};
 use alloc::vec::Vec;
@@ -113,6 +113,8 @@ pub struct Shader {
     group: [u32; 3],
     pub(super) barriers: bool,
     pub(super) discards: bool,
+    /// It asks how something changes from pixel to pixel, so that pixels are drawn four at a time.
+    pub(super) slopes: bool,
 }
 
 impl Shader {

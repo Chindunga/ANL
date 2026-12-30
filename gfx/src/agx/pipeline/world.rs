@@ -13,7 +13,7 @@ enum Open<'a> { Bytes(&'a [u8]), Copy { of: usize, at: usize, len: usize }, Text
 struct Texture<'a> { bytes: &'a [u8], desc: ImageDesc, light: bool, sampler: Option<Sampler> }
 
 /// What one shader sees: its resources are these slots.
-pub(super) struct Eye<'v, 'a> { pub view: &'v mut View<'a>, pub map: &'v [u16] }
+pub(super) struct Eye<'v, 'a> { pub view: &'v mut View<'a>, pub map: &'v [u16], /** Only looks: a pixel that is there for the slopes of others. */ pub looks: bool }
 
 impl Resources {
     pub fn new() -> Self { Self { tables: Vec::new(), buffers: Vec::new(), images: Vec::new() } }
@@ -112,7 +112,7 @@ impl Resources {
         };
         for z in 0..d.count[2] { for y in 0..d.count[1] { for x in 0..d.count[0] {
             view.shared.fill(0);
-            let mut eye = Eye { view: &mut view, map: &d.pipeline.slots };
+            let mut eye = Eye { view: &mut view, map: &d.pipeline.slots, looks: false };
             if !s.barriers {
                 for i in 0..many { set(&mut machines[0], [x, y, z], i); some(&mut machines[0], s, &mut eye, left).map_err(stop)?; }
                 continue;
@@ -207,6 +207,7 @@ impl World for Eye<'_, '_> {
         match *self.slot(i) { Open::Bytes(b) => b, Open::Copy { of, at, len } => self.view.buffers.get(of).and_then(|b| b.1.get(at..at + len)).unwrap_or_default(), _ => &[] }
     }
     fn buffer_mut(&mut self, i: u16) -> Option<&mut [u8]> {
+        if self.looks { return None; }
         match *self.slot(i) { Open::Copy { of, at, len } => self.view.buffers.get_mut(of)?.1.get_mut(at..at + len), _ => None }
     }
     fn push(&self) -> &[u8] { self.view.push }
@@ -222,7 +223,7 @@ impl World for Eye<'_, '_> {
         Some(numbers(pixel_at(bytes, desc, x, y), desc.format, as_light))
     }
     fn set_pixel(&mut self, image: u16, at: [i32; 2], v: [f32; 4]) {
-        let &Open::Image(k) = self.slot(image) else { return };
+        let (&Open::Image(k), false) = (self.slot(image), self.looks) else { return };
         let Some((_, desc, bytes)) = self.view.images.get_mut(k) else { return };
         let Some((x, y)) = inside(*desc, at) else { return };
         let mut p = v.map(byte);

@@ -22,7 +22,8 @@ The history was merged, never rewritten: please merge too, and do not force-push
 
 | Revision | Area | What to look at |
 | --- | --- | --- |
-| (the commit with this line) | The window in front (claude) | DESIGN.md, "Windows": `Canvas::away`, `Desktop::settle_front`; test `front`; `aurora-preview front` draws it |
+| (the commit with this line) | Slopes in shaders (claude) | AGX.md, "Pipelines, groups and passes": `Canvas::fours` in `gfx/src/agx/pipeline/draw.rs`, `Machine::slopes` in `gfx/src/agx/shader/run.rs`; jobs `slopes*` and `edges` |
+| `e6fe744` | The window in front (claude) | DESIGN.md, "Windows": `Canvas::away`, `Desktop::settle_front`; test `front`; `aurora-preview front` draws it |
 | `096ad83` | Four samples for each pixel (claude) | AGX.md, "Pipelines, groups and passes": `pipeline::Samples`, `Canvas` in `gfx/src/agx/pipeline/draw.rs`, `Ready::own` in `gfx/src/agx/venus/device/draw.rs`; jobs `smoothed*`, rules `samples`; Models uses it |
 | `fc2f5d0` | Places in Files (claude) | GRAPHICS.md, "Working with files in Files": `apps::own_place`, `aush::seed::own_folders`; tests `own_places_are_there_when_they_are_needed`, `places_make_room_for_disks` |
 | `06f2a1e` | Stencil (claude) | AGX.md, "Pipelines, groups and passes": `pipeline::Stencil`, `Holds::DepthStencil`, `gpuipc` 3; jobs `counted` and `masked`, rules `stencils` |

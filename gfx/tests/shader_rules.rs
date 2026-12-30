@@ -123,7 +123,7 @@ fn what_is_not_in_the_profile_is_refused_by_name() {
     refused(good.replace("Capability 1\n", "Capability 1\nCapability 2\n"), 17, "geometry shaders");
     refused(good.replace("MemoryModel 0 1", "MemoryModel 2 1"), 14, "physical addresses");
     refused(good.replace("TypeFloat %float 32", "TypeFloat %float 32\nTypeFloat %double 64"), 22, "64-bit numbers");
-    refused(compute("1 1 1", "", "DPdx %float %d %half\n Return"), 207, "derivatives");
+    refused(compute("1 1 1", "", "DPdx %float %d %half\n Return"), 207, "slopes where there are no pixels");
     for (group, ok) in [("16 8 8", true), ("16 8 9", false), ("65536 65536 1", false)] {
         assert_eq!(parse(&compute(group, "", "Return")).is_ok(), ok, "a group of {group}");
     }

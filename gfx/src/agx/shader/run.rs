@@ -36,6 +36,10 @@ pub(in crate::agx) enum Whole { Dot, Length, Distance, Normalize, Cross, FaceFor
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::agx) enum Atomic { Load, Store, Swap, CompareSwap, Add, Sub, SMin, UMin, SMax, UMax, And, Or, Xor }
 
+/// How a value changes from one pixel to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::agx) enum Slope { X, Y, /** Both, without their signs, together. */ Width }
+
 /// Registers are named by their number; `n` is how many words in a row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::agx) enum Step {
@@ -84,6 +88,8 @@ pub(in crate::agx) enum Step {
     Return,
     Discard,
     Barrier,
+    /// `n` is four at most.
+    Slope { f: Slope, to: u32, a: u32, n: u32 },
     /// What the shader promised cannot be reached.
     Trap,
 }
@@ -101,7 +107,7 @@ pub enum Fault {
 
 /// How far an invocation got.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::agx) enum Stop { End, Discard, Barrier }
+pub(in crate::agx) enum Stop { End, Discard, Barrier, /** The same step of the pixels next to this one is needed: see [`Machine::slopes`]. */ Slope }
 
 /// What a shader sees outside its registers. Resources go by their number in [`Shader::bindings`].
 pub(in crate::agx) trait World {
@@ -258,8 +264,30 @@ impl Machine {
                 Step::Return => match self.calls.pop() { Some(back) => at = back as usize, None => return Ok(Stop::End) },
                 Step::Discard => return Ok(Stop::Discard),
                 Step::Barrier => { self.at = at; return Ok(Stop::Barrier); }
+                Step::Slope { .. } => { self.at = at; return Ok(Stop::Slope); }
                 Step::Trap => return Err(Fault::Unreachable),
             }
+        }
+    }
+
+    /// Gives four pixels, two next to two, the slopes that they wait for. One that has come to its end, or waits elsewhere, has nothing to
+    /// compare with: towards it there is no slope.
+    pub fn slopes(four: &mut [Self; 4], s: &Shader, stops: [Stop; 4]) {
+        let at = core::array::from_fn::<_, 4, _>(|i| (stops[i] == Stop::Slope).then(|| four[i].at));
+        let mut found = [[0u32; 4]; 4];
+        for (i, out) in found.iter_mut().enumerate() {
+            let Some(Step::Slope { f: way, a, n, .. }) = at[i].map(|at| s.steps[at - 1]) else { continue };
+            let step = |bit: usize, v: usize| {
+                let (from, to) = (i & !bit, i | bit);
+                if at[from] == at[to] { f(four[to].regs[a as usize + v]) - f(four[from].regs[a as usize + v]) } else { 0.0 }
+            };
+            for (v, o) in out.iter_mut().enumerate().take(n as usize) {
+                *o = match way { Slope::X => step(1, v), Slope::Y => step(2, v), Slope::Width => libm::fabsf(step(1, v)) + libm::fabsf(step(2, v)) }.to_bits();
+            }
+        }
+        for (i, v) in found.iter().enumerate() {
+            let Some(Step::Slope { to, n, .. }) = at[i].map(|at| s.steps[at - 1]) else { continue };
+            for (r, v) in four[i].regs[to as usize..].iter_mut().zip(v).take(n as usize) { *r = *v; }
         }
     }
 }
