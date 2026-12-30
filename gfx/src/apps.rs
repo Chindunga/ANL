@@ -1294,6 +1294,10 @@ impl PlayerState {
     pub fn at(&self) -> u64 { self.aim.map_or(self.pos_ms, |a| a.0) }
     /// Whether it can be taken elsewhere.
     pub fn seekable(&self) -> bool { self.dur_ms > 0 && self.error.is_none() && self.dur_ms != u64::MAX }
+    /// Whether there is something to play.
+    pub fn playable(&self) -> bool { self.error.is_none() && !(self.title.is_empty() && self.path.is_empty()) }
+    /// So much earlier, or `on` later.
+    pub fn step(&self, on: bool, ms: u64) -> u64 { if on { (self.at() + ms).min(self.dur_ms) } else { self.at().saturating_sub(ms) } }
 }
 
 /// Where the picture goes inside the Player window.
@@ -1307,7 +1311,12 @@ pub fn player_bar(w: f32, h: f32) -> Rect { let (x, y, tw) = player_track(w, h);
 /// The seek track: (x, y, width).
 pub fn player_track(w: f32, h: f32) -> (f32, f32, f32) { (24.0, h - 86.0, w - 48.0) }
 
+/// The middle of the button that goes ten seconds back, or `on`.
+pub fn player_skip(w: f32, h: f32, on: bool) -> (f32, f32) { let (x, y) = player_button(w, h); (if on { x + 50.0 } else { x - 50.0 }, y) }
+
 fn player_ground(cv: &Canvas) -> Color { if cv.strong { BLACK } else { rgb(0x0C, 0x10, 0x1A) } }
+/// What there is on the stage when there is no picture.
+fn player_wall(cv: &Canvas) -> Color { if cv.strong { BLACK } else { rgb(0x14, 0x19, 0x26) } }
 
 pub fn player(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Color) {
     let (w, h) = (cv.w as f32, cv.h as f32);
@@ -1317,8 +1326,8 @@ pub fn player(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Color) {
     let hy = TITLE_H * 0.5;
     icons::app(cv, icons::AppIcon::Player, 28.0, hy, 25.0);
     cv.title_sign(28.0, hy, 25.0, bg);
-    let title = if s.title.is_empty() { crate::theme::tr("Player") } else { s.title.as_str() };
-    f.draw(cv, Face::Semibold, T_TITLE, 50.0, hy + 5.5, title, cv.title_ink(ON_GLASS, ON_GLASS_DIM), 1.0, 0.0);
+    let title = f.fit(Face::Semibold, T_TITLE, if s.title.is_empty() { crate::theme::tr("Player") } else { s.title.as_str() }, w - 180.0, "\u{2026}");
+    f.draw(cv, Face::Semibold, T_TITLE, 50.0, hy + 5.5, &title, cv.title_ink(ON_GLASS, ON_GLASS_DIM), 1.0, 0.0);
     controls(cv, w - 8.0, hy, true);
 
     cv.upright(0.0, w, |cv, _| { player_picture(cv, f, s, acc); player_controls(cv, f, s, acc); });
@@ -1328,10 +1337,12 @@ pub fn player(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Color) {
 pub fn player_picture(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Color) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     let (sx, sy, sw, sh) = player_stage(w, h);
+    let wall = player_wall(cv);
     if let Some(e) = &s.error {
-        cv.fill_rrect(sx, sy, sw, sh, 12.0, BLACK, 1.0);
-        f.draw_centered(cv, Face::Semibold, T_SECTION, sx + sw * 0.5, sy + sh * 0.5 - 4.0, tr("Cannot play this file"), ON_GLASS, 1.0);
-        f.draw_centered(cv, Face::Regular, T_BODY, sx + sw * 0.5, sy + sh * 0.5 + 20.0, &told(e), ON_GLASS_DIM, 1.0);
+        cv.fill_rrect(sx, sy, sw, sh, 12.0, wall, 1.0);
+        let (which, _) = icons::FileIcon::for_name(&s.path, false);
+        let pal = crate::theme::Pal { ink: ON_GLASS, ink3: ON_GLASS_DIM, surface: wall, ..crate::theme::DARK };
+        crate::chrome::nothing(cv, f, Rect::new(sx, sy, sw, sh), (tr("Cannot play this file"), &crate::theme::capital(&told(e))), &pal, |cv, x, y, s, _| icons::file(cv, which, x, y, s * 1.2));
     } else if s.fw > 0 && s.fh > 0 && s.frame.len() >= s.fw * s.fh {
         // Fit the picture inside the stage, keeping its shape.
         let k = cv.scale().times();
@@ -1341,29 +1352,36 @@ pub fn player_picture(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Colo
         let (dx, dy) = ((px + (pw - dw as f32) * 0.5) as usize, (py + (ph - dh as f32) * 0.5) as usize);
         if dw < pw as usize - 1 || dh < ph as usize - 1 { cv.fill_rrect(sx, sy, sw, sh, 12.0, BLACK, 1.0); }
         cv.stretch(&s.frame, (s.fw, s.fh), (dx, dy, dw, dh), Some(((px, py, pw, ph), 12.0 * k)));
+    } else if !s.playable() {
+        cv.fill_rrect(sx, sy, sw, sh, 12.0, wall, 1.0);
+        let pal = crate::theme::Pal { ink: ON_GLASS, ink3: ON_GLASS_DIM, surface: wall, ..crate::theme::DARK };
+        crate::chrome::nothing(cv, f, Rect::new(sx, sy, sw, sh), (tr("Nothing is open"), tr("Sounds and films from Files are played here.")), &pal, |cv, x, y, s, c| icons::note(cv, x, y, s, c, 1.0));
     } else {
-        cv.fill_rrect(sx, sy, sw, sh, 12.0, BLACK, 1.0);
-        // Audio only: a level meter that scrolls with the sound.
+        // Sound alone: its sign, and a level meter that goes with it.
+        cv.fill_rrect(sx, sy, sw, sh, 12.0, wall, 1.0);
+        let art = (sh * 0.36).min(sw * 0.4).clamp(32.0, 140.0);
+        let (ax, ay) = (sx + sw * 0.5, sy + sh * 0.34);
+        let (from, to) = (mix(ROSE, VIOLET, 0.25), mix(VIOLET, wall, 0.45));
+        cv.shape((ax - art * 0.5, ay - art * 0.5, ax + art * 0.5, ay + art * 0.5), |x, y| crate::canvas::sd_rrect(x, y, ax - art * 0.5, ay - art * 0.5, art, art, art * 0.17), |_, y| mix(from, to, (y - ay) / art + 0.5), 1.0);
+        icons::note(cv, ax, ay, art * 0.62, WHITE, 0.95);
         let n = s.levels.len().max(1);
         let gap = 4.0;
         let bw = ((sw - 80.0) / n as f32 - gap).max(2.0);
-        let base = sy + sh * 0.5;
+        let base = sy + sh * 0.77;
         for (i, &l) in s.levels.iter().enumerate() {
             let x = sx + 40.0 + i as f32 * (bw + gap);
-            let bh = (l.clamp(0.0, 1.0) * (sh * 0.62)).max(3.0);
-            let c = mix(acc, VIOLET, i as f32 / n as f32);
-            cv.fill_rrect(x, base - bh * 0.5, bw, bh, bw.min(6.0) * 0.5, c, 0.9);
+            let bh = (l.clamp(0.0, 1.0) * (sh * 0.36)).max(3.0);
+            cv.fill_rrect(x, base - bh * 0.5, bw, bh, bw.min(6.0) * 0.5, mix(acc, VIOLET, i as f32 / n as f32), 0.9);
         }
-        if s.levels.is_empty() {
-            f.draw_centered(cv, Face::Regular, T_BODY, sx + sw * 0.5, base + 5.0, tr("Audio"), ON_GLASS_DIM, 1.0);
-        }
+        // (Nothing was heard yet.)
+        if s.levels.is_empty() { cv.fill_rrect(sx + 40.0, base - 1.5, sw - 80.0, 3.0, 1.5, mix(acc, VIOLET, 0.5), 0.4); }
     }
 }
 
 /// Rows the controls occupy: (top, bottom) in body pixels.
 pub fn player_controls_rows(h: f32) -> (f32, f32) { let (_, sy, _, sh) = player_stage(0.0, h); (sy + sh + 1.0, h - WIN_R - 1.0) }
 
-/// Redraws only the controls under the stage (time, seek track, button, chips).
+/// Redraws only the controls under the stage (time, seek track, buttons, state).
 pub fn player_controls(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Color) {
     let (w, h) = (cv.w as f32, cv.h as f32);
     let bg = player_ground(cv);
@@ -1373,36 +1391,45 @@ pub fn player_controls(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Col
     let (tx, ty, tw) = player_track(w, h);
     let frac = if s.dur_ms > 0 { (s.at() as f64 / s.dur_ms as f64).clamp(0.0, 1.0) as f32 } else { 0.0 };
     cv.fill_rrect(tx, ty - 2.0, tw, 4.0, 2.0, WHITE, if cv.strong { 0.5 } else { 0.14 });
-    if frac > 0.0 { cv.fill_rrect(tx, ty - 2.0, (tw * frac).max(4.0), 4.0, 2.0, acc, 1.0); }
-    cv.fill_circle(tx + tw * frac, ty, 6.0, WHITE, 1.0);
-    f.draw(cv, Face::Regular, T_SMALL, tx, ty + 22.0, &fmt_time(s.at()), ON_GLASS_DIM, 1.0, 0.0);
-    f.draw_right(cv, Face::Regular, T_SMALL, tx + tw, ty + 22.0, &fmt_time(s.dur_ms), ON_GLASS_DIM, 1.0);
-
-    // Play / pause.
-    let (bx, by) = player_button(w, h);
-    cv.fill_circle(bx, by, 22.0, acc, 1.0);
-    if s.playing {
-        cv.fill_rrect(bx - 7.0, by - 8.0, 5.0, 16.0, 1.5, NIGHT, 1.0);
-        cv.fill_rrect(bx + 2.0, by - 8.0, 5.0, 16.0, 1.5, NIGHT, 1.0);
-    } else {
-        icons::play(cv, bx + 1.0, by, 20.0, NIGHT);
+    let can = s.playable();
+    if can {
+        if frac > 0.0 { cv.fill_rrect(tx, ty - 2.0, (tw * frac).max(4.0), 4.0, 2.0, acc, 1.0); }
+        cv.fill_circle(tx + tw * frac, ty, if s.aim.is_some_and(|a| a.1 == u64::MAX) { 8.0 } else { 6.0 }, WHITE, 1.0);
+        f.draw(cv, Face::Regular, T_SMALL, tx, ty + 22.0, &fmt_time(s.at()), ON_GLASS_DIM, 1.0, 0.0);
+        f.draw_right(cv, Face::Regular, T_SMALL, tx + tw, ty + 22.0, &fmt_time(s.dur_ms), ON_GLASS_DIM, 1.0);
     }
 
-    // Format on the left, sync on the right.
-    let fmt = if s.video_info.is_empty() { s.audio_info.clone() } else { s.video_info.clone() };
-    f.draw(cv, Face::Regular, T_SMALL, 24.0, by - 4.0, &fmt, ON_GLASS, 1.0, 0.0);
-    let sub = if s.audio_failed { String::from(tr("The sound failed; playing silently")) }
-        else if s.video_info.is_empty() { s.output.clone() } else { s.audio_info.clone() };
-    f.draw(cv, Face::Regular, T_LABEL, 24.0, by + 12.0, &sub, ON_GLASS_DIM, 1.0, 0.0);
-    let chip = if s.ended { String::from(tr("Finished")) }
-        else if s.video_info.is_empty() { if s.playing { String::from(tr("Playing")) } else { String::from(tr("Paused")) } }
-        else { tf("In sync · {} dropped", &[&s.dropped]) };
-    let cw = f.measure(Face::Semibold, 11.0, &chip, 0.0) + 20.0;
-    let cc = if s.ended { ON_GLASS_DIM } else { GREEN };
-    cv.fill_rrect(w - 24.0 - cw, by - 15.0, cw, 22.0, 11.0, cc, 0.16);
-    f.draw(cv, Face::Semibold, 11.0, w - 24.0 - cw + 10.0, by, &chip, mix(cc, WHITE, 0.35), 1.0, 0.0);
-    if !s.video_info.is_empty() {
-        f.draw_right(cv, Face::Regular, T_LABEL, w - 24.0, by + 16.0, &s.output, ON_GLASS_DIM, 1.0);
+    // Play or pause, and a step back or on.
+    let (bx, by) = player_button(w, h);
+    let ink = if can { cv.accented(bx - 22.0, by - 22.0, 44.0, 44.0, 22.0, acc, 0.38) } else { cv.fill_circle(bx, by, 22.0, WHITE, 0.08); mix(ON_GLASS_DIM, bg, 0.4) };
+    if s.playing && can { for x in [bx - 7.0, bx + 2.0] { cv.fill_rrect(x, by - 8.0, 5.0, 16.0, 1.5, ink, 1.0); } } else { icons::play(cv, bx + 1.0, by, 20.0, ink); }
+    for on in [false, true] {
+        let (x, y) = player_skip(w, h, on);
+        let c = if s.seekable() { ON_GLASS } else { crate::surface::readable(mix(ON_GLASS_DIM, bg, 0.5), bg, crate::surface::FAIR) };
+        icons::skip(cv, x, y, 25.0, on, c, 1.0);
+        f.draw_centered(cv, Face::Semibold, 9.0, x, y + 3.4, "10", c, 1.0);
+    }
+    if !can { return; }
+
+    // What it is on the left, how it goes on the right, each as far as the buttons.
+    let room = player_skip(w, h, false).0 - 20.0 - 24.0;
+    let film = !s.video_info.is_empty();
+    let mut what = if film { s.video_info.clone() } else { s.audio_info.clone() };
+    if s.dropped > 0 { what = tf("{} · {} skipped", &[&what, &s.dropped]); }
+    let how = if s.audio_failed { tr("The sound failed; playing silently") } else if film { s.audio_info.as_str() } else { s.output.as_str() };
+    let (what, how) = (f.fit(Face::Regular, T_SMALL, &what, room, "\u{2026}"), f.fit(Face::Regular, T_LABEL, how, room, "\u{2026}"));
+    f.draw(cv, Face::Regular, T_SMALL, 24.0, by - 4.0, &what, ON_GLASS, 1.0, 0.0);
+    f.draw(cv, Face::Regular, T_LABEL, 24.0, by + 12.0, &how, ON_GLASS_DIM, 1.0, 0.0);
+    let (state, cc) = if s.ended { (tr("Finished"), ON_GLASS_DIM) } else if s.playing { (tr("Playing"), GREEN) } else { (tr("Paused"), ON_GLASS_DIM) };
+    let state = f.fit(Face::Semibold, 11.0, state, room - 20.0, "\u{2026}");
+    let cw = f.measure(Face::Semibold, 11.0, &state, 0.0) + 20.0;
+    // (With the name of the output under it for a film; for sound that is on the left.)
+    let cy = if film { by - 9.0 } else { by };
+    cv.fill_rrect(w - 24.0 - cw, cy - 10.0, cw, 20.0, 10.0, cc, 0.16);
+    f.draw(cv, Face::Semibold, 11.0, w - 24.0 - cw + 10.0, cy + 4.0, &state, mix(cc, WHITE, 0.35), 1.0, 0.0);
+    if film {
+        let output = f.fit(Face::Regular, T_LABEL, &s.output, room, "\u{2026}");
+        f.draw_right(cv, Face::Regular, T_LABEL, w - 24.0, by + 16.0, &output, ON_GLASS_DIM, 1.0);
     }
 }
 

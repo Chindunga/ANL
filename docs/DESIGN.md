@@ -79,14 +79,17 @@ Type stays Inter (17 px section heads, 76 px hero clock) and JetBrains Mono.
 - The stage is black with 12 px corners and fills the window above the
   controls. Pictures keep their shape (letterboxed or pillarboxed) and are
   scaled smoothly; the stage corners clip them.
-- Sound-only files show a level meter instead of a picture: 32 rounded bars,
-  coloured from the accent to violet, each the loudness of 1/30 s of the
-  sound that has just played, so it moves with what is heard.
+- Sound-only files show the sign for music, and a level meter below it: 32
+  rounded bars, coloured from the accent to violet, each the loudness of
+  1/30 s of the sound that has just played, so it moves with what is heard.
+- With nothing open, or a file that cannot be played, the stage says so
+  (`chrome::nothing`), and the buttons are faint.
 - Controls: a thin seek bar (accent fill, white knob) with elapsed and total
-  time under it, a 44 px accent play/pause circle in the centre, the format
-  on the left (codec, size, rate) and the sound path below it, and a status
-  chip on the right: "In sync · N dropped" for video, "Playing", "Paused",
-  then "Finished". Space or Enter toggles, Esc closes.
+  time under it, a 44 px accent play/pause circle in the centre with ten
+  seconds back and on beside it, the format on the left (codec, size, rate,
+  and how many pictures were skipped, if any) and the sound path below it, and
+  a status chip on the right: "Playing", "Paused", then "Finished". Space or
+  Enter toggles, Left and Right step, Esc closes.
 - While playing, only the stage and, once a second, the controls are redrawn,
   so the rest of the desktop does not repaint.
 

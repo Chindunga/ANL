@@ -619,7 +619,7 @@ import helper for formats the Player cannot yet decode.
 | Native AVC / HEVC | Rust software decoding of progressive 4:2:0 AVC and HEVC from regular MP4 or Annex B, including HEVC Main 10. MP4 composition timestamps control presentation. SSE2 accelerates conversion to display RGB on x86-64, not compressed video decoding. Pictures of up to 1280 × 736 coded pixels; films in MP4 may be as long as they like, as files are read in parts while they play. |
 | MP4 sound | Native AAC-LC at 44.1 or 48 kHz, mono or stereo, decoded on demand using the [freestanding `rusty_aac` port](media/vendor/rusty_aac/README.md). The Player applies common AAC priming and leading-silence edits and sends 48 kHz stereo to HD Audio. |
 | A/V sync (`media/src/sync.rs`, `kernel/src/player.rs`) | Sound is the master clock. `mediad` reads how many sample frames were heard, and shows the newest picture whose time has come; pictures that are late are skipped, never sound. Without a sound card, the 100 Hz system timer is the clock. |
-| Player app | Our design: a dark stage that fits the picture, a level meter for sound-only files, seek bar (click, drag, Left and Right), play/pause (Space), the format, the output device, and a live "In sync" count of skipped pictures. Only the picture and controls are redrawn while it plays. |
+| Player app | Our design: a dark stage that fits the picture, a sign and a level meter for sound-only files, seek bar (click, drag), ten seconds back and on (buttons, Left and Right), play/pause (Space), the format, the output device, and how many pictures were skipped, if any. Only the picture and controls are redrawn while it plays. |
 
 How it was checked:
 - `cargo test -p aurora-media`: every WAV format against ffmpeg's

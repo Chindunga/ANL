@@ -409,9 +409,9 @@ fn player() {
     let new = |playing| PlayerState { path: String::new(), title: String::new(), video_info: String::new(), audio_info: String::new(), audio_failed: false, output: "HD Audio, line out".into(), frame: Vec::new(), fw: 0, fh: 0, levels: Vec::new(),
         pos_ms: 83_000, dur_ms: 215_000, aim: None, playing, ended: false, presented: 0, dropped: 0, error: None };
     let mut f = fonts();
-    for (i, name) in ["film", "music", "paused", "broken", "ended"].into_iter().enumerate() {
+    for (i, name) in ["film", "music", "paused", "broken", "ended", "none"].into_iter().enumerate() {
         let mut s = new(i < 2);
-        match i { 0 => film(&mut s), 1 | 2 => music(&mut s), 3 => { s.error = Some("this is not a sound or video file".into()); s.dur_ms = 0; s.pos_ms = 0; s.title = "notes.mp3".into(); } _ => { film(&mut s); s.pos_ms = s.dur_ms; s.ended = true; } }
+        match i { 0 => film(&mut s), 1 | 2 => music(&mut s), 3 => { s.error = Some("this is not a sound or video file".into()); s.dur_ms = 0; s.pos_ms = 0; s.title = "notes.mp3".into(); s.path = "/home/alice/notes.mp3".into(); } 4 => { film(&mut s); s.pos_ms = s.dur_ms; s.ended = true; s.dropped = 12; } _ => { s.dur_ms = 0; s.pos_ms = 0; s.output.clear(); } }
         let mut cv = Canvas::new(680, 540, 0);
         apps::player(&mut cv, &mut f, &s, 0x2FB6C4);
         save(&cv, &format!("player-{name}"));

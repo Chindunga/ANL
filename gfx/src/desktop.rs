@@ -3209,8 +3209,9 @@ impl Desktop {
             App::Settings => self.settings_click(lx, ly, r, p),
             App::Software => self.soft_click(lx, ly, r, p),
             App::Player => {
-                let (bx, by) = apps::player_button(r.w, r.h);
-                if (lx - bx) * (lx - bx) + (ly - by) * (ly - by) <= 24.0 * 24.0 { self.media_requests.push(MediaCtl::Toggle); self.trace.push(String::from("player: toggle")); }
+                let near = |(x, y): (f32, f32), r: f32| (lx - x) * (lx - x) + (ly - y) * (ly - y) <= r * r;
+                if self.player.seekable() { for on in [false, true] { if near(apps::player_skip(r.w, r.h, on), 20.0) { self.player_to(self.player.step(on, PLAYER_STEP_MS)); } } }
+                if near(apps::player_button(r.w, r.h), 24.0) { self.media_requests.push(MediaCtl::Toggle); self.trace.push(String::from("player: toggle")); }
                 if self.player.seekable() && apps::player_bar(r.w, r.h).contains(lx, ly) {
                     // It is there once the button is up.
                     self.player.aim = Some((apps::player_moment(r.w, r.h, lx, self.player.dur_ms), u64::MAX));
@@ -3520,10 +3521,8 @@ impl Desktop {
                 match k {
                     Key::Char(' ') | Key::Enter => { self.media_requests.push(MediaCtl::Toggle); self.trace.push(String::from("player: toggle")); }
                     Key::Escape => self.close(App::Player),
-                    Key::Left | Key::Right | Key::Home if self.player.seekable() => {
-                        let at = self.player.at();
-                        self.player_to(match k { Key::Left => at.saturating_sub(PLAYER_STEP_MS), Key::Right => (at + PLAYER_STEP_MS).min(self.player.dur_ms), _ => 0 });
-                    }
+                    Key::Left | Key::Right if self.player.seekable() => self.player_to(self.player.step(k == Key::Right, PLAYER_STEP_MS)),
+                    Key::Home if self.player.seekable() => self.player_to(0),
                     _ => return Redraw::None,
                 }
                 Redraw::Full

@@ -29,6 +29,7 @@
 - Why a picture cannot be shown is said in the chosen language.
 - When the computer runs out of memory while a program draws with shaders, the drawing is refused as a whole; at one place the program ended. Windows keep moving smoothly after such a moment, too.
 - Backups are set up in Settings: an administrator chooses a disk, types a passphrase and turns them on, says how often they are made, and turns them off. Before, all of that needed the Terminal. The page says why the last backup failed. In Settings > Status, a press on Backup, Updates or a full disk leads to where something can be done about it.
+- The Player has buttons that go ten seconds back or on, shows the sign for music above the level meter, and says "Playing" or "Paused" for films, too. When a file cannot be played, or none is open, it says so and its buttons are faint.
 - PINs and passphrases are wiped from the memory in which they passed between the desktop and the kernel, as soon as they are answered. They stayed there until something else was written over them.
 - Pictures is among the places in Files and in the Go menu; screenshots go there. New accounts have the folders Documents, Downloads, Pictures and Projects: before, the first three places of a new account showed a lock and an error.
 - Settings has its pages in a list at the side, each with a sign of its own, those that belong together near each other. Before, nine names shared one line. In a narrow window the list shows only the signs. Where little room is left, long words end in "…" instead of running into the next ones.

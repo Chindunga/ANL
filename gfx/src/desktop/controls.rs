@@ -186,6 +186,11 @@ impl Desktop {
         let (x, y) = apps::player_button(w, h);
         let title = if s.title.is_empty() { tr("Nothing is open") } else { &s.title };
         v.push(Control::new(MAIN, Kind::Button, Node::new(Role::Button, if s.playing { tr("Pause") } else { tr("Play") }, Rect::new(x - 24.0, y - 24.0, 48.0, 48.0)).value(title)));
+        for (id, on, name) in [(PREVIOUS, false, tr("10 seconds back")), (NEXT, true, tr("10 seconds on"))] {
+            let (x, y) = apps::player_skip(w, h, on);
+            let step = Node::new(Role::Button, name, Rect::new(x - 18.0, y - 18.0, 36.0, 36.0));
+            v.push(if s.seekable() { Control::new(id, Kind::Button, step) } else { Control::new(0, Kind::Said, step.states(DISABLED)) });
+        }
         let (tx, ty, tw) = apps::player_track(w, h);
         let time = Node::new(Role::Slider, tr("Position"), apps::player_bar(w, h)).value(tf("{} of {}", &[&apps::fmt_time(s.at()), &apps::fmt_time(s.dur_ms)]));
         v.push(if s.seekable() { Control::new(FIRST, Kind::Own, time) } else { Control::new(0, Kind::Said, time.states(DISABLED)) });

@@ -440,6 +440,30 @@ pub fn restart(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     cv.line(hx, hy, hx - s * 0.18, hy + s * 0.12, s * 0.1, c, a);
 }
 
+/// A turn of ten seconds back or `on`, around the number, which is written there after this.
+pub fn skip(cv: &mut Canvas, cx: f32, cy: f32, s: f32, on: bool, c: Color, a: f32) {
+    if cv.is_turned() { return cv.upright(cx, 0.0, |cv, cx| skip(cv, cx, cy, s, on, c, a)); }
+    let (r, sw, way) = (s * 0.44, (s * 0.07).max(1.0), if on { 1.0 } else { -1.0 });
+    arc(cv, cx, cy, r, sw, -core::f32::consts::FRAC_PI_2 + way * 0.42, 0.84, c, a);
+    // The head is where the ring begins, right at the top, and points the way it turns.
+    let (hx, hy) = (cx + way * s * 0.17, cy - r);
+    cv.line(hx, hy, hx - way * s * 0.17, hy - s * 0.15, sw, c, a);
+    cv.line(hx, hy, hx - way * s * 0.17, hy + s * 0.15, sw, c, a);
+}
+
+/// Two notes with a beam (music).
+pub fn note(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
+    let (l, r, top, foot, sw) = (cx - s * 0.17, cx + s * 0.33, cy - s * 0.32, cy + s * 0.24, s * 0.075);
+    cv.shape((cx - s * 0.5, cy - s * 0.5, cx + s * 0.5, cy + s * 0.5), |x, y| {
+        // One outline for all of it, so that nothing shows where parts meet.
+        let head = |hx: f32, hy: f32| { let (dx, dy) = ((x - hx) / 1.2, y - hy); libm::sqrtf(dx * dx + dy * dy) - s * 0.115 };
+        let stem = |sx: f32, y0: f32, y1: f32| (libm::fabsf(x - sx) - sw * 0.5).max(y0 - y).max(y - y1);
+        let slope = top - (x - l) / (r - l) * s * 0.10;
+        let beam = (slope - y).max(y - slope - s * 0.16).max(l - sw * 0.5 - x).max(x - r - sw * 0.5);
+        head(l - s * 0.10, foot + s * 0.06).min(head(r - s * 0.10, foot - s * 0.04)).min(stem(l, top, foot + s * 0.06)).min(stem(r, top - s * 0.10, foot - s * 0.04)).min(beam)
+    }, |_, _| c, a);
+}
+
 /// Right arrow in a circle (submit).
 pub fn arrow_right(cv: &mut Canvas, cx: f32, cy: f32, s: f32, c: Color, a: f32) {
     let tip = cx + s * 0.28;

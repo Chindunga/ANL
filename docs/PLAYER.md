@@ -124,7 +124,7 @@ The Player window opens and starts playing straight away.
 | Pause / play | the round button under the picture, or Space or Enter while the Player is focused |
 | Play again after it finished | the same button, or Space; it starts from the beginning |
 | Go to another place | click the bar under the picture, or hold its handle and move it: the time shows while the button is down, and playback goes there when it is up |
-| Ten seconds back or on | Left and Right; pressed several times, they add up |
+| Ten seconds back or on | the two buttons beside the round one, or Left and Right; pressed several times, they add up |
 | Back to the beginning | Home |
 | Close (stops playback) | Esc, or the window's close button |
 | Move, resize, minimise | like any window: drag the header, drag an edge or corner, the header buttons |
@@ -138,14 +138,14 @@ be a step forward. While paused, the picture of the new place shows.
 ## 6. What the Player shows
 
 - Left, under the picture: the video format (size, frame rate, codec) and the
-  sound format. For a sound-only file, the format and the output device
-  (for example "HD Audio, speaker").
-- Right: a status badge.
+  sound format; also how many pictures were skipped, if any. For a sound-only
+  file, the format and the output device (for example "HD Audio, speaker").
+- Right: a status badge, "Playing", "Paused" or "Finished", and for a film the
+  output device.
   - With playable AVI or MP4 sound, the sound card is the master clock.
     With silent video the system timer takes over. Native AVC and HEVC
     still decode reference pictures when a picture is skipped for display.
-  - Sound only: "Playing" or "Paused", with a level meter in the stage.
-  - At the end: "Finished".
+  - Sound only: the sign for music and a level meter in the stage.
 - With no sound card, the 100 Hz system timer is the clock, and video still
   plays in time, without sound.
 

@@ -284,6 +284,7 @@ fn the_player_goes_where_it_is_taken() {
     // With nothing open there is nowhere to go.
     key(&mut d, p, Key::Right);
     assert!(d.media_requests.is_empty());
+    assert!(window(&d, App::Player).children.iter().filter(|n| n.name.starts_with("10 seconds")).all(|n| n.states & DISABLED != 0));
     d.open_media("/public/song.mp3", p);
     let tick = |pos_ms, dur_ms| MediaTick { frame: None, pos_ms, dur_ms, playing: true, ended: false, presented: 0, dropped: 0, levels: None, error: None, audio_failed: false };
     d.media_info(MediaInfo { audio: "MP3".into(), dur_ms: 100_000, ..Default::default() });
@@ -293,6 +294,18 @@ fn the_player_goes_where_it_is_taken() {
     key(&mut d, p, Key::Left);
     key(&mut d, p, Key::Home);
     assert_eq!(std::mem::take(&mut d.media_requests), [50_000, 60_000, 50_000, 0].map(MediaCtl::Seek));
+    // The same with the two buttons, by pointer and by key.
+    let at = |d: &Desktop, name: &str| { let b = window(d, App::Player).children.iter().find(|n| n.name == name).expect(name).bounds; Event::Pointer { x: (b.x + b.w / 2.0) as i32, y: (b.y + b.h / 2.0) as i32 } };
+    d.media_tick(tick(0, 100_000));
+    d.media_tick(tick(30_000, 100_000));
+    d.tick(2_000, p);
+    d.media_tick(tick(30_000, 100_000));
+    for name in ["10 seconds on", "10 seconds on", "10 seconds back"] { let e = at(&d, name); for e in [e, Event::Button(true), Event::Button(false)] { d.handle(e, p); } }
+    assert_eq!(std::mem::take(&mut d.media_requests), [40_000, 50_000, 40_000].map(MediaCtl::Seek));
+    tab_to(&mut d, p, "10 seconds back");
+    key(&mut d, p, Key::Enter);
+    key(&mut d, p, Key::Home);
+    assert_eq!(std::mem::take(&mut d.media_requests), [30_000, 0].map(MediaCtl::Seek));
     let shown = |d: &Desktop| window(d, App::Player).children.iter().find(|n| n.name == "Position").expect("a position").value.clone();
     assert_eq!(shown(&d), "0:00 of 1:40");
     // An old place that still comes in is not shown; the new one is, and what follows.
