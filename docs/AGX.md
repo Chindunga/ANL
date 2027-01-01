@@ -708,3 +708,15 @@ reference scenes. The follow-up requires explicit pre-submission source
 and complement-destination readback, with poisoned output buffers before
 both reads to detect partial readback. Failure before publication never
 submits and still requires teardown.
+
+
+### GPU virtual-memory leaf staging — 2027-01-01
+
+The preceding preflight checkpoint passed 86 AGX tests and host CI.
+The native copy broker now has a companion offline GPU-VM image builder:
+AMD GMC10 system-memory leaves, Intel Gen8 legacy 32-bit leaves and
+four PDP/directory images, and NVIDIA Turing MMU v2 system leaves.
+It binds the four fixed diagnostic roles to validated requester DMA
+addresses and rejects aliases, including omitted direct ring/GGTT pages.
+There is no live mapping, root publication, cache/TLB operation, or native
+hardware acceleration. See [vendor bring-up](NATIVE-GPU-VENDORS.md).

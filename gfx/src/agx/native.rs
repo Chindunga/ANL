@@ -10,6 +10,7 @@ pub mod turing;
 pub mod ring;
 pub mod mtt_memory;
 pub mod probe;
+pub mod gpu_vm;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Vendor { Amd, Intel, Nvidia, MooreThreads, Virtio, Other }

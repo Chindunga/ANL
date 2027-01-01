@@ -436,3 +436,61 @@ in the output arrays. A failed preflight never submits, and the lease is
 torn down through the same reset/revoke path. Tests cover pre-existing
 expected destination, read errors and partial initial/final readback.
 New tests are pending CI. No real hardware has been enabled.
+
+
+## GPU virtual-memory leaf images — 2027-01-01
+
+The preceding preflight revision `ded70680f493f5bc69c2ab8f08dcaf41e530dd4d`
+passed [AGX integration](https://github.com/Chindunga/ANL/actions/runs/53187402258)
+(86 tests and all 30,720 reference pixels on lavapipe) and
+[host tests](https://github.com/Chindunga/ANL/actions/runs/53187402281).
+
+`native::gpu_vm` now builds sparse, offline 4 KiB leaf-table images within
+one 2 MiB-aligned GPU virtual window. The exact vendor format must be
+selected from verified engine/MMU evidence, not PCI vendor alone.
+It accepts only the fixed diagnostic roles and requester-specific DMA
+addresses established by a future trusted backend; these are not CPU
+physical addresses or app inputs. It rejects missing/duplicate roles,
+unaligned/out-of-window addresses, duplicate backing identities and DMA
+addresses, and values beyond conservative 48-bit DMA / 47-bit virtual
+limits (32-bit for Intel legacy). Unmapped words are zero. The byte writer
+requires an exact 4 KiB output and emits little-endian words.
+
+| Format | Leaf roles and encoding |
+| --- | --- |
+| AMD GMC10 system memory | Source, destination, virtual fence; system+snooped+UC, read or write, no execute/TMZ |
+| Intel Gen8 legacy 32-bit PPGTT | Source and destination; present, PPAT index 3 uncached, read-only or read/write |
+| NVIDIA Turing MMU v2 | Source, destination, virtual semaphore and pushbuffer; coherent system aperture, volatile, generic kind, atomics disabled, read-only or read/write |
+
+Intel/NVIDIA writable leaves are natively read/write, not write-only;
+the backend must establish suitable requester permissions and prove
+actual non-aliasing through the IOMMU. The new `from_prepared` helper
+ties the page descriptions to the broker's four private bindings,
+including omitted direct-ring and GGTT status reservations. It rejects
+duplicate backing/VA/DMA identity and rejects a mismatched transport.
+The Intel helper builds four legacy register-resident PDP root addresses
+and four zero-filled directory images, exactly one present uncached
+directory pointer to the supplied leaf. It treats all table pages as
+separate DMA addresses and detects alias with included or reserved probe
+pages. The selected PPAT must be independently verified/programmed, and
+the engine's actual legacy PPGTT mode, context, GGTT, ring/status access,
+fault/scratch-page policy and invalidation must be established before use.
+AMD/NVIDIA upper page-directory formats and actual root activation are
+not represented by this checkpoint. No page tables are installed, no
+memory is mapped and the only shipped broker backend remains disabled.
+
+Pinned public format references (MIT):
+
+- [Intel Gen8 PPGTT encoding](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/gen8_ppgtt.c)
+  and [legacy layout and PPAT bits](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_gtt.h).
+- [AMD GPUVM flags](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h),
+  [GMC10](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/gmc_v10_0.c),
+  and [Navi10 MTYPE](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/include/navi10_enum.h).
+- [NVIDIA Turing MMU v2 fields](https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/manuals/turing/tu104/dev_mmu.ref.txt)
+  and [system-memory PTE encoding](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/f6913565e860631c94879f463d0f3e0a7e7da9e2/kernel-open/nvidia-uvm/uvm_turing_mmu.c).
+
+New tests cover exact leaf words, sparse entries, serialization and
+rejection atomicity, role/range/alias checks, omitted page reservation,
+and the Intel high-PDP/last-directory-entry case. CI for this checkpoint
+is pending; physical GPU execution is not claimed. MTT memory metadata
+remains separate, with its command and MMU formats unverified.
