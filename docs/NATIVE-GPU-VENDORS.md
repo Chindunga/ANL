@@ -376,3 +376,46 @@ submission are enabled. The existing display passthrough policy at boot
 has not changed. Host state-transition tests cover failed installation,
 hold/restore, failed invalidation and sticky uncertainty; kernel build
 and QEMU IOMMU regression results must be checked for this revision.
+
+
+## Common native copy diagnostic broker — 2027-01-01
+
+The preceding IOMMU hardening revision `945b26c44c6df2e104cc873522c0ba47c2879379`
+passed the [hardened UEFI compile and kernel Clippy jobs](https://github.com/Chindunga/ANL/actions/runs/53186802219).
+Other host and QEMU tests must be checked separately.
+
+The new `native::probe::Broker` wires the validated AMD SDMA 5.2 and Intel
+Gen8 ring layouts and NVIDIA Turing C46F pushbuffer descriptions into one
+privileged, fixed, one-page copy protocol. It takes no app addresses,
+command words or data. A future device-matched backend must prepare four
+distinct, private pinned pages (source, destination, status, command
+storage) with exact access roles, plus its own protected control memory.
+Every prepared description is checked by the existing bounded queues and
+ring/GPFIFO framing before install or submit. The source page receives a
+varying epoch-generated pattern, and the destination begins with its
+complement. No firmware or device-specific activation is provided here.
+
+A successful result requires the exact private semaphore/fence sequence,
+independent hardware retirement, a full-page readback of both source
+and destination matching the original pattern, and confirmed teardown.
+A stagnant or wrong word, regressed status, partial submission, readback
+failure, corruption or elapsed poll budget cannot produce success.
+The broker has a finite 100,000-poll limit plus the caller's deadline.
+Once preparation succeeds, every exit calls finish; an unconfirmed
+finish permanently quarantines the broker and retains the logical queue.
+The unsafe backend contract requires retaining actual memory and device
+ownership until independent recovery; the logical ledger alone is not a
+memory pin. Each epoch must use fresh/zeroed private writeback storage
+or independently prove old DMA has been quiesced and revoked. The initial
+copy is a fixed diagnostic, not a rendering or compute workload.
+
+The only shipped implementation is `Disabled` (uninhabited lease,
+never arms hardware). The broker is not wired to a new syscall, render
+capability, MMIO grant, device ownership path, or compositor dispatch.
+No MTT hardware transport is guessed: its memory validator stays separate.
+A real backend must implement the unsafe contract using the confirmed
+kernel IOMMU policy plus device VM, firmware, reset and cache rules, then
+pass physical tests. Software models cover all three transport paths,
+bad binding, failed install/submit, stale/regressed status, deadline and
+poll bound, source/destination mismatch, teardown failure and sticky
+quarantine. CI compilation and execution of these tests remains pending.

@@ -690,3 +690,14 @@ firmware OPEN access). Uncertain cleanup invalidates the old OPEN and private
 tags before freeing tables. This is a shared driver-safety prerequisite,
 not a new GPU driver activation. The preceding MTT checkpoint passed
 79 AGX tests and host CI; see [vendor bring-up](NATIVE-GPU-VENDORS.md).
+
+
+### Common fixed-page diagnostic broker — 2027-01-01
+
+AGX now composes the existing native queue/transport models into one
+privileged copy probe with strict private mapping roles, bounded polling,
+independent retirement, full-page source and destination verification and
+mandatory teardown. Failed teardown quarantines the logical queue while
+the backend must retain actual pinned resources. Only a disabled backend
+ships; no native GPU submission or Vulkan capability is enabled. See
+[the vendor bring-up record](NATIVE-GPU-VENDORS.md).
