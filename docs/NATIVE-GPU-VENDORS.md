@@ -561,3 +561,24 @@ Matching bytes cannot establish pin lifetime, IOMMU state or hardware execution.
 The gpu_native fuzz target reads MTT metadata from the first 44 bytes and
 up to 32 little-endian page addresses from the remaining bytes. The mtt-v1
 seed exercises two adjacent pages inside one aperture.
+
+## CPU diagnostic replay
+
+Run `cargo run --locked -p aurora-gfx --example agx_copy_replay` to check
+64 page patterns per supported command profile. The AGX host workflow also
+runs this example. The runner needs no GPU, Vulkan loader or driver access.
+
+`probe::software::copy` stages one fixed copy with synthetic addresses.
+`Image::replay` accepts host snapshots for Intel and Turing. It verifies
+the serialized data, decodes the packet operands and walks the supplied
+directory and leaf bytes using the descriptor roots. DMA values identify
+host pages and are never dereferenced. Intel uses a separate simulated
+GGTT status slot. Turing checks pushbuffer and semaphore translations.
+AMD decodes the direct SDMA frame against flat synthetic addresses with
+no GART simulation. MTT has no supported packet profile.
+
+The caller supplies one source page, one destination page and a zeroed
+status word. Errors leave the outputs unchanged. A successful CPU copy
+sets the simulated fence to one. This synchronous model does not simulate
+timing, cache effects, interrupts, device faults or GPU retirement.
+It cannot register as a native driver or enable acceleration.

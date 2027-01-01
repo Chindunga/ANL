@@ -78,6 +78,8 @@ pub fn build(profile: DiagnosticProfile, p: Prepared, dma: DmaPages,
 }
 
 impl Image {
+    pub(super) fn replay_dma(&self) -> DmaPages { self.dma }
+    pub(super) fn replay_fence_va(&self) -> u64 { self.prepared.fence.gpu_va }
     pub fn descriptor(&self) -> Descriptor { self.descriptor }
     pub fn tables(&self) -> &[TablePage; 5] { &self.tables }
 
@@ -222,6 +224,40 @@ mod tests {
             let bad = Descriptor::Intel { roots: [0; 4], tail_bytes: 0 };
             assert_eq!(image.verify(bad, &commands, bytes.each_ref().map(|b| b.as_slice())),
                        Err(Mismatch::Descriptor));
+        }
+    }
+
+    #[test]
+    fn replay_preserves_outputs_on_bad_input() {
+        use super::super::software::{Error as ReplayError, Snapshot};
+        for profile in [IntelGen8Blt, NvidiaTuringCopy] {
+            let (p, dma, tables) = fixture(profile);
+            let image = build(profile, p, dma, tables).unwrap();
+            let mut bytes = [[0u8; PAGE_BYTES]; 5];
+            let mut commands = [0u8; PAGE_BYTES];
+            image.write_commands(&mut commands).unwrap();
+            for (i, page) in bytes.iter_mut().enumerate() { image.write_table(i, page).unwrap(); }
+            let input = [0x51; PAGE_BYTES];
+            let mut output = [0x7c; PAGE_BYTES];
+            let mut status = 0;
+            bytes[4][8] ^= 1;
+            let snapshot = Snapshot { descriptor: image.descriptor(), commands: &commands,
+                tables: bytes.each_ref().map(|b| b.as_slice()) };
+            assert_eq!(image.replay(&snapshot, &input, &mut output, &mut status),
+                       Err(ReplayError::Snapshot(Mismatch::Leaf)));
+            assert_eq!(output, [0x7c; PAGE_BYTES]);
+            assert_eq!(status, 0);
+            bytes[4][8] ^= 1;
+            let mut snapshot = Snapshot { descriptor: image.descriptor(), commands: &commands[..32],
+                tables: bytes.each_ref().map(|b| b.as_slice()) };
+            assert_eq!(image.replay(&snapshot, &input, &mut output, &mut status),
+                       Err(ReplayError::Snapshot(Mismatch::Commands)));
+            assert_eq!(output, [0x7c; PAGE_BYTES]);
+            assert_eq!(status, 0);
+            snapshot.commands = &commands;
+            image.replay(&snapshot, &input, &mut output, &mut status).unwrap();
+            assert_eq!(output, input);
+            assert_eq!(status, 1);
         }
     }
 }

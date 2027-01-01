@@ -4,6 +4,7 @@
 //! Hardware-specific implementers must establish exclusive ownership, DMA
 //! isolation and actual device lifecycle before an unsafe implementation.
 pub mod image;
+pub mod software;
 mod wire;
 use super::copy::{Access, Binding, CopyRequest, Ticket, PAGE};
 use super::diagnostic::{DiagnosticProfile, DiagnosticQueue};

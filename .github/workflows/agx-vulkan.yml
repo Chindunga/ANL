@@ -7,6 +7,7 @@ on:
       - 'gfx/src/agx.rs'
       - 'gfx/src/agx/**'
       - 'gfx/examples/agx_vk_reference.rs'
+      - 'gfx/examples/agx_copy_replay.rs'
       - 'tools/agx-vulkan/**'
       - 'scripts/test-agx-vulkan.sh'
       - '.github/workflows/agx-vulkan.yml'
@@ -36,6 +37,7 @@ jobs:
           c++ -std=c++17 -Wall -Wextra -Werror tools/agx-vulkan/test_adapter.cpp -o /tmp/agx-adapter-test
           /tmp/agx-adapter-test
           cargo test --locked -p aurora-gfx --lib agx
+          cargo run --locked -p aurora-gfx --example agx_copy_replay
           python3 -B tools/agx-vulkan/test_cts.py
           python3 -B tools/agx-vulkan/test_inventory.py
           bash scripts/test-agx-vulkan.sh 1.3 cpu
