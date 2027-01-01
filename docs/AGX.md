@@ -644,3 +644,16 @@ must establish isolated mappings and observe the true fence. See
 [the vendor bring-up record](NATIVE-GPU-VENDORS.md) for the pinned wire-format
 sources, test scope, restrictions and open hardware gates. New Rust tests
 are pending CI; previous revision checks are not evidence of these additions.
+
+
+### Diagnostic completion and firmware metadata — 2027-01-01
+
+The preceding copy-only checkpoint passed 60 AGX tests and the Vulkan
+reference scenes in CI (30,720 matching pixels on software lavapipe).
+The next checkpoint adds isolated diagnostic completion descriptions,
+a fail-closed private writeback protocol and strict read-only SDMA 5.2
+firmware v1.0 envelope inspection. Only the documented AMD/Intel/NVIDIA
+generation-specific profiles are represented. The actual GPU engines,
+firmware authentication/loading, context submission, cache visibility,
+interrupts, reset, MTT packet evidence and native Vulkan execution remain
+unimplemented. See [vendor bring-up](NATIVE-GPU-VENDORS.md) for details.

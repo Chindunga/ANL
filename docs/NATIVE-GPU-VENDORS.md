@@ -200,3 +200,60 @@ toolchain; execute the new tests in the pinned workspace CI, not by
 assuming that the prior revision's success verifies these changes.
 No real GPU packet was submitted and no physical acceleration or Vulkan
 conformance is claimed. Keep all existing fallback paths active.
+
+
+## Offline completion framing and firmware envelope inspection — 2027-01-01
+
+The copy-only checkpoint `95268492e6021b5b413e5c0bd269c0a50eb64211`
+passed [AGX Vulkan integration](https://github.com/Chindunga/ANL/actions/runs/53181854810):
+60 AGX Rust tests and three headless/offscreen Vulkan scenes, 30,720
+matching pixels on lavapipe. No physical GPU was exercised.
+
+The new `native::diagnostic` wrapper registers a private writeback page
+against the same budget and alias rules, accepting only a single
+in-flight transfer. It requires a zeroed initial word, never reuses a
+32-bit sequence within an epoch, preserves pending work on the prior
+word and accepts only the exact next word as completion. Unexpected
+writeback permanently closes the queue and retains mapping metadata.
+The trusted driver must observe the actual private coherent memory;
+the wrapper itself never writes or reads MMIO, DMA, or device memory.
+A fault, timeout or uncertain dispatch must close the queue. A fresh
+epoch requires proven device quiescence and revocation of old mappings.
+
+| Profile | Offline completion description | Remaining platform requirement |
+| --- | --- | --- |
+| AMD SDMA 5.2 | 7 copy + 5 global GCR + 4 uncached fence dwords | Exclusive diagnostic VMID 0, proper cache ordering, ring programming, actual fence visibility |
+| Intel Gen8 BCS | 10 copy + 4 MI_FLUSH_DW dwords | Private kernel GGTT status page below 4 GiB, distinct PPGTT copy VM, context and ring submission |
+| NVIDIA Turing C5B5 | 9 copy + 4 semaphore release method/value pairs | Dedicated CE class/channel, GPFIFO serialization, non-peer virtual status page |
+| Moore Threads | No fabricated completion format | Authorized device-specific evidence |
+
+The AMD global GCR request is deliberately not represented as a
+per-client cache operation. The Intel wrapper reserves the same numeric
+GGTT status range in copy PPGTT metadata conservatively. NVIDIA's
+method/value pairs are not a pushbuffer or GPFIFO entry. All profiles
+require protected mappings, actual DMA isolation and a device-specific
+recovery mechanism before use. This is not a new runtime backend.
+
+`native::amd_firmware::inspect` accepts only an explicitly decoded SDMA
+5.2 common firmware header revision 1.0, bounded to 2 MiB, with exact file
+length, checked header and aligned payload bounds, and a borrowed payload
+slice. Jump-table fields and declared CRC32 are metadata only; they are
+not validated loading parameters, nor a verified checksum. No firmware
+bytes are bundled or fetched. Other firmware revisions require separate
+review, and any actual loader requires authenticated and device-matched
+firmware, signature and rollback policy, and a verified loading procedure.
+
+Pinned additional public wire-format references:
+
+- [AMD SDMA v5.2](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/sdma_v5_2.c):
+  `sdma_v5_2_ring_emit_mem_sync` and `sdma_v5_2_ring_emit_fence`.
+- [AMD common firmware header](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.h).
+- [Intel Gen8 GGTT status write](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/gen8_engine_cs.h),
+  `gen8_emit_ggtt_write`.
+- [NVIDIA Turing CE semaphore release](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/f6913565e860631c94879f463d0f3e0a7e7da9e2/kernel-open/nvidia-uvm/uvm_turing_ce.c),
+  non-peer system flush and one-word release without reduction.
+
+Added exact-word/frame, status state-machine, alias, wrong-initial-word,
+firmware truncation, malformed bounds and single-byte mutation tests.
+The new tests require CI compilation; the earlier 60-test result pertains
+to the earlier commit only. Native hardware acceleration remains gated.

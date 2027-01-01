@@ -2,6 +2,8 @@
 //! Identification is not authorization: no BAR sizing, MMIO, DMA or render
 //! capability follows from this information, including for known device IDs.
 
+pub mod amd_firmware;
+pub mod diagnostic;
 pub mod copy;
 mod packets;
 
