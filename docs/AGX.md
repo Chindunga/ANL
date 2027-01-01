@@ -629,3 +629,18 @@ for provenance, verification and security gates. No physical GPU backend, new
 MMIO/DMA grants, native Vulkan ICD, or hardware capability is enabled by this
 checkpoint. Existing virtio, signed Haswell probe and GOP paths retain their
 previous policy. Rust/CI and physical test results remain unconfirmed.
+
+### Native copy queue and vendor packet lowering — 2027-01-01
+
+The preceding multi-vendor discovery revision passed host and AGX Vulkan
+integration workflows. The next checkpoint adds software buffer-to-buffer
+copies both individually and as a validated recorded-work step, plus a
+bounded in-process native GPU copy queue with generation-specific offline
+lowering for AMD SDMA 5.2, Intel Gen8 BCS and NVIDIA Turing C5B5.
+The MTT packet format is not inferred. The existing Haswell probe remains
+unchanged. The queue cannot start hardware, establish device permissions,
+execute packets or report a completion on its own. A trusted backend
+must establish isolated mappings and observe the true fence. See
+[the vendor bring-up record](NATIVE-GPU-VENDORS.md) for the pinned wire-format
+sources, test scope, restrictions and open hardware gates. New Rust tests
+are pending CI; previous revision checks are not evidence of these additions.

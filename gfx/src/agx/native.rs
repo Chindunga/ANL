@@ -2,6 +2,9 @@
 //! Identification is not authorization: no BAR sizing, MMIO, DMA or render
 //! capability follows from this information, including for known device IDs.
 
+pub mod copy;
+mod packets;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Vendor { Amd, Intel, Nvidia, MooreThreads, Virtio, Other }
 impl Vendor {

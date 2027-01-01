@@ -1,0 +1,45 @@
+Hardware wire-format reference notices
+======================================
+
+AMD SDMA 5.2 packet definitions and format:
+Copyright 2019 Advanced Micro Devices, Inc.
+Linux v6.12 drivers/gpu/drm/amd/amdgpu/sdma_v5_2.c
+Linux v6.12 drivers/gpu/drm/amd/amdgpu/navi10_sdma_pkt_open.h
+
+Intel Gen8 blitter command format:
+Copyright © 2003-2018 Intel Corporation
+Copyright © 2020 Intel Corporation
+Linux v6.12 drivers/gpu/drm/i915/gt/intel_gpu_commands.h
+Linux v6.12 drivers/gpu/drm/i915/gt/intel_migrate.c
+
+NVIDIA Turing DMA methods:
+Copyright (c) 2020, NVIDIA CORPORATION. All rights reserved.
+NVIDIA open-gpu-doc, commit 9fdf5c4062007929d9f4e6cbad9c9771fe61b880
+classes/dma-copy/clc5b5.h
+
+Nouveau reference for page-copy method sequencing:
+Copyright 2007 Dave Airlied. All Rights Reserved.
+Linux v6.12 drivers/gpu/drm/nouveau/nouveau_boa0b5.c
+Authors: Dave Airlied, Ben Skeggs, Jeremy Kolb.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included
+in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+The upstream files remain under their original notices and licence wording.
+The Aurora implementation is a small independent Rust representation of
+the wire formats, not a port of the upstream drivers.

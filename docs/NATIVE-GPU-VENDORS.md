@@ -117,3 +117,86 @@ from the existing RAM-only diagnostic image. No new GPU writes are enabled.
   included in the existing AGX GitHub Actions workflow. CI, QEMU and
   physical hardware outcomes must be recorded once observed; no claim of
   successful native driver execution or Vulkan conformance is made.
+
+## Offline native copy encoders and queue — 2027-01-01
+
+The next checkpoint begins gate 3/4 without activating a device. The AGX
+software queue and recorded work now support exact linear buffer-to-buffer
+copies, with usage, pool, handle, range and alias validation before any
+change. This is the CPU reference for future native transfers. The existing
+randomized recorded-work equivalence test includes buffer copies as well.
+
+The new `gfx::agx::native::copy` module is the privileged service's proposed
+in-process transfer metadata interface, **not** a new userspace syscall or
+a C ABI. It accepts opaque scoped handles and page-aligned byte offsets,
+not app-provided GPU addresses or raw packets. A trusted memory manager
+must establish exclusive pinned mappings with non-aliased physical
+backings and proper GPU VM permissions before registering their metadata.
+It rejects duplicate backing IDs, intersecting virtual ranges, stale/foreign
+handles, unsuitable access rights, overflow, same-buffer copies and out-of-
+budget registrations. It enforces a common lower-half 47-bit VA limit,
+4 KiB granularity, at most 256 registrations, 256 MiB aggregate metadata
+budget (or a smaller caller budget), a 4 MiB single-copy limit and exactly
+one in-flight submission. These are conservative software restrictions,
+not claimed hardware limits.
+
+A successful begin reserves a monotonic serial and returns an offline
+command description. No completion is manufactured. The trusted driver
+must append the proper device fence, observe it and establish memory
+visibility before acknowledging the ticket. A foreign, stale, unsolicited
+or duplicate completion is rejected. Mapping metadata cannot be mutated
+while work is in flight. Loss permanently closes the queue and retains
+its metadata for the future driver teardown path. A failed or uncertain
+dispatch must be treated as loss. The queue itself does not pin pages,
+prevent physical aliasing, revoke IOMMU mappings, or prove engine reset;
+only the privileged service may discard the metadata after real quiescence.
+No raw packet is accepted from clients, and there is no hardware dispatch
+or new MMIO, DMA, firmware, device ownership, IOMMU or screen grant.
+
+| Profile | Offline description | Required remaining device work |
+| --- | --- | --- |
+| AMD SDMA 5.2 | Seven dwords: linear virtual copy, byte count minus one, no TMZ/endian swap | Confirm exact IP/firmware; isolated VM, SDMA rings, coherency, TRAP/fence and reset |
+| Intel Gen8 (Broadwell, not Haswell) | Ten dwords: XY_SRC_COPY_BLT, 32bpp linear 4 KiB pitch, one row per page | Select exact Gen8 BCS implementation; GTT/context, cache flush, breadcrumb and reset |
+| NVIDIA Turing C5B5 | Nine method/value pairs, pitch-linear virtual copy, non-pipelined system flush, no remap or semaphore | Class binding, GPFIFO framing, channel/VM, real completion and GSP/firmware |
+| Moore Threads | No encoder; intentionally unsupported | Device-matched authorized packet specification and firmware/queue evidence |
+
+Profiles must be selected from verified generation/IP or class evidence,
+not vendor PCI ID alone. The NVIDIA method list is *not* a GPFIFO packet.
+The Intel packet is not valid for the existing Haswell probe. Neither the
+AMD nor NVIDIA descriptions contain the engine-specific end-of-batch fence.
+They cannot serve as a live driver yet. Words are numeric, not a serialized
+little-endian transport ABI; the future driver owns serialization.
+
+### Pinned packet-format provenance
+
+- [Linux v6.12 AMD SDMA 5.2](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/sdma_v5_2.c),
+  `sdma_v5_2_emit_copy_buffer` and `copy_max_bytes`, with
+  [Navi10 packet fields](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/navi10_sdma_pkt_open.h).
+- [Linux v6.12 Intel migrate](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_migrate.c),
+  `emit_copy` Gen8 branch, and
+  [Intel GPU commands](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_gpu_commands.h).
+- [NVIDIA open GPU document C5B5](https://github.com/NVIDIA/open-gpu-doc/blob/9fdf5c4062007929d9f4e6cbad9c9771fe61b880/classes/dma-copy/clc5b5.h)
+  and [Linux v6.12 Nouveau page-copy sequence](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/nouveau/nouveau_boa0b5.c).
+  Nouveau lists class C5B5 as a candidate in
+  [nouveau_bo.c](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/nouveau/nouveau_bo.c).
+- Independently represented wire formats; no Linux driver implementation
+  or firmware imported. Reference notices retained in
+  [native-copy-MIT.txt](../gfx/licenses/native-copy-MIT.txt).
+
+### Verification
+
+Previous discovery commit `b1aecf783b88652d868038bd6e60887c1790070c`:
+[host tests](https://github.com/Chindunga/ANL/actions/runs/53178896293)
+and [AGX Vulkan host integration](https://github.com/Chindunga/ANL/actions/runs/53178896252)
+completed successfully. [QEMU](https://github.com/Chindunga/ANL/actions/runs/53178896290)
+and [fuzzing](https://github.com/Chindunga/ANL/actions/runs/53178896267)
+were running at inspection.
+
+New Rust tests include exact expected packet words and high VA bits for
+each profile, maximum size, scope and lifetime, mapping budget/overlap,
+stale/foreign/duplicate fences, loss, and order/atomic rejection of the
+CPU copy. The host compile/test environment for this turn has no Rust
+toolchain; execute the new tests in the pinned workspace CI, not by
+assuming that the prior revision's success verifies these changes.
+No real GPU packet was submitted and no physical acceleration or Vulkan
+conformance is claimed. Keep all existing fallback paths active.

@@ -161,7 +161,48 @@ impl Layout {
     }
 }
 
+/// Linear buffer-to-buffer transfer. Offsets and count are bytes, not pixels.
+/// The handles must be distinct, live and from this pool; the operation is
+/// an exact copy, not memmove or a format conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyRegion {
+    pub source: BufferHandle,
+    pub source_offset: usize,
+    pub destination: BufferHandle,
+    pub destination_offset: usize,
+    pub bytes: usize,
+}
+
+pub(super) fn check_copy(pool: &BufferPool, r: CopyRegion) -> Result<(), SubmitError> {
+    if r.bytes == 0 || r.source == r.destination { return Err(SubmitError::Buffer(Error::Range)); }
+    pool.checked(r.source, Usage::TRANSFER_SRC, r.source_offset, r.bytes).map_err(SubmitError::Buffer)?;
+    pool.checked(r.destination, Usage::TRANSFER_DST, r.destination_offset, r.bytes).map_err(SubmitError::Buffer)?;
+    Ok(())
+}
+
+/// After check_copy, with no allocation, aliasing or intermediate staging.
+pub(super) fn copy(pool: &mut BufferPool, r: CopyRegion) {
+    let (source, destination) = if r.source.slot < r.destination.slot {
+        let (left, right) = pool.slots.split_at_mut(r.destination.slot);
+        (&left[r.source.slot], &mut right[0])
+    } else {
+        let (left, right) = pool.slots.split_at_mut(r.source.slot);
+        (&right[0], &mut left[r.destination.slot])
+    };
+    let src = &source.buffer.as_ref().expect("checked source").1;
+    let dst = &mut destination.buffer.as_mut().expect("checked destination").1;
+    dst[r.destination_offset..r.destination_offset + r.bytes]
+        .copy_from_slice(&src[r.source_offset..r.source_offset + r.bytes]);
+}
+
 impl SoftwareQueue {
+    /// CPU reference for a native linear GPU buffer copy. All validation
+    /// precedes serial reservation and writes; both usages are checked.
+    pub fn copy_buffer(&mut self, pool: &mut BufferPool, region: CopyRegion) -> Result<u64, SubmitError> {
+        check_copy(pool, region)?;
+        self.run(|| copy(pool, region))
+    }
+
     /// Copies rows of a buffer into `area` of an image (its state: `TransferDst`), in the image's own order of colours.
     pub fn copy_buffer_to_image(&mut self, buffers: &BufferPool, from: BufferHandle, layout: Layout, images: &mut ImagePool, to: ImageHandle, area: render::Area) -> Result<u64, SubmitError> {
         check_to_image(buffers, from, layout, images, to, area)?;
@@ -286,6 +327,44 @@ mod tests {
     }
     fn to(pool: &mut ImagePool, i: ImageHandle, states: &[ImageState]) {
         for &after in states { let before = pool.state(i).unwrap(); pool.barrier(i, ImageBarrier { before, after }).unwrap(); }
+    }
+
+    #[test]
+    fn linear_copy_preserves_unwritten_bytes_and_rejects_invalid_work() {
+        let mut p = BufferPool::new(64);
+        let a = p.create(desc(32, BOTH)).unwrap();
+        let b = p.create(desc(32, BOTH)).unwrap();
+        let pattern: Vec<u8> = (0..32).map(|i| i as u8).collect();
+        p.write(a, 0, &pattern).unwrap();
+        p.write(b, 0, &[0xff; 32]).unwrap();
+        let mut q = SoftwareQueue::default();
+        let r = CopyRegion { source: a, source_offset: 4, destination: b, destination_offset: 8, bytes: 16 };
+        assert_eq!(q.copy_buffer(&mut p, r), Ok(1));
+        let mut out = [0; 32];
+        p.read(b, 0, &mut out).unwrap();
+        assert_eq!(&out[0..8], &[0xff; 8]);
+        assert_eq!(&out[8..24], &pattern[4..20]);
+        assert_eq!(&out[24..], &[0xff; 8]);
+        let before = p.all();
+        for invalid in [CopyRegion { bytes: 0, ..r }, CopyRegion { source_offset: usize::MAX, ..r },
+            CopyRegion { destination_offset: 20, ..r }, CopyRegion { destination: a, ..r },
+            CopyRegion { bytes: 3, ..r }] {
+            assert_eq!(q.copy_buffer(&mut p, invalid), Err(SubmitError::Buffer(Error::Range)));
+            assert_eq!((q.submitted(), p.all()), (1, before.clone()));
+        }
+        let reverse = CopyRegion { source: b, source_offset: 8, destination: a, destination_offset: 0, bytes: 16 };
+        assert_eq!(q.copy_buffer(&mut p, reverse), Ok(2));
+        p.read(a, 0, &mut out).unwrap();
+        assert_eq!(&out[..16], &pattern[4..20]);
+        assert_eq!(&out[16..], &pattern[16..]);
+        let mut other = BufferPool::new(32);
+        let foreign = other.create(desc(32, BOTH)).unwrap();
+        assert_eq!(q.copy_buffer(&mut p, CopyRegion { source: foreign, ..r }), Err(SubmitError::Buffer(Error::InvalidHandle)));
+        p.destroy(a).unwrap();
+        assert_eq!(q.copy_buffer(&mut p, r), Err(SubmitError::Buffer(Error::InvalidHandle)));
+        let read_only = p.create(desc(32, Usage::TRANSFER_SRC)).unwrap();
+        assert_eq!(q.copy_buffer(&mut p, CopyRegion { destination: read_only, source: b, ..r }), Err(SubmitError::Buffer(Error::Usage)));
+        assert_eq!(q.submitted(), 2);
     }
 
     #[test]

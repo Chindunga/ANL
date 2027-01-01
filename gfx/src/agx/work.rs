@@ -5,7 +5,7 @@
 //!
 //! Recorded work holds handles, not the images and buffers themselves: what has been destroyed by the time the work is
 //! submitted refuses it. A pass belongs to the work it was given to. Work can be submitted again.
-use super::{blit, buffers::{self, BufferHandle, BufferPool, Layout}, check_blit, check_pass, check_sample, commands::Error, render::{Area, Pass, SamplingOptions}, resources::{ImageHandle, ImagePool}, sample, state::ImageBarrier, SoftwareQueue, SubmitError};
+use super::{blit, buffers::{self, BufferHandle, BufferPool, CopyRegion, Layout}, check_blit, check_pass, check_sample, commands::Error, render::{Area, Pass, SamplingOptions}, resources::{ImageHandle, ImagePool}, sample, state::ImageBarrier, SoftwareQueue, SubmitError};
 use alloc::vec::Vec;
 
 /// Most steps of one piece of work.
@@ -18,6 +18,7 @@ enum Step {
     Sample { from: ImageHandle, to: ImageHandle, src: Area, dst: Area, options: SamplingOptions },
     ToImage { from: BufferHandle, layout: Layout, to: ImageHandle, area: Area },
     ToBuffer { from: ImageHandle, area: Area, to: BufferHandle, layout: Layout },
+    CopyBuffer(CopyRegion),
 }
 
 /// Records steps; [`finish`](Self::finish) seals them.
@@ -58,6 +59,9 @@ impl Recorder {
     /// As [`SoftwareQueue::copy_image_to_buffer`].
     pub fn copy_image_to_buffer(&mut self, from: ImageHandle, area: Area, to: BufferHandle, layout: Layout) -> Result<(), Error> { self.push(Step::ToBuffer { from, area, to, layout }) }
 
+    /// As [`SoftwareQueue::copy_buffer`]. The source is read in submission order.
+    pub fn copy_buffer(&mut self, region: CopyRegion) -> Result<(), Error> { self.push(Step::CopyBuffer(region)) }
+
     pub fn finish(self) -> Work { Work { steps: self.steps } }
 }
 
@@ -75,6 +79,7 @@ impl Work {
                 Step::Sample { from, to, src, dst, options } => check_sample(images, *from, *to, *src, *dst, options.color_space),
                 Step::ToImage { from, layout, to, area } => buffers::check_to_image(buffers, *from, *layout, images, *to, *area),
                 Step::ToBuffer { from, area, to, layout } => buffers::check_to_buffer(images, *from, *area, buffers, *to, *layout),
+                Step::CopyBuffer(r) => buffers::check_copy(buffers, *r),
             }.map_err(|error| WorkError { at, error })?;
         }
         Ok(())
@@ -90,6 +95,7 @@ impl Work {
                 Step::Sample { from, to, src, dst, options } => sample(images, *from, *to, *src, *dst, *options),
                 Step::ToImage { from, layout, to, area } => buffers::to_image(buffers, *from, *layout, images, *to, *area),
                 Step::ToBuffer { from, area, to, layout } => buffers::to_buffer(images, *from, *area, buffers, *to, *layout),
+                Step::CopyBuffer(r) => buffers::copy(buffers, *r),
             }
         }
     }
@@ -129,7 +135,7 @@ mod tests {
             let (i, xy) = (r.next(3), (r.next(5), r.next(5)));
             let before = if r.next(25) == 0 { r.of(&OF) } else { on.images.state(on.i[i]).unwrap() };
             Plan {
-                kind: r.next(10), i, j: r.next(3), b: r.next(2), xy, a: area(xy.0, xy.1, 1 + r.next(4), 1 + r.next(4)), c: area(r.next(4), r.next(4), 1 + r.next(3), 1 + r.next(3)),
+                kind: r.next(11), i, j: r.next(3), b: r.next(2), xy, a: area(xy.0, xy.1, 1 + r.next(4), 1 + r.next(4)), c: area(r.next(4), r.next(4), 1 + r.next(3), 1 + r.next(3)),
                 options: SamplingOptions { blend: r.of(&[TextureBlend::Replace, TextureBlend::SourceOver(255), TextureBlend::SourceOver(90)]), filter: r.of(&[Filter::Nearest, Filter::Linear]), color_space: r.of(&[ColorSpace::Encoded, ColorSpace::Srgb]) },
                 layout: Layout { offset: 4 * r.next(9), bytes_per_row: 4 * (3 + r.next(9)) },
                 barrier: ImageBarrier { before, after: if r.next(50) == 0 { ImageState::Storage } else { r.of(&OF) } },
@@ -151,6 +157,8 @@ mod tests {
                 6 => rec.sample_image(j, i, self.a, self.c, self.options),
                 7 => rec.copy_buffer_to_image(b, self.layout, i, self.a),
                 8 => rec.copy_image_to_buffer(i, self.a, b, self.layout),
+                9 => rec.copy_buffer(CopyRegion { source: b, source_offset: self.xy.0 * 4,
+                    destination: on.b[self.j % 2], destination_offset: self.xy.1 * 4, bytes: self.layout.bytes_per_row }),
                 _ => rec.pass(self.pass(on), i),
             }.unwrap();
         }
@@ -162,6 +170,8 @@ mod tests {
                 6 => on.q.sample_image_with_options(&mut on.images, j, i, self.a, self.c, self.options),
                 7 => on.q.copy_buffer_to_image(&on.buffers, b, self.layout, &mut on.images, i, self.a),
                 8 => on.q.copy_image_to_buffer(&on.images, i, self.a, &mut on.buffers, b, self.layout),
+                9 => on.q.copy_buffer(&mut on.buffers, CopyRegion { source: b, source_offset: self.xy.0 * 4,
+                    destination: on.b[self.j % 2], destination_offset: self.xy.1 * 4, bytes: self.layout.bytes_per_row }),
                 _ => { let p = self.pass(on); on.q.submit_image_pass(&p, &mut on.images, i) }
             }.map(|_| ())
         }
@@ -190,7 +200,7 @@ mod tests {
 
     #[test]
     fn work_does_what_its_steps_do_or_nothing() {
-        let (mut whole, mut refused, mut kinds) = (0, 0, [0; 10]);
+        let (mut whole, mut refused, mut kinds) = (0, 0, [0; 11]);
         for seed in 1..=60_000u64 {
             let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
             let (mut one, mut two) = (Set::new(), Set::new());
