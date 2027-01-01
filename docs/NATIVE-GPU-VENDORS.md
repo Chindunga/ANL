@@ -257,3 +257,53 @@ Added exact-word/frame, status state-machine, alias, wrong-initial-word,
 firmware truncation, malformed bounds and single-byte mutation tests.
 The new tests require CI compilation; the earlier 60-test result pertains
 to the earlier commit only. Native hardware acceleration remains gated.
+
+
+## Native diagnostic transport images — 2027-01-01
+
+The preceding commit `758ffa48ac2b911a75aab7c8ca8bc959b114dfbd` passed
+[AGX Vulkan integration](https://github.com/Chindunga/ANL/actions/runs/53182856731):
+68 Rust tests, Vulkan 1.3 and 1.4 WSI and Vulkan 1.3 offscreen, with 30,720
+matching pixels on lavapipe. No actual native hardware was exercised.
+
+`native::turing::TuringDiagnostic` reserves a private, GPU-read-only pushbuffer
+page below 2^40, validates the pre-bound subchannel index, and extends the
+C5B5 diagnostic to four fixed C46F incrementing-method headers, 17 total
+dwords (68 bytes), and one unconditional main-level GPFIFO entry with SYNC
+WAIT. Numeric words and explicit little-endian bytes are available. The
+fixed method offsets are verified rather than accepting arbitrary methods.
+The pushbuffer page consumes the existing mapping budget and is protected
+against duplicate backing IDs and overlapping GPU virtual addresses by the
+diagnostic queue. The service must separately own the actual FIFO table and
+control page, establish a dedicated channel, confirm C5B5 binding, enforce
+real memory permissions, verify the GP_GET/slot and fetch retirement, and
+publish the entry and doorbell with device-specific ordering. A semaphore
+result alone does not prove FIFO slot retirement. No MMIO or doorbell is
+performed here, and no new device permission is granted.
+
+`native::ring::plan` produces an offline little-endian scratch-ring image
+layout for the AMD SDMA 5.2 or Intel Gen8 BCS diagnostic frame. It requires
+an already empty ring, normalized byte offsets, 4–64 KiB power-of-two
+capacity, 64-byte AMD or 8-byte Intel alignment and a 64-byte software
+guard. A frame cannot straddle the end; an Intel wrap emits standalone
+zero NOP padding. AMD frames are already 64 bytes and aligned. The image
+writer validates exact size before modifying only the planned ranges.
+This does not implement a ring scheduler, register encoding, hardware
+engine stop/start, context, IB, execlist, or tail publication. Hardware
+head equality alone is not a proof of quiescence. Do not write a live
+device mapping with the scratch-image function.
+
+Additional pinned references (MIT, notices retained):
+
+- [NVIDIA Turing C46F channel class](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/f6913565e860631c94879f463d0f3e0a7e7da9e2/src/common/sdk/nvidia/inc/class/clc46f.h) and
+  [Turing host GPFIFO encoding](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/f6913565e860631c94879f463d0f3e0a7e7da9e2/kernel-open/nvidia-uvm/uvm_turing_host.c).
+- [AMD SDMA 5.2 NOP and ring alignment](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/sdma_v5_2.c).
+- [Intel ring wrap and qword alignment](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/i915/gt/intel_ring.c).
+
+New regression cases cover exact pushbuffer words and serialized entry,
+private page alias and budget checks, malformed method layouts, high VA
+limits, lost queues, ring wrap padding, rejection atomicity, and every
+aligned offset for three ring sizes. CI must compile and execute these
+new tests. MTT remains unsupported beyond discovery: no verified packet
+or transport format has been obtained. No native Vulkan ICD or GPU
+acceleration is enabled.

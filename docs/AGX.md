@@ -657,3 +657,15 @@ generation-specific profiles are represented. The actual GPU engines,
 firmware authentication/loading, context submission, cache visibility,
 interrupts, reset, MTT packet evidence and native Vulkan execution remain
 unimplemented. See [vendor bring-up](NATIVE-GPU-VENDORS.md) for details.
+
+
+### Diagnostic transport images — 2027-01-01
+
+The preceding completion/firmware checkpoint passed all 68 AGX tests
+and 30,720 Vulkan reference pixel comparisons on lavapipe. The next
+checkpoint adds protected Turing C46F GPFIFO/pushbuffer descriptions and
+AMD SDMA / Intel Gen8 offline aligned ring-image staging. These are
+narrow direct copy diagnostics, not live driver submission paths. No
+device rights, class/channel creation, ring publication, actual hardware
+fences or native Vulkan dispatch are added. See
+[the vendor bring-up record](NATIVE-GPU-VENDORS.md) for detail and tests.

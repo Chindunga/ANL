@@ -6,6 +6,8 @@ pub mod amd_firmware;
 pub mod diagnostic;
 pub mod copy;
 mod packets;
+pub mod turing;
+pub mod ring;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Vendor { Amd, Intel, Nvidia, MooreThreads, Virtio, Other }
