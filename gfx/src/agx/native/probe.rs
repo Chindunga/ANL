@@ -3,6 +3,7 @@
 //! The shipped backend is Disabled, so no device is activated by this code.
 //! Hardware-specific implementers must establish exclusive ownership, DMA
 //! isolation and actual device lifecycle before an unsafe implementation.
+pub mod image;
 use super::copy::{Access, Binding, CopyRequest, Ticket, PAGE};
 use super::diagnostic::{DiagnosticProfile, DiagnosticQueue};
 use super::{ring, turing};

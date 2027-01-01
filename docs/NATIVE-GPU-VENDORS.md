@@ -525,4 +525,21 @@ a compatible real backend and verified context policy. Other AMD geometry,
 incl. translate-further, is intentionally rejected. GPU root/context
 registers, TLB invalidation, ATS policy, engine initialization, firmware
 and live publication remain open. No hardware operation is performed.
-New exact-word/high-index/alias tests are pending CI.
+The hierarchy tests passed in AGX run 53191045980.
+
+
+## Paired offline diagnostic images
+
+`probe::image::build` stages a single fixed copy from a Prepared snapshot,
+four requester DMA addresses and five pinned table identities. It checks
+backing identity across all nine pages, including the private ring and
+GGTT status page on Intel. The resulting object serializes four directories
+(indices 0 through 3), the leaf (4), and a zero-initialized command page.
+Intel returns four PDP addresses and a normalized byte tail. Turing returns
+one root and a separate little-endian GPFIFO entry. The same broker staging
+code validates the transport and generates the command stream.
+
+Use host scratch memory only. This offline object does not retain pins or
+own a live queue. Intel GGTT, NVIDIA channel state, coherency, IOMMU setup
+and retirement still need a device backend. AMD is rejected because of
+the VMID0 mismatch above. MTT has no verified command format here.
