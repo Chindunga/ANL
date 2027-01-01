@@ -64,8 +64,8 @@ pub struct Observation {
 /// the supplied transport once, with required ordering; false may mean
 /// partial submission. sample must check device/translation faults and read
 /// coherent private status and retirement, returning None on uncertainty.
-/// readback must return actual synchronized source/destination bytes, not
-/// synthesize success. finish must reset if requested, stop DMA, revoke the
+/// readback must return actual synchronized source/destination bytes both
+/// before and after submission, not synthesize success. finish must reset if requested, stop DMA, revoke the
 /// mappings and confirm invalidations before releasing resources; false
 /// must retain all affected resources and ownership permanently pending
 /// independent recovery. A successful finish also checks for late faults.
@@ -159,29 +159,42 @@ impl Broker {
         };
         let mut staged = stage(profile, prepared);
         let result = if let Some((queue, transport)) = staged.as_mut() {
-            let result = if backend.install(&mut lease) && backend.submit(&mut lease, transport) {
-                let mut result = Timeout;
-                let mut saw_current = false;
-                let current = transport.ticket().serial() as u32;
-                for _ in 0..POLL_LIMIT {
-                    if !may_poll() { break; }
-                    let Some(obs) = backend.sample(&mut lease) else { result = Fault; break };
-                    if obs.word == current {
-                        saw_current = true;
-                        if obs.retired {
-                            if !queue.observe(obs.word) { result = Fault; break; }
-                            let mut source = [0; PAGE_BYTES];
-                            let mut destination = [0; PAGE_BYTES];
-                            result = if !backend.readback(&mut lease, &mut source, &mut destination) { Fault }
-                                else if source != pattern || destination != pattern { DataMismatch }
-                                else { Complete };
-                            break;
-                        }
-                    } else if obs.word != 0 || saw_current { result = Fault; break; }
-                    core::hint::spin_loop();
+            let result = if !backend.install(&mut lease) { Fault }
+            else {
+                // Independently inspect the prepared state before publication:
+                // a destination already containing the expected pattern must
+                // never turn a no-op submission into a successful diagnostic.
+                let mut source = pattern.map(|b| !b);
+                let mut destination = pattern;
+                if !backend.readback(&mut lease, &mut source, &mut destination) { Fault }
+                else if source != pattern || destination.iter().zip(&pattern).any(|(&d, &p)| d != !p) { DataMismatch }
+                else if !backend.submit(&mut lease, transport) { Fault }
+                else {
+                    let mut result = Timeout;
+                    let mut saw_current = false;
+                    let current = transport.ticket().serial() as u32;
+                    for _ in 0..POLL_LIMIT {
+                        if !may_poll() { break; }
+                        let Some(obs) = backend.sample(&mut lease) else { result = Fault; break };
+                        if obs.word == current {
+                            saw_current = true;
+                            if obs.retired {
+                                if !queue.observe(obs.word) { result = Fault; break; }
+                                // Poison previous contents before reusing these
+                                // arrays so a short/partial readback cannot pass.
+                                for (s, &p) in source.iter_mut().zip(&pattern) { *s = !p; }
+                                for (d, &p) in destination.iter_mut().zip(&pattern) { *d = !p; }
+                                result = if !backend.readback(&mut lease, &mut source, &mut destination) { Fault }
+                                    else if source != pattern || destination != pattern { DataMismatch }
+                                    else { Complete };
+                                break;
+                            }
+                        } else if obs.word != 0 || saw_current { result = Fault; break; }
+                        core::hint::spin_loop();
+                    }
+                    result
                 }
-                result
-            } else { Fault };
+            };
             if result != Complete { queue.lost(); }
             result
         } else { InvalidLease };
@@ -220,13 +233,15 @@ mod tests {
         events: Vec<&'static str>, data: [u8; PAGE_BYTES], observations: Vec<Observation>,
         bad_binding: bool, install_fails: bool, submit_fails: bool, read_fails: bool,
         bad_data: bool, bad_source: bool, finish_fails: bool, pending_forever: bool,
+        submitted: bool, initial_bad: bool, initial_read_fails: bool, partial_initial: bool, partial_final: bool,
     }
     impl Model {
         fn new() -> Self {
             Self { events: Vec::new(), data: [0; PAGE_BYTES],
                 observations: alloc::vec![Observation { word: 1, retired: true }],
                 bad_binding: false, install_fails: false, submit_fails: false, read_fails: false,
-                bad_data: false, bad_source: false, finish_fails: false, pending_forever: false }
+                bad_data: false, bad_source: false, finish_fails: false, pending_forever: false,
+                submitted: false, initial_bad: false, initial_read_fails: false, partial_initial: false, partial_final: false }
         }
     }
     fn binding(id: u64, access: Access) -> Binding {
@@ -238,6 +253,7 @@ mod tests {
         fn prepare(&mut self, profile: DiagnosticProfile, pattern: &[u8; PAGE_BYTES]) -> Result<(Self::Lease, Prepared), ResultCode> {
             self.events.push("prepare");
             self.data = *pattern;
+            self.submitted = false;
             Ok((profile, Prepared {
                 source: binding(1, Access::Read), destination: binding(2, Access::Write),
                 fence: binding(3, Access::Write),
@@ -251,6 +267,7 @@ mod tests {
         fn install(&mut self, _: &mut Self::Lease) -> bool { self.events.push("install"); !self.install_fails }
         fn submit(&mut self, profile: &mut Self::Lease, t: &Transport) -> bool {
             self.events.push("submit");
+            self.submitted = true;
             assert_eq!(t.ticket().serial(), 1);
             assert_eq!(matches!(t, Transport::Turing(_)), *profile == DiagnosticProfile::NvidiaTuringCopy);
             !self.submit_fails
@@ -261,8 +278,22 @@ mod tests {
             if self.observations.is_empty() { None } else { Some(self.observations.remove(0)) }
         }
         fn readback(&mut self, _: &mut Self::Lease, source: &mut [u8; PAGE_BYTES], dest: &mut [u8; PAGE_BYTES]) -> bool {
-            self.events.push("readback");
+            self.events.push(if self.submitted { "readback" } else { "preflight" });
+            if !self.submitted && self.partial_initial {
+                source[..PAGE_BYTES-1].copy_from_slice(&self.data[..PAGE_BYTES-1]);
+                for (d, &s) in dest[..PAGE_BYTES-1].iter_mut().zip(&self.data) { *d = !s; }
+                return true;
+            }
+            if self.submitted && self.partial_final {
+                source[..PAGE_BYTES-1].copy_from_slice(&self.data[..PAGE_BYTES-1]);
+                dest[..PAGE_BYTES-1].copy_from_slice(&self.data[..PAGE_BYTES-1]);
+                return true;
+            }
             *source = self.data; *dest = self.data;
+            if !self.submitted {
+                if !self.initial_bad { for b in dest.iter_mut() { *b = !*b; } }
+                return !self.initial_read_fails;
+            }
             if self.bad_data { dest[PAGE_BYTES - 1] ^= 1; }
             if self.bad_source { source[0] ^= 1; }
             !self.read_fails
@@ -281,7 +312,7 @@ mod tests {
             m.observations.insert(0, Observation { word: 1, retired: false });
             m.observations.insert(0, Observation { word: 0, retired: false });
             assert_eq!(Broker::new().run(profile, &mut m, || true), Complete);
-            assert_eq!(m.events, ["prepare", "install", "submit", "sample", "sample", "sample", "readback", "retire/revoke"]);
+            assert_eq!(m.events, ["prepare", "install", "preflight", "submit", "sample", "sample", "sample", "readback", "retire/revoke"]);
         }
     }
 
@@ -298,7 +329,27 @@ mod tests {
         let mut m = Model::new();
         m.submit_fails = true;
         assert_eq!(Broker::new().run(AMD, &mut m, || true), Fault);
-        assert_eq!(m.events, ["prepare", "install", "submit", "reset/revoke"]);
+        assert_eq!(m.events, ["prepare", "install", "preflight", "submit", "reset/revoke"]);
+    }
+
+    #[test]
+    fn preflight_rejects_unchanged_destination_and_read_failure() {
+        let mut m = Model::new();
+        m.initial_bad = true;
+        assert_eq!(Broker::new().run(AMD, &mut m, || true), DataMismatch);
+        assert_eq!(m.events, ["prepare", "install", "preflight", "reset/revoke"]);
+        let mut m = Model::new();
+        m.initial_read_fails = true;
+        assert_eq!(Broker::new().run(AMD, &mut m, || true), Fault);
+        assert_eq!(m.events, ["prepare", "install", "preflight", "reset/revoke"]);
+        let mut m = Model::new();
+        m.partial_initial = true;
+        assert_eq!(Broker::new().run(AMD, &mut m, || true), DataMismatch);
+        assert_eq!(m.events, ["prepare", "install", "preflight", "reset/revoke"]);
+        let mut m = Model::new();
+        m.partial_final = true;
+        assert_eq!(Broker::new().run(AMD, &mut m, || true), DataMismatch);
+        assert_eq!(m.events.last(), Some(&"reset/revoke"));
     }
 
     #[test]

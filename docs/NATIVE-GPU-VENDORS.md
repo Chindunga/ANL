@@ -419,3 +419,20 @@ pass physical tests. Software models cover all three transport paths,
 bad binding, failed install/submit, stale/regressed status, deadline and
 poll bound, source/destination mismatch, teardown failure and sticky
 quarantine. CI compilation and execution of these tests remains pending.
+
+
+### Independent copy preflight
+
+The broker checkpoint `92be199d99e1320fac935d850338fb14e25d1cf0`
+passed [AGX integration](https://github.com/Chindunga/ANL/actions/runs/53187144352)
+(85 Rust tests and all 30,720 reference pixels on lavapipe).
+
+The follow-up requires actual full-page synchronized readback *before*
+publication too: the source must match the epoch pattern and the destination
+must be its bitwise complement. Both output arrays are prefilled with
+the inverse of their expected contents before each read. A short or
+unchanged readback therefore cannot inadvertently pass due to stale bytes
+in the output arrays. A failed preflight never submits, and the lease is
+torn down through the same reset/revoke path. Tests cover pre-existing
+expected destination, read errors and partial initial/final readback.
+New tests are pending CI. No real hardware has been enabled.

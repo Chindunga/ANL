@@ -701,3 +701,10 @@ mandatory teardown. Failed teardown quarantines the logical queue while
 the backend must retain actual pinned resources. Only a disabled backend
 ships; no native GPU submission or Vulkan capability is enabled. See
 [the vendor bring-up record](NATIVE-GPU-VENDORS.md).
+
+
+The preceding broker checkpoint passed 85 AGX tests and the Vulkan
+reference scenes. The follow-up requires explicit pre-submission source
+and complement-destination readback, with poisoned output buffers before
+both reads to detect partial readback. Failure before publication never
+submits and still requires teardown.
