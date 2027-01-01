@@ -4,7 +4,7 @@
 # shell lines from the tests. Run from the repository root after `scripts/build-media.sh`.
 set -euo pipefail
 C=fuzz/corpus; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
-mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/mixer $C/net $C/print $C/wifi $C/aml $C/stack $C/updates $C/certs $C/tls $C/picture $C/paper $C/pdf $C/zip $C/spirv
+mkdir -p $C/fs_image $C/packages $C/media $C/aac $C/hevc $C/text $C/tpm2 $C/elf $C/shell $C/dns $C/wireguard $C/acpi $C/deskipc $C/usb $C/usbbus $C/power $C/mixer $C/net $C/print $C/wifi $C/aml $C/stack $C/updates $C/certs $C/tls $C/picture $C/paper $C/pdf $C/zip $C/spirv $C/gpu_native
 # Shader framing corpus (synthetic, not executable SPIR-V).
 python3 - "$C/spirv" <<'PYSPIRV'
 import struct, sys
@@ -13,6 +13,15 @@ for order, name in [("<", "le"), (">", "be")]:
     with open(f"{sys.argv[1]}/{name}", "wb") as out:
         out.write(struct.pack(order + "I"*len(words), *words))
 PYSPIRV
+# Native GPU metadata only: a synthetic SDMA 5.2 v1.0 header and VM boundary inputs.
+python3 - "$C/gpu_native" <<'PYGPU'
+import struct, sys
+header = struct.pack("<IIHHHHIIIIIIII", 64, 48, 1, 0, 5, 2, 1, 16, 48, 0, 1, 0, 0, 0)
+assert len(header) == 48
+for name, data in [("sdma-header", header + bytes(16)), ("zero", bytes(104)), ("ones", bytes([255])*104), ("boundary", struct.pack("<13Q", *[1 << (i + 20) for i in range(13)]))]:
+    with open(f"{sys.argv[1]}/{name}", "wb") as out:
+        out.write(data)
+PYGPU
 sel() { { printf "\\x$(printf %02x "$1")"; cat "$2"; } > "$3"; }
 # File systems (first byte: 0 scan, 1 FAT12, 2 FAT16, 3 FAT32, 4 exFAT, 5 ext, 6 NTFS, 7 ISO, 8 AuraFS, 9 APFS).
 truncate -s 1M $T/f12; mkfs.fat -F 12 $T/f12 >/dev/null; MTOOLS_SKIP_CHECK=1 mmd -i $T/f12 ::/d; echo hi > $T/hi; MTOOLS_SKIP_CHECK=1 mcopy -i $T/f12 $T/hi ::/d/hi.txt

@@ -259,3 +259,10 @@ path = "fuzz_targets/spirv.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "gpu_native"
+path = "fuzz_targets/gpu_native.rs"
+test = false
+doc = false
+bench = false

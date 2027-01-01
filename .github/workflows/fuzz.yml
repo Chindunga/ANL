@@ -43,7 +43,7 @@ jobs:
       matrix:
         include:
           - group: files
-            targets: fs_image packages media aac hevc text paper elf shell picture pdf zip spirv
+            targets: fs_image packages media aac hevc text paper elf shell picture pdf zip spirv gpu_native
           - group: devices-and-network
             targets: tpm2 dns wireguard acpi usb usbbus power mixer deskipc net print wifi aml stack updates certs tls
     steps:
