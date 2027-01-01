@@ -62,6 +62,12 @@ Copyright (c) 2017-2025 NVIDIA Corporation
 NVIDIA open-gpu-kernel-modules, commit f6913565e860631c94879f463d0f3e0a7e7da9e2
 kernel-open/nvidia-uvm/uvm_turing_mmu.c
 
+Additional AMD directory metadata:
+Copyright 2009 Jerome Glisse. All Rights Reserved.
+Copyright 2018 Advanced Micro Devices, Inc. All Rights Reserved.
+Linux v6.12 drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.c
+Linux v6.12 drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.c
+
 Permission is hereby granted, free of charge, to any person obtaining a
 copy of this software and associated documentation files (the "Software"),
 to deal in the Software without restriction, including without limitation

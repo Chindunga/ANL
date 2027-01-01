@@ -191,12 +191,7 @@ impl Intel32 {
     }
 }
 
-/// Separate page-table storage must be requester-owned, pinned and not
-/// writable by clients. Equal DMA addresses are rejected here; physical
-/// aliasing through different IOVAs remains the privileged backend's job.
-pub fn intel32(leaf: &Leaf, roots: [u64; 4], leaf_dma: u64) -> Result<Intel32, Error> {
-    if leaf.format != Format::IntelGen8Legacy32 { return Err(Error::Format); }
-    let pages = [roots[0], roots[1], roots[2], roots[3], leaf_dma];
+fn validate_table_pages(leaf: &Leaf, pages: &[u64]) -> Result<(), Error> {
     for (i, &addr) in pages.iter().enumerate() {
         if !valid_dma(addr) { return Err(Error::Address); }
         if pages[..i].contains(&addr) || leaf.pages.iter().flatten().any(|p| p.dma_addr == addr) ||
@@ -204,15 +199,97 @@ pub fn intel32(leaf: &Leaf, roots: [u64; 4], leaf_dma: u64) -> Result<Intel32, E
             return Err(Error::Aliased);
         }
     }
+    Ok(())
+}
+
+fn blank_directories(count: usize) -> Result<Vec<[u64; ENTRIES]>, Error> {
     let mut directories = Vec::new();
-    directories.try_reserve_exact(4).map_err(|_| Error::Allocation)?;
-    for _ in 0..4 { directories.push([0; ENTRIES]); }
+    directories.try_reserve_exact(count).map_err(|_| Error::Allocation)?;
+    for _ in 0..count { directories.push([0; ENTRIES]); }
+    Ok(directories)
+}
+
+/// Separate page-table storage must be requester-owned, pinned and not
+/// writable by clients. Equal DMA addresses are rejected here; physical
+/// aliasing through different IOVAs remains the privileged backend's job.
+pub fn intel32(leaf: &Leaf, roots: [u64; 4], leaf_dma: u64) -> Result<Intel32, Error> {
+    if leaf.format != Format::IntelGen8Legacy32 { return Err(Error::Format); }
+    let pages = [roots[0], roots[1], roots[2], roots[3], leaf_dma];
+    validate_table_pages(leaf, &pages)?;
+    let mut directories = blank_directories(4)?;
     let root_index = (leaf.base >> 30) as usize;
     let pd_index = ((leaf.base >> 21) & 511) as usize;
     // Present, read/write directory pointer, PPAT index 3 (uncached).
     // The real driver must independently verify/program the selected PAT.
     directories[root_index][pd_index] = leaf_dma | 0x1b;
     Ok(Intel32 { roots, leaf_dma, directories })
+}
+
+/// Upper directory images in root-to-leaf order, not programmed root
+/// registers or channel instance blocks. The leaf bytes remain separate.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Hierarchy {
+    format: Format,
+    root_dma: u64,
+    leaf_dma: u64,
+    directory_dma: [u64; 4],
+    directories: Vec<[u64; ENTRIES]>,
+}
+impl Hierarchy {
+    pub const fn format(&self) -> Format { self.format }
+    pub const fn root_dma(&self) -> u64 { self.root_dma }
+    pub const fn leaf_dma(&self) -> u64 { self.leaf_dma }
+    pub fn directory_dma(&self) -> &[u64] { &self.directory_dma[..self.directories.len()] }
+    pub fn directories(&self) -> &[[u64; ENTRIES]] { &self.directories }
+    pub fn write_directory_le(&self, index: usize, out: &mut [u8]) -> Result<(), Error> {
+        write_page(self.directories.get(index).ok_or(Error::Address)?, out)
+    }
+}
+
+/// Explicit verified VM geometry. Translate-further mode is not encoded by
+/// this builder; reject it instead of inferring block-fragment/TF bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmdGeometry { FourLevelNoTranslateFurther, Other }
+
+/// GMC10 48-bit, 4 KiB, four-level conventional walk: PDB2, PDB1,
+/// PDB0 then PTE. System-snooped directory pages without TF or huge pages.
+/// Valid only for independently confirmed geometry. This is not the
+/// special VMID0 GART layout, nor an SDMA VMID0 activation procedure.
+pub fn amd_four_level(leaf: &Leaf, geometry: AmdGeometry, dirs: [u64; 3],
+                      leaf_dma: u64) -> Result<Hierarchy, Error> {
+    if leaf.format != Format::AmdGmc10System || geometry != AmdGeometry::FourLevelNoTranslateFurther {
+        return Err(Error::Format);
+    }
+    let pages = [dirs[0], dirs[1], dirs[2], leaf_dma];
+    validate_table_pages(leaf, &pages)?;
+    let mut directories = blank_directories(3)?;
+    for (level, shift) in [39, 30, 21].into_iter().enumerate() {
+        let index = ((leaf.base >> shift) & 511) as usize;
+        directories[level][index] = pages[level + 1] | 7;
+    }
+    Ok(Hierarchy { format: leaf.format, root_dma: dirs[0], leaf_dma,
+        directory_dma: [dirs[0], dirs[1], dirs[2], 0], directories })
+}
+
+/// Turing MMU v2 4 KiB walk: PDE3 [48:47], PDE2 [46:38], PDE1 [37:29],
+/// dual PDE0 [28:21], small PTE [20:12]. Our lower-half VA bound keeps
+/// PDE3 index zero. PDE0 occupies 16 bytes; leave the big half invalid
+/// and encode only the small half. No mixed or huge-page mapping, ATS
+/// configuration, channel/PDB creation, or root publication is done.
+pub fn turing_four_level(leaf: &Leaf, dirs: [u64; 4], leaf_dma: u64) -> Result<Hierarchy, Error> {
+    if leaf.format != Format::NvidiaTuringV2 { return Err(Error::Format); }
+    let pages = [dirs[0], dirs[1], dirs[2], dirs[3], leaf_dma];
+    validate_table_pages(leaf, &pages)?;
+    let mut directories = blank_directories(4)?;
+    for (level, (shift, mask)) in [(47, 3), (38, 511), (29, 511)].into_iter().enumerate() {
+        let index = ((leaf.base >> shift) & mask) as usize;
+        // IS_PDE = 0, SYS_COH aperture = 2, VOL = 1, shifted address.
+        directories[level][index] = (pages[level + 1] >> 4) | 0xc;
+    }
+    let index = ((leaf.base >> 21) & 255) as usize;
+    directories[3][2 * index + 1] = (leaf_dma >> 4) | 0xc;
+    Ok(Hierarchy { format: leaf.format, root_dma: dirs[0], leaf_dma,
+        directory_dma: dirs, directories })
 }
 
 #[cfg(test)]
@@ -296,6 +373,47 @@ mod tests {
         assert_eq!(from_prepared(Format::NvidiaTuringV2, 0, &prepared, dma), Err(Error::Format));
         let nv = Prepared { transport: TransportInfo::Turing { subchannel: 4 }, ..prepared };
         assert!(from_prepared(Format::NvidiaTuringV2, 0, &nv, dma).is_ok());
+    }
+
+    #[test]
+    fn amd_hierarchy_exact_words_and_geometry_rejection() {
+        let base = (255 << 39) | (511 << 30) | (511 << 21);
+        let p = mappings(base);
+        let leaf = build(Format::AmdGmc10System, base, &p[..3]).unwrap();
+        let dirs = [0x1000, 0x2000, 0x3000];
+        let geometry = AmdGeometry::FourLevelNoTranslateFurther;
+        let tree = amd_four_level(&leaf, geometry, dirs, 0x4000).unwrap();
+        assert_eq!(tree.root_dma(), 0x1000);
+        assert_eq!(tree.directory_dma(), &dirs);
+        assert_eq!(tree.directories()[0][255], 0x2007);
+        assert_eq!(tree.directories()[1][511], 0x3007);
+        assert_eq!(tree.directories()[2][511], 0x4007);
+        assert_eq!(tree.directories().iter().flatten().filter(|&&w| w != 0).count(), 3);
+        assert_eq!(amd_four_level(&leaf, AmdGeometry::Other, dirs, 0x4000), Err(Error::Format));
+        assert_eq!(amd_four_level(&leaf, geometry, dirs, A), Err(Error::Aliased));
+    }
+
+    #[test]
+    fn turing_dual_small_half_and_reserved_root_bits() {
+        let base = (511 << 38) | (511 << 29) | (255 << 21);
+        let p = mappings(base);
+        let leaf = build(Format::NvidiaTuringV2, base, &p).unwrap();
+        let dirs = [0x1000, 0x2000, 0x3000, 0x4000];
+        let tree = turing_four_level(&leaf, dirs, 0x5000).unwrap();
+        assert_eq!(tree.directories()[0][0], 0x20c);
+        assert_eq!(tree.directories()[1][511], 0x30c);
+        assert_eq!(tree.directories()[2][511], 0x40c);
+        assert_eq!(tree.directories()[3][510], 0);
+        assert_eq!(tree.directories()[3][511], 0x50c);
+        assert_eq!(tree.directories().iter().flatten().filter(|&&w| w != 0).count(), 4);
+        let mut out = vec![0; PAGE as usize];
+        tree.write_directory_le(3, &mut out).unwrap();
+        assert_eq!(&out[4080..4088], &[0; 8]);
+        assert_eq!(&out[4088..], &0x50cu64.to_le_bytes());
+        assert_eq!(turing_four_level(&leaf, dirs, dirs[0]), Err(Error::Aliased));
+        assert_eq!(turing_four_level(&leaf, dirs, A), Err(Error::Aliased));
+        let intel = build(Format::IntelGen8Legacy32, 0, &mappings(0)[..2]).unwrap();
+        assert_eq!(turing_four_level(&intel, dirs, 0x5000), Err(Error::Format));
     }
 
     #[test]

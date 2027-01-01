@@ -720,3 +720,10 @@ It binds the four fixed diagnostic roles to validated requester DMA
 addresses and rejects aliases, including omitted direct ring/GGTT pages.
 There is no live mapping, root publication, cache/TLB operation, or native
 hardware acceleration. See [vendor bring-up](NATIVE-GPU-VENDORS.md).
+
+
+The first GPU-VM image checkpoint passed 90 AGX tests and reference
+pixels. The next models AMD GMC10 conventional no-TF four-level directory
+images and NVIDIA Turing MMU v2 small-page dual-PDE directory images.
+Both remain offline; AMD VMID0 GART and actual channel/root publication
+are deliberately not inferred.

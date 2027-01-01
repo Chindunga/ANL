@@ -494,3 +494,35 @@ rejection atomicity, role/range/alias checks, omitted page reservation,
 and the Intel high-PDP/last-directory-entry case. CI for this checkpoint
 is pending; physical GPU execution is not claimed. MTT memory metadata
 remains separate, with its command and MMU formats unverified.
+
+
+### AMD and NVIDIA upper directory images
+
+The leaf/directory checkpoint `3a0c3e73e9a075978d826f0d51892bc8325909cc`
+passed [AGX integration](https://github.com/Chindunga/ANL/actions/runs/53190757341):
+90 AGX tests and all 30,720 Vulkan reference pixel comparisons on lavapipe.
+
+The follow-up extends the validated leaf to sparse upper directory images:
+AMD GMC10 conventional 48-bit four-level system-memory geometry (PDB2,
+PDB1 and PDB0, then the leaf), explicitly requiring translate-further
+disabled; and NVIDIA Turing MMU v2 4 KiB mode (PDE3, PDE2, PDE1 and
+the 16-byte dual PDE0). Both construct exactly one chain. The Turing
+dual entry leaves the lower/big half invalid and encodes the small half
+only in its high dword pair. The root page has just four hardware index
+slots, of which only index zero is reachable under the conservative
+47-bit Aurora VA restriction. Each page is a separate, validated
+requester DMA address, checked against the leaf and reserved diagnostic
+resources; unused words remain zero. Serialization is explicit LE.
+
+Additional evidence: AMD
+[GPU directory address and flags](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/amdgpu_gmc.c)
+and [system TT directory flags](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/amdgpu/amdgpu_ttm.c);
+NVIDIA
+[Turing directory geometry and small-half encoding](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/f6913565e860631c94879f463d0f3e0a7e7da9e2/kernel-open/nvidia-uvm/uvm_turing_mmu.c).
+The AMD image is *not* a VMID0 GART configuration and cannot be treated
+as one; the existing SDMA diagnostic's VMID0 cache sync still requires
+a compatible real backend and verified context policy. Other AMD geometry,
+incl. translate-further, is intentionally rejected. GPU root/context
+registers, TLB invalidation, ATS policy, engine initialization, firmware
+and live publication remain open. No hardware operation is performed.
+New exact-word/high-index/alias tests are pending CI.
