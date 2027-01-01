@@ -543,3 +543,21 @@ Use host scratch memory only. This offline object does not retain pins or
 own a live queue. Intel GGTT, NVIDIA channel state, coherency, IOMMU setup
 and retirement still need a device backend. AMD is rejected because of
 the VMID0 mismatch above. MTT has no verified command format here.
+
+## Diagnostic wire and snapshot verification
+
+The broker checks the first ticket and fixed command words against the
+original lease before installation. AMD and Intel checks cover direct ring
+placement, wrap and tail. Turing checks include the channel, GPFIFO address
+and pushbuffer method sequence. This check does not activate AMD VMID0.
+
+For Intel and Turing, call `Image::verify` on the final host descriptor,
+command page and five table pages in `tables()` order. The verifier computes
+expected sparse directory and leaf slots from the lease, checks permissions
+and DMA addresses and rejects nonzero unused entries or command padding.
+A mismatch identifies the descriptor, commands, directory index or leaf.
+Matching bytes cannot establish pin lifetime, IOMMU state or hardware execution.
+
+The gpu_native fuzz target reads MTT metadata from the first 44 bytes and
+up to 32 little-endian page addresses from the remaining bytes. The mtt-v1
+seed exercises two adjacent pages inside one aperture.

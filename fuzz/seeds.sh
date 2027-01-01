@@ -18,7 +18,9 @@ python3 - "$C/gpu_native" <<'PYGPU'
 import struct, sys
 header = struct.pack("<IIHHHHIIIIIIII", 64, 48, 1, 0, 5, 2, 1, 16, 48, 0, 1, 0, 0, 0)
 assert len(header) == 48
-for name, data in [("sdma-header", header + bytes(16)), ("zero", bytes(104)), ("ones", bytes([255])*104), ("boundary", struct.pack("<13Q", *[1 << (i + 20) for i in range(13)]))]:
+# Two adjacent 4 KiB CPU pages in an exact-size aperture.
+mtt = struct.pack("<IIQQQQIQQ", 65536, 4096, 4096, 8192, 0x20000000, 8192, 2, 0x20000000, 0x20001000)
+for name, data in [("mtt-v1", mtt), ("sdma-header", header + bytes(16)), ("zero", bytes(104)), ("ones", bytes([255])*104), ("boundary", struct.pack("<13Q", *[1 << (i + 20) for i in range(13)]))]:
     with open(f"{sys.argv[1]}/{name}", "wb") as out:
         out.write(data)
 PYGPU

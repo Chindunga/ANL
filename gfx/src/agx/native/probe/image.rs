@@ -1,5 +1,7 @@
 //! Offline fixed-copy images. No mapping, publication or device access.
 //! The broker and the VM builder consume the same immutable lease snapshot.
+mod verify;
+pub use verify::Mismatch;
 use super::{stage, DiagnosticProfile, Prepared, Transport, PAGE_BYTES};
 use super::super::gpu_vm::{self as vm, DmaPages, Format};
 
@@ -29,6 +31,8 @@ pub enum Descriptor {
 }
 
 pub struct Image {
+    prepared: Prepared,
+    dma: DmaPages,
     tables: [TablePage; 5],
     leaf: vm::Leaf,
     directories: Directories,
@@ -70,7 +74,7 @@ pub fn build(profile: DiagnosticProfile, p: Prepared, dma: DmaPages,
             Descriptor::Turing { root: a, gpfifo_le: submission.entry_le() },
         ),
     };
-    Ok(Image { tables, leaf, directories, commands, descriptor })
+    Ok(Image { prepared: p, dma, tables, leaf, directories, commands, descriptor })
 }
 
 impl Image {
@@ -178,5 +182,46 @@ mod tests {
         p.transport = TransportInfo::Direct { head: 0, tail: 8 };
         assert!(matches!(build(IntelGen8Blt, p, dma, tables), Err(Error::InvalidTransport)));
         assert!(matches!(build(NvidiaTuringCopy, p, dma, tables), Err(Error::Vm(vm::Error::Format))));
+    }
+
+    #[test]
+    fn verify_final_bytes_and_detect_corruption() {
+        for profile in [IntelGen8Blt, NvidiaTuringCopy] {
+            let (mut p, dma, tables) = fixture(profile);
+            let base = if profile == IntelGen8Blt { 0xffe0_0000 } else { 0xff_ffe0_0000 };
+            for b in [&mut p.source, &mut p.destination, &mut p.fence, &mut p.commands] {
+                b.gpu_va += base;
+            }
+            if profile == IntelGen8Blt {
+                p.transport = TransportInfo::Direct { head: 4088, tail: 4088 };
+            }
+            let image = build(profile, p, dma, tables).unwrap();
+            let mut bytes = [[0u8; PAGE_BYTES]; 5];
+            let mut commands = [0u8; PAGE_BYTES];
+            image.write_commands(&mut commands).unwrap();
+            for (i, page) in bytes.iter_mut().enumerate() { image.write_table(i, page).unwrap(); }
+            let check = |c: &[u8], pages: &[[u8; PAGE_BYTES]; 5]| {
+                image.verify(image.descriptor(), c, pages.each_ref().map(|b| b.as_slice()))
+            };
+            assert_eq!(check(&commands, &bytes), Ok(()));
+            for i in 0..5 {
+                bytes[i][4095] ^= 1;
+                let why = if i == 4 { Mismatch::Leaf } else { Mismatch::Directory(i) };
+                assert_eq!(check(&commands, &bytes), Err(why));
+                bytes[i][4095] ^= 1;
+            }
+            bytes[4][8] ^= 2;
+            assert_eq!(check(&commands, &bytes), Err(Mismatch::Leaf));
+            bytes[4][8] ^= 2;
+            for i in [0, 4095] {
+                commands[i] ^= 1;
+                assert_eq!(check(&commands, &bytes), Err(Mismatch::Commands));
+                commands[i] ^= 1;
+            }
+            assert_eq!(check(&commands[..4095], &bytes), Err(Mismatch::Commands));
+            let bad = Descriptor::Intel { roots: [0; 4], tail_bytes: 0 };
+            assert_eq!(image.verify(bad, &commands, bytes.each_ref().map(|b| b.as_slice())),
+                       Err(Mismatch::Descriptor));
+        }
     }
 }

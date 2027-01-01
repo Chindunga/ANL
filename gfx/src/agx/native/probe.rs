@@ -4,6 +4,7 @@
 //! Hardware-specific implementers must establish exclusive ownership, DMA
 //! isolation and actual device lifecycle before an unsafe implementation.
 pub mod image;
+mod wire;
 use super::copy::{Access, Binding, CopyRequest, Ticket, PAGE};
 use super::diagnostic::{DiagnosticProfile, DiagnosticQueue};
 use super::{ring, turing};
@@ -99,6 +100,11 @@ impl Queue {
 }
 
 fn stage(profile: DiagnosticProfile, p: Prepared) -> Option<(Queue, Transport)> {
+    let (queue, transport) = encode(profile, p)?;
+    wire::check(profile, &p, &transport).then_some((queue, transport))
+}
+
+fn encode(profile: DiagnosticProfile, p: Prepared) -> Option<(Queue, Transport)> {
     if p.initial_word != 0 || p.source.bytes != PAGE || p.destination.bytes != PAGE ||
         p.fence.bytes != PAGE || p.commands.bytes != PAGE ||
         p.source.access != Access::Read || p.destination.access != Access::Write ||

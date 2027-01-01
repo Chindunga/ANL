@@ -22,7 +22,9 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(data.get(offset..offset + payload.len()), Some(payload));
     }
     let _ = Adapter::from_header(w(0) as u32, w(8) as u32, w(16) as u32, w(24) as u32);
-    let cpu: Vec<_> = data.chunks(8).take(32).map(|chunk| word(chunk, 0)).collect();
+    // Separate the 44-byte metadata prefix from the CPU page array.
+    let cpu: Vec<_> = data.get(44..).unwrap_or_default().chunks_exact(8)
+        .take(32).map(|chunk| word(chunk, 0)).collect();
     let aperture = mtt::Aperture { base: w(24), bytes: w(32) };
     if let Ok(s) = mtt::inspect(w(0) as u32, w(4) as u32, w(8), w(16),
                                w(40) as u32, &cpu, aperture) {
