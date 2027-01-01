@@ -307,3 +307,40 @@ aligned offset for three ring sizes. CI must compile and execute these
 new tests. MTT remains unsupported beyond discovery: no verified packet
 or transport format has been obtained. No native Vulkan ICD or GPU
 acceleration is enabled.
+
+
+## Moore Threads memory metadata research — 2027-01-01
+
+The preceding native transport commit `3db7b2f1b9a62a7456dd36ff54fbcafbd4826814`
+passed [AGX Vulkan integration](https://github.com/Chindunga/ANL/actions/runs/53183554076):
+76 Rust tests and all 30,720 reference pixel comparisons on lavapipe.
+
+The vendor publishes [mtgdrcopy](https://github.com/MooreThreads/mtgdrcopy/tree/9dab4e08c01ea2314ce696522a5195cea3dbdd4a),
+a CPU-driven mapped GPU-memory copy library, not command processor
+documentation. Its [P2P header](https://github.com/MooreThreads/mtgdrcopy/blob/9dab4e08c01ea2314ce696522a5195cea3dbdd4a/src/gdrdrv/mtgpu_p2p.h)
+defines version 1.0, a device page size, CPU physical address list and
+count, plus pin/release calls. Its [driver](https://github.com/MooreThreads/mtgdrcopy/blob/9dab4e08c01ea2314ce696522a5195cea3dbdd4a/src/gdrdrv/mtgdrdrv.c)
+accepts 4 KiB, 16 KiB, 64 KiB, 256 KiB and 2 MiB device page sizes.
+These are accepted interface values, not proof of support on any
+particular MTT card.
+
+The new `native::mtt_memory::inspect` is a strict offline validator for a
+normalized whole-page, already pinned v1.0 snapshot supplied by a trusted
+host adapter. It verifies version, page size, virtual alignment, exact
+page count, bounded length (256 MiB), CPU address alignment, the caller's
+independently established authorized aperture, and non-overlapping physical
+intervals using a bounded fallible scratch allocation. It reports only
+page size/count, total bytes and contiguous run count, not physical
+addresses. Its 47-bit virtual limit, 52-bit CPU encoding cap and exact
+whole-page restriction are conservative Aurora policies, not MTT hardware
+limits. A real adapter must normalize rounded requests, prove ownership,
+pin lifetime, cache policy and IOMMU isolation separately. In particular
+the vendor header describes the DMA map/unmap calls as dummy operations;
+they cannot provide evidence of DMA isolation.
+
+No binary driver, decompiled proprietary core, firmware or raw memory
+contents have been imported. This is not a native MTT memory manager, DMA
+engine, driver or renderer. The MTT packet/queue/firmware gates remain
+closed. New tests cover all five page sizes, counts, overflow, overlapping
+physical regions and aperture escape; CI verification of this checkpoint
+remains pending.

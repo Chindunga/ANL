@@ -669,3 +669,13 @@ narrow direct copy diagnostics, not live driver submission paths. No
 device rights, class/channel creation, ring publication, actual hardware
 fences or native Vulkan dispatch are added. See
 [the vendor bring-up record](NATIVE-GPU-VENDORS.md) for detail and tests.
+
+
+### Moore Threads page metadata — 2027-01-01
+
+The preceding ring/pushbuffer checkpoint passed 76 AGX tests and all
+reference pixel comparisons. The next checkpoint adds read-only,
+strict MTT P2P v1.0 normalized page metadata validation based on the
+vendor-published mtgdrcopy interface. It does not create or authorize
+a GPU mapping. MTT command and firmware formats remain unverified;
+see [vendor bring-up](NATIVE-GPU-VENDORS.md).
