@@ -679,3 +679,14 @@ strict MTT P2P v1.0 normalized page metadata validation based on the
 vendor-published mtgdrcopy interface. It does not create or authorize
 a GPU mapping. MTT command and firmware formats remain unverified;
 see [vendor bring-up](NATIVE-GPU-VENDORS.md).
+
+
+### IOMMU lifecycle prerequisite — 2027-01-01
+
+The kernel now separates confirmed, temporarily held and uncertain private
+DMA domains, refuses new mappings after uncertain transitions, and explicitly
+blocks covered functions without a private record (which may still have
+firmware OPEN access). Uncertain cleanup invalidates the old OPEN and private
+tags before freeing tables. This is a shared driver-safety prerequisite,
+not a new GPU driver activation. The preceding MTT checkpoint passed
+79 AGX tests and host CI; see [vendor bring-up](NATIVE-GPU-VENDORS.md).

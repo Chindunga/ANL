@@ -18,6 +18,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::drivers::mmio;
 use crate::klock::Mutex;
 use crate::owned::Block;
+use crate::driver_guard::DmaDomainState;
 
 mod amdvi;
 mod vtd;
@@ -106,7 +107,7 @@ impl Shape {
 
 /// A device with a DMA domain of its own. It leaves the unit's list, and its tables are freed, only in `block`: after
 /// its entry was cleared and the unit confirmed the invalidation.
-struct Domain { bdf: Bdf, did: u16, tables: Tables }
+struct Domain { bdf: Bdf, did: u16, tables: Tables, state: DmaDomainState }
 
 /// The tables live in ordinary write-back memory; a unit that does not snoop needs them flushed.
 fn flush(addr: u64, len: u64) {
@@ -217,8 +218,16 @@ pub fn active() -> bool { UNIT.lock().is_some() }
 pub fn covers(bdf: Bdf) -> bool { UNIT.lock().as_ref().is_some_and(|u| u.hw.covers(bdf)) }
 /// Whether firmware requires DMA remapping, including when the advertised unit failed to initialize.
 pub fn required() -> bool { REQUIRED.load(Ordering::Acquire) }
-/// True if device `bdf` has its own IOMMU domain (its DMA reaches only what was mapped for it).
-pub fn confines(bdf: Bdf) -> bool { UNIT.lock().as_ref().is_some_and(|u| u.domains.iter().any(|d| d.bdf == bdf)) }
+/// True only for a hardware-confirmed active domain, never for a retained
+/// record after a failed installation, invalidation or temporary hold.
+pub fn confines(bdf: Bdf) -> bool {
+    UNIT.lock().as_ref().is_some_and(|u| u.domains.iter().any(|d| d.bdf == bdf && d.state.permits_mapping()))
+}
+/// A domain's allocation is retained until block is confirmed. Used for
+/// cleanup, not as evidence of isolation.
+pub fn has_domain(bdf: Bdf) -> bool {
+    UNIT.lock().as_ref().is_some_and(|u| u.domains.iter().any(|d| d.bdf == bdf))
+}
 
 /// Confines a device to an empty domain (call before its driver gets any DMA memory). None if the unit does
 /// not translate that device's DMA.
@@ -231,9 +240,12 @@ pub fn confine(bdf: Bdf) -> Result<Option<u16>, String> {
     if u.domains.iter().any(|d| d.bdf == bdf) { return Err(String::from("its previous driver's domain is not confirmed closed yet")); }
     let did = u.free_did().ok_or_else(|| format!("all {} DMA domains are in use", u.hw.domain_ids()))?;
     let tables = Tables::new(u.hw.shape()).ok_or_else(|| String::from("no memory"))?;
-    let ok = u.hw.set(bdf, Route::Domain(tables.root(), did), did);
+    // Without an allocated domain the function could still be in the
+    // firmware display OPEN route. Invalidate that old tag (not the fresh
+    // DID) when switching. A previously blocked route has no usable leaves.
+    let ok = u.hw.set(bdf, Route::Domain(tables.root(), did), OPEN_DID);
     // If not, the entry may or may not be in use, so its (empty) table and id stay taken; `block` may clear it later.
-    u.domains.push(Domain { bdf, did, tables });
+    u.domains.push(Domain { bdf, did, tables, state: DmaDomainState::installed(ok) });
     if !ok { return Err(String::from("invalidation timed out")); }
     Ok(Some(did))
 }
@@ -243,8 +255,11 @@ pub fn allow(bdf: Bdf, phys: u64, len: u64, write: bool) -> bool {
     let mut g = UNIT.lock();
     let Some(u) = g.as_mut() else { return !REQUIRED.load(Ordering::Acquire) };
     let Some(d) = u.domains.iter_mut().find(|d| d.bdf == bdf) else { return !u.hw.covers(bdf) };
+    if !d.state.permits_mapping() { return false; }
     let did = d.did;
-    d.tables.map(phys, len, write) && u.hw.invalidate(did)
+    let ok = d.tables.map(phys, len, write) && u.hw.invalidate(did);
+    d.state.acknowledge_mapping(ok);
+    ok
 }
 
 /// Revokes a just-installed DMA range. The caller may release its backing memory only when this
@@ -253,9 +268,13 @@ pub fn deny(bdf: Bdf, phys: u64, len: u64) -> bool {
     let mut g = UNIT.lock();
     // If advertised hardware was lost, stale translations cannot be ruled out.
     let Some(u) = g.as_mut() else { return !required() };
-    let Some(d) = u.domains.iter().find(|d| d.bdf == bdf) else { return !u.hw.covers(bdf) };
+    let Some(d) = u.domains.iter_mut().find(|d| d.bdf == bdf) else { return !u.hw.covers(bdf) };
     let did = d.did;
-    d.tables.unmap(phys, len) && u.hw.invalidate(did)
+    let ok = d.tables.unmap(phys, len) && u.hw.invalidate(did);
+    // Still attempt range revocation after a partial grant. A previously
+    // uncertain route may have stale OPEN translations, so the caller
+    // must keep the allocation pinned until full block is confirmed.
+    d.state.acknowledge_revocation(ok)
 }
 
 /// Blocks a device's DMA altogether (its driver ended) and frees its domain's tables once that is confirmed.
@@ -264,9 +283,23 @@ pub fn deny(bdf: Bdf, phys: u64, len: u64) -> bool {
 pub fn block(bdf: Bdf) -> bool {
     let mut g = UNIT.lock();
     let Some(u) = g.as_mut() else { return !REQUIRED.load(Ordering::Acquire) };
-    let Some(at) = u.domains.iter().position(|d| d.bdf == bdf) else { return true };
+    let Some(at) = u.domains.iter().position(|d| d.bdf == bdf) else {
+        // No allocated domain does not imply a blocked device: firmware
+        // display functions may still be open. For an uncovered function
+        // the caller must independently confirm PCI bus mastering off.
+        return !u.hw.covers(bdf) || u.hw.set(bdf, Route::Blocked, OPEN_DID);
+    };
     let did = u.domains[at].did;
-    if !u.hw.set(bdf, Route::Blocked, did) { return false; }
+    let uncertain = u.domains[at].state == DmaDomainState::Uncertain;
+    // A failed initial transition may have left either old OPEN
+    // translations or fresh-domain translations cached. Retire both
+    // before freeing the pinned domain tables or making its DID reusable.
+    let ok = u.hw.set(bdf, Route::Blocked, did) &&
+        (!uncertain || u.hw.invalidate(OPEN_DID));
+    if !ok {
+        u.domains[at].state = DmaDomainState::Uncertain;
+        return false;
+    }
     drop(u.domains.swap_remove(at));
     true
 }
@@ -291,8 +324,11 @@ pub fn no_interrupt(bdf: Bdf, i: usize) -> bool {
 pub fn hold(bdf: Bdf, on: bool) -> bool {
     let mut g = UNIT.lock();
     let Some(u) = g.as_mut() else { return false };
-    let Some((root, did)) = u.domains.iter().find(|d| d.bdf == bdf).map(|d| (d.tables.root(), d.did)) else { return false };
-    u.hw.set(bdf, if on { Route::Blocked } else { Route::Domain(root, did) }, did)
+    let Some(d) = u.domains.iter_mut().find(|d| d.bdf == bdf) else { return false };
+    if !d.state.may_hold(on) { return false; }
+    let ok = u.hw.set(bdf, if on { Route::Blocked } else { Route::Domain(d.tables.root(), d.did) }, d.did);
+    d.state.acknowledge_hold(on, ok);
+    ok
 }
 
 /// What the tables the unit walks say about each of `devs`: (blocked, confined to a domain of its own, open).
@@ -302,9 +338,13 @@ pub fn posture(devs: &[Bdf]) -> Option<(usize, usize, Vec<Bdf>)> {
     let u = g.as_ref()?;
     let (mut blocked, mut confined, mut open) = (0, 0, Vec::new());
     for &bdf in devs {
+        if u.domains.iter().any(|d| d.bdf == bdf && d.state == DmaDomainState::Uncertain) {
+            open.push(bdf);
+            continue;
+        }
         match u.hw.route(bdf) {
             Route::Blocked => blocked += 1,
-            Route::Domain(root, did) if u.domains.iter().any(|d| d.bdf == bdf && d.did == did && d.tables.root() == root) => confined += 1,
+            Route::Domain(root, did) if u.domains.iter().any(|d| d.bdf == bdf && d.did == did && d.tables.root() == root && d.state.permits_mapping()) => confined += 1,
             _ => open.push(bdf),
         }
     }
@@ -324,7 +364,9 @@ pub fn report() -> Vec<String> {
     let g = UNIT.lock();
     let Some(u) = g.as_ref() else { return alloc::vec![String::from(if REQUIRED.load(Ordering::Acquire) { "  iommu    required but unavailable; PCI driver DMA is blocked" } else { "  iommu    off" })] };
     let (name, at) = u.hw.name();
-    let mut v = alloc::vec![format!("  iommu    {} at {:#x}, {} confined device(s), {} blocked DMA access(es) so far", name, at, u.domains.len(), u.faults)];
-    for Domain { bdf: (b, d, f), did, .. } in &u.domains { v.push(format!("           {:02x}:{:02x}.{} in domain {}", b, d, f, did)); }
+    let mut v = alloc::vec![format!("  iommu    {} at {:#x}, {} confined device(s), {} blocked DMA access(es) so far", name, at, u.domains.iter().filter(|d| d.state.permits_mapping()).count(), u.faults)];
+    for Domain { bdf: (b, d, f), did, state, .. } in &u.domains {
+        v.push(format!("           {:02x}:{:02x}.{} in domain {} ({:?})", b, d, f, did, state));
+    }
     v
 }

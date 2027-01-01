@@ -75,6 +75,35 @@ pub fn checked_span(base: u64, offset: u64, len: u64, low: u64, high: u64) -> Op
     (start < high && start.checked_add(len).is_some_and(|end| end <= high)).then_some(start)
 }
 
+
+/// Confirmed hardware route state, not merely the presence of allocated tables.
+/// A failed transition is sticky until the domain is blocked and destroyed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmaDomainState { Confined, Held, Uncertain }
+impl DmaDomainState {
+    pub const fn installed(confirmed: bool) -> Self {
+        if confirmed { Self::Confined } else { Self::Uncertain }
+    }
+    pub const fn permits_mapping(self) -> bool { matches!(self, Self::Confined) }
+    pub const fn may_hold(self, on: bool) -> bool {
+        matches!((self, on), (Self::Confined, true) | (Self::Held, false))
+    }
+    pub fn acknowledge_hold(&mut self, on: bool, confirmed: bool) {
+        *self = if confirmed && self.may_hold(on) {
+            if on { Self::Held } else { Self::Confined }
+        } else { Self::Uncertain };
+    }
+    pub fn acknowledge_mapping(&mut self, confirmed: bool) {
+        if !confirmed { *self = Self::Uncertain; }
+    }
+    /// A successful range invalidation cannot prove that an earlier
+    /// uncertain route transition left no stale OPEN translation.
+    pub fn acknowledge_revocation(&mut self, confirmed: bool) -> bool {
+        self.acknowledge_mapping(confirmed);
+        confirmed && *self != Self::Uncertain
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -90,6 +119,44 @@ mod tests {
         assert_eq!(checked_span(lo, 0, u64::MAX, lo, hi), None);
     }
     use super::*;
+    #[test]
+    fn dma_confirmation_is_not_domain_allocation() {
+        use DmaDomainState::*;
+        let mut failed = DmaDomainState::installed(false);
+        assert!(!failed.permits_mapping());
+        assert!(!failed.may_hold(true));
+        assert!(!failed.may_hold(false));
+        failed.acknowledge_mapping(true);
+        assert!(!failed.acknowledge_revocation(true));
+        assert_eq!(failed, Uncertain);
+        failed.acknowledge_hold(false, true);
+        assert_eq!(failed, Uncertain);
+
+        let mut state = DmaDomainState::installed(true);
+        assert!(state.permits_mapping());
+        state.acknowledge_hold(true, true);
+        assert_eq!(state, Held);
+        assert!(!state.permits_mapping());
+        assert!(state.may_hold(false));
+        state.acknowledge_hold(false, true);
+        assert_eq!(state, Confined);
+        assert!(state.acknowledge_revocation(true));
+        state.acknowledge_mapping(false);
+        assert_eq!(state, Uncertain);
+        state.acknowledge_mapping(true);
+        assert_eq!(state, Uncertain);
+    }
+    #[test]
+    fn hold_failure_is_sticky() {
+        use DmaDomainState::*;
+        let mut state = Confined;
+        state.acknowledge_hold(true, false);
+        assert_eq!(state, Uncertain);
+        let mut state = Held;
+        state.acknowledge_hold(false, false);
+        assert_eq!(state, Uncertain);
+    }
+
     #[test]
     fn synthetic_legacy_addresses_never_reach_pci() {
         assert!(valid_bdf(31, 7));

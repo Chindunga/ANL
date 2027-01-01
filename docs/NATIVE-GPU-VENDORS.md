@@ -344,3 +344,35 @@ engine, driver or renderer. The MTT packet/queue/firmware gates remain
 closed. New tests cover all five page sizes, counts, overflow, overlapping
 physical regions and aperture escape; CI verification of this checkpoint
 remains pending.
+
+
+## IOMMU domain confirmation hardening — 2027-01-01
+
+The preceding MTT metadata checkpoint `b3c827eea707e12a66455b9bd0932461ca638598`
+passed [AGX Vulkan integration](https://github.com/Chindunga/ANL/actions/runs/53183872248)
+(79 tests and 30,720 software-rendered reference pixels) and
+[host tests](https://github.com/Chindunga/ANL/actions/runs/53183872141).
+
+The actual kernel IOMMU lifecycle now distinguishes a confirmed active
+domain from a temporarily held domain and an uncertain retained allocation.
+The driver ABI's confinement flag reports only the confirmed active state.
+A failed install, mapping or transition does not regain this state through
+a later successful range invalidation; no fresh DMA mapping is granted
+until the full domain is blocked, invalidated, destroyed and recreated.
+Existing range-revocation attempts remain available to clean partial installs,
+but a previously uncertain route cannot authorize releasing backing pages;
+full teardown confirmation is required.
+The driver startup failure path uses allocation presence rather than a
+confinement assertion to schedule cleanup.
+
+A covered PCI function without a recorded private domain is no longer
+assumed blocked: it may still be in the firmware display OPEN route.
+Explicit blocking now installs a blocked context and waits for invalidation.
+Switching to a private domain invalidates the old OPEN tag rather than the
+fresh DID; cleanup of an uncertain domain confirms both its own and old
+OPEN translations are gone before freeing its tables or reusing its ID.
+No new native GPU grants, scanout takeover, firmware execution or device
+submission are enabled. The existing display passthrough policy at boot
+has not changed. Host state-transition tests cover failed installation,
+hold/restore, failed invalidation and sticky uncertainty; kernel build
+and QEMU IOMMU regression results must be checked for this revision.

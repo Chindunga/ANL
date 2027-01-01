@@ -208,3 +208,21 @@ nobody checks it. The `power` target runs its code and the records of the ring.
   - Font files: only those built into the system are ever loaded, and they are signed with it.
   - What a USB controller itself writes to memory (its rings and queues). It is trusted as hardware; the IOMMU keeps it to the driver's memory.
 - **System-call fuzzing limits:** it is random, without coverage feedback. Most children end up blocked in a waiting call and are killed after 3 seconds.
+
+
+### IOMMU domain lifecycle confirmation (2027-01-01)
+
+A retained domain allocation is not proof of active hardware confinement.
+The IOMMU policy records confirmed, held and uncertain states; a failed
+transition is sticky for the lifetime of that allocation. New mappings and
+the driver confinement ABI flag require confirmed active state. Revocation
+is still attempted for cleanup, but cannot authorize freeing backing pages
+from an uncertain domain until full teardown. Driver-start failure schedules teardown
+using allocation presence. A covered function without a private record
+is explicitly blocked rather than assumed already isolated; firmware
+display functions can be open before driver takeover. A private transition
+invalidates its previous OPEN tag, and uncertain teardown confirms both
+private and OPEN invalidation before reuse. No boot passthrough policy or
+native hardware driver authorization is expanded. The new pure policy tests
+and existing kernel/QEMU checks cover this checkpoint; physical IOMMU
+verification remains outstanding.

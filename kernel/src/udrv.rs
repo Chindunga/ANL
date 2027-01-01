@@ -963,7 +963,7 @@ impl Drivers {
                 Err(e) => {
                     let _ = proc::end(pid, 0, true);
                     // A domain the unit did not confirm is taken down later, or no driver could ever start here.
-                    if crate::iommu::confines(bdf) { unsure(bdf); }
+                    if crate::iommu::has_domain(bdf) { unsure(bdf); }
                     return Err(format!("the IOMMU could not confine {}: {}", d.dev.slot(), e));
                 }
             }
