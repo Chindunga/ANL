@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 #include <vulkan/vulkan.h>
+#include "adapter.hpp"
 
 using namespace std;
 static void require(bool ok, const string &message) {
@@ -117,51 +118,91 @@ static void frame(const Context &c, unsigned id) {
     require(expected.size() == extent.width * extent.height, "Reference dimensions");
     for (size_t i = 11; i < 17; ++i)
         require(scene[i] < 4, "Bad vertex index");
-    VkSurfaceCapabilitiesKHR caps;
-    VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c.physical, c.surface, &caps));
-    auto formats = list<VkSurfaceFormatKHR>(
-        [&](auto n, auto p) { return vkGetPhysicalDeviceSurfaceFormatsKHR(c.physical, c.surface, n, p); });
-    auto fmt = find_if(formats.begin(), formats.end(), [](auto f) {
-        return f.format == VK_FORMAT_R8G8B8A8_UNORM || f.format == VK_FORMAT_B8G8R8A8_UNORM;
-    });
-    require(fmt != formats.end(), "No 8-bit UNORM surface format");
-    VkSwapchainCreateInfoKHR swap{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
-    swap.surface = c.surface;
-    swap.minImageCount = max(2u, caps.minImageCount);
-    if (caps.maxImageCount)
-        swap.minImageCount = min(swap.minImageCount, caps.maxImageCount);
-    swap.imageFormat = fmt->format;
-    swap.imageColorSpace = fmt->colorSpace;
-    swap.imageExtent = extent;
-    swap.imageArrayLayers = 1;
-    swap.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-    swap.preTransform = caps.currentTransform;
-    swap.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
-    swap.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-    require((caps.supportedUsageFlags & swap.imageUsage) == swap.imageUsage &&
-                (caps.supportedCompositeAlpha & swap.compositeAlpha) &&
-                extent.width >= caps.minImageExtent.width && extent.width <= caps.maxImageExtent.width &&
-                extent.height >= caps.minImageExtent.height && extent.height <= caps.maxImageExtent.height &&
-                (caps.currentExtent.width == UINT32_MAX ||
-                 (caps.currentExtent.width == extent.width && caps.currentExtent.height == extent.height)),
-            "Unsupported surface capabilities");
-    VkSwapchainKHR chain;
-    VK(vkCreateSwapchainKHR(d, &swap, nullptr, &chain));
-    RELEASE(dropChain, vkDestroySwapchainKHR(d, chain, nullptr));
-    auto images = list<VkImage>([&](auto n, auto p) { return vkGetSwapchainImagesKHR(d, chain, n, p); });
-    VkSemaphoreCreateInfo sem{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    VkSemaphore ready, done;
-    VK(vkCreateSemaphore(d, &sem, nullptr, &ready));
-    RELEASE(dropReady, vkDestroySemaphore(d, ready, nullptr));
-    VK(vkCreateSemaphore(d, &sem, nullptr, &done));
-    RELEASE(dropDone, vkDestroySemaphore(d, done, nullptr));
-    uint32_t index;
-    VK(vkAcquireNextImageKHR(d, chain, 10000000000ull, ready, VK_NULL_HANDLE, &index));
-    auto image = images.at(index);
+    // Real drivers do not necessarily expose VK_EXT_headless_surface. Offscreen
+    // mode exercises the same compute, graphics and readback, not presentation.
+    const bool wsi = c.surface != VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+    VkDeviceMemory targetMemory = VK_NULL_HANDLE;
+    RELEASE(freeTargetMemory, if (targetMemory) vkFreeMemory(d, targetMemory, nullptr));
+    VkImage image = VK_NULL_HANDLE;
+    RELEASE(dropTarget, if (!wsi && image) vkDestroyImage(d, image, nullptr));
+    VkSwapchainKHR chain = VK_NULL_HANDLE;
+    RELEASE(dropChain, if (chain) vkDestroySwapchainKHR(d, chain, nullptr));
+    VkSemaphore ready = VK_NULL_HANDLE, done = VK_NULL_HANDLE;
+    RELEASE(dropReady, if (ready) vkDestroySemaphore(d, ready, nullptr));
+    RELEASE(dropDone, if (done) vkDestroySemaphore(d, done, nullptr));
+    uint32_t index = 0;
+    if (wsi) {
+        VkSurfaceCapabilitiesKHR caps;
+        VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c.physical, c.surface, &caps));
+        auto formats = list<VkSurfaceFormatKHR>(
+            [&](auto n, auto p) { return vkGetPhysicalDeviceSurfaceFormatsKHR(c.physical, c.surface, n, p); });
+        auto fmt = find_if(formats.begin(), formats.end(), [](auto f) {
+            return f.format == VK_FORMAT_R8G8B8A8_UNORM || f.format == VK_FORMAT_B8G8R8A8_UNORM;
+        });
+        require(fmt != formats.end(), "No 8-bit UNORM surface format");
+        VkSwapchainCreateInfoKHR swap{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
+        swap.surface = c.surface;
+        swap.minImageCount = max(2u, caps.minImageCount);
+        if (caps.maxImageCount)
+            swap.minImageCount = min(swap.minImageCount, caps.maxImageCount);
+        format = fmt->format;
+        swap.imageFormat = format;
+        swap.imageColorSpace = fmt->colorSpace;
+        swap.imageExtent = extent;
+        swap.imageArrayLayers = 1;
+        swap.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        swap.preTransform = caps.currentTransform;
+        swap.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+        swap.presentMode = VK_PRESENT_MODE_FIFO_KHR;
+        require((caps.supportedUsageFlags & swap.imageUsage) == swap.imageUsage &&
+                    (caps.supportedCompositeAlpha & swap.compositeAlpha) &&
+                    extent.width >= caps.minImageExtent.width && extent.width <= caps.maxImageExtent.width &&
+                    extent.height >= caps.minImageExtent.height && extent.height <= caps.maxImageExtent.height &&
+                    (caps.currentExtent.width == UINT32_MAX ||
+                     (caps.currentExtent.width == extent.width && caps.currentExtent.height == extent.height)),
+                "Unsupported surface capabilities");
+        VK(vkCreateSwapchainKHR(d, &swap, nullptr, &chain));
+        auto images = list<VkImage>([&](auto n, auto p) { return vkGetSwapchainImagesKHR(d, chain, n, p); });
+        VkSemaphoreCreateInfo sem{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        VK(vkCreateSemaphore(d, &sem, nullptr, &ready));
+        VK(vkCreateSemaphore(d, &sem, nullptr, &done));
+        VK(vkAcquireNextImageKHR(d, chain, 10000000000ull, ready, VK_NULL_HANDLE, &index));
+        image = images.at(index);
+    } else {
+        VkFormatProperties fp;
+        vkGetPhysicalDeviceFormatProperties(c.physical, format, &fp);
+        constexpr auto required = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT;
+        require((fp.optimalTilingFeatures & required) == required, "No offscreen color/readback format");
+        VkImageCreateInfo target{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+        target.imageType = VK_IMAGE_TYPE_2D;
+        target.format = format;
+        target.extent = {extent.width, extent.height, 1};
+        target.mipLevels = target.arrayLayers = 1;
+        target.samples = VK_SAMPLE_COUNT_1_BIT;
+        target.tiling = VK_IMAGE_TILING_OPTIMAL;
+        target.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        VK(vkCreateImage(d, &target, nullptr, &image));
+        VkMemoryRequirements req;
+        VkPhysicalDeviceMemoryProperties props;
+        vkGetImageMemoryRequirements(d, image, &req);
+        vkGetPhysicalDeviceMemoryProperties(c.physical, &props);
+        uint32_t type = 0;
+        while (type < props.memoryTypeCount &&
+               (!(req.memoryTypeBits & (1u << type)) ||
+                !(props.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)))
+            ++type;
+        require(type < props.memoryTypeCount, "No device-local offscreen memory");
+        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        alloc.allocationSize = req.size;
+        alloc.memoryTypeIndex = type;
+        VK(vkAllocateMemory(d, &alloc, nullptr, &targetMemory));
+        VK(vkBindImageMemory(d, image, targetMemory, 0));
+    }
     VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     viewInfo.image = image;
     viewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    viewInfo.format = fmt->format;
+    viewInfo.format = format;
     viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     VkImageView view;
     VK(vkCreateImageView(d, &viewInfo, nullptr, &view));
@@ -304,7 +345,7 @@ static void frame(const Context &c, unsigned id) {
     blend.pAttachments = &ba;
     VkPipelineRenderingCreateInfo rendering{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     rendering.colorAttachmentCount = 1;
-    rendering.pColorAttachmentFormats = &fmt->format;
+    rendering.pColorAttachmentFormats = &format;
     VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     gp.pNext = &rendering;
     gp.layout = layout;
@@ -395,7 +436,7 @@ static void frame(const Context &c, unsigned id) {
     memory.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
     vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &memory, 0,
                          nullptr, 0, nullptr);
-    transition(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+    if (wsi) transition(image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
     VK(vkEndCommandBuffer(cmd));
@@ -405,26 +446,32 @@ static void frame(const Context &c, unsigned id) {
     RELEASE(dropFence, vkDestroyFence(d, fence, nullptr));
     VkPipelineStageFlags wait = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    submit.waitSemaphoreCount = 1;
-    submit.pWaitSemaphores = &ready;
-    submit.pWaitDstStageMask = &wait;
+    if (wsi) {
+        submit.waitSemaphoreCount = 1;
+        submit.pWaitSemaphores = &ready;
+        submit.pWaitDstStageMask = &wait;
+    }
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &cmd;
-    submit.signalSemaphoreCount = 1;
-    submit.pSignalSemaphores = &done;
+    if (wsi) {
+        submit.signalSemaphoreCount = 1;
+        submit.pSignalSemaphores = &done;
+    }
     VK(vkQueueSubmit(c.queue, 1, &submit, fence));
     RELEASE(drain, (void)vkDeviceWaitIdle(d));
-    VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    present.waitSemaphoreCount = 1;
-    present.pWaitSemaphores = &done;
-    present.swapchainCount = 1;
-    present.pSwapchains = &chain;
-    present.pImageIndices = &index;
-    VK(vkQueuePresentKHR(c.queue, &present));
+    if (wsi) {
+        VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+        present.waitSemaphoreCount = 1;
+        present.pWaitSemaphores = &done;
+        present.swapchainCount = 1;
+        present.pSwapchains = &chain;
+        present.pImageIndices = &index;
+        VK(vkQueuePresentKHR(c.queue, &present));
+    }
     VK(vkWaitForFences(d, 1, &fence, VK_TRUE, 10000000000ull));
     VK(vkQueueWaitIdle(c.queue));
     auto bytes = static_cast<unsigned char *>(result.mapped);
-    if (fmt->format == VK_FORMAT_B8G8R8A8_UNORM)
+    if (format == VK_FORMAT_B8G8R8A8_UNORM)
         for (size_t i = 0; i < expected.size(); ++i)
             std::swap(bytes[i * 4], bytes[i * 4 + 2]);
     require(memcmp(bytes, expected.data(), expected.size() * 4) == 0, "Vulkan pixels differ from AGX");
@@ -432,16 +479,18 @@ static void frame(const Context &c, unsigned id) {
     output.write(reinterpret_cast<const char *>(bytes), expected.size() * 4);
     output.close();
     require(bool(output), "Cannot save readback");
-    cout << "presented " << extent.width << "x" << extent.height << " with " << expected.size()
+    cout << (wsi ? "presented " : "rendered offscreen ") << extent.width << "x" << extent.height << " with " << expected.size()
          << " matching pixels\n";
 }
 
 int main(int argc, char **argv) try {
-    require(argc == 3, "usage: agx-vk 1.3|1.4 any|intel|amd|cpu");
+    require(argc == 3 || argc == 4, "usage: agx-vk 1.3|1.4 any|intel|amd|nvidia|mtt|cpu [wsi|offscreen]");
     string version = argv[1], requested = argv[2];
     require(version == "1.3" || version == "1.4", "Unknown API version");
-    require(requested == "any" || requested == "intel" || requested == "amd" || requested == "cpu",
-            "Unknown adapter");
+    require(agx_host::valid(requested), "Unknown adapter");
+    string mode = argc == 4 ? argv[3] : "wsi";
+    require(mode == "wsi" || mode == "offscreen", "Unknown output mode");
+    const bool wsi = mode == "wsi";
     const uint32_t api = version == "1.3" ? VK_API_VERSION_1_3 : VK_MAKE_API_VERSION(0, 1, 4, 0);
     uint32_t loader;
     VK(vkEnumerateInstanceVersion(&loader));
@@ -452,18 +501,22 @@ int main(int argc, char **argv) try {
     const char *extensions[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_HEADLESS_SURFACE_EXTENSION_NAME};
     VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     info.pApplicationInfo = &app;
-    info.enabledExtensionCount = 2;
-    info.ppEnabledExtensionNames = extensions;
+    if (wsi) {
+        info.enabledExtensionCount = 2;
+        info.ppEnabledExtensionNames = extensions;
+    }
     VkInstance instance;
     VK(vkCreateInstance(&info, nullptr, &instance));
     RELEASE(dropInstance, vkDestroyInstance(instance, nullptr));
-    auto createSurface = reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(
-        vkGetInstanceProcAddr(instance, "vkCreateHeadlessSurfaceEXT"));
-    require(createSurface, "Missing headless WSI");
-    VkHeadlessSurfaceCreateInfoEXT headless{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
-    VkSurfaceKHR surface;
-    VK(createSurface(instance, &headless, nullptr, &surface));
-    RELEASE(dropSurface, vkDestroySurfaceKHR(instance, surface, nullptr));
+    VkSurfaceKHR surface = VK_NULL_HANDLE;
+    RELEASE(dropSurface, if (surface) vkDestroySurfaceKHR(instance, surface, nullptr));
+    if (wsi) {
+        auto createSurface = reinterpret_cast<PFN_vkCreateHeadlessSurfaceEXT>(
+            vkGetInstanceProcAddr(instance, "vkCreateHeadlessSurfaceEXT"));
+        require(createSurface, "Missing headless WSI");
+        VkHeadlessSurfaceCreateInfoEXT headless{VK_STRUCTURE_TYPE_HEADLESS_SURFACE_CREATE_INFO_EXT};
+        VK(createSurface(instance, &headless, nullptr, &surface));
+    }
     auto devices =
         list<VkPhysicalDevice>([&](auto n, auto p) { return vkEnumeratePhysicalDevices(instance, n, p); });
     for (auto physical : devices) {
@@ -471,9 +524,8 @@ int main(int argc, char **argv) try {
         vkGetPhysicalDeviceProperties(physical, &prop);
         const bool gpu = prop.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ||
                          prop.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-        if (prop.apiVersion < api || (requested == "intel" && (!gpu || prop.vendorID != 0x8086)) ||
-            (requested == "amd" && (!gpu || prop.vendorID != 0x1002)) ||
-            (requested == "cpu" && prop.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU))
+        if (prop.apiVersion < api ||
+            !agx_host::matches(requested, prop.vendorID, gpu, prop.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU))
             continue;
         VkPhysicalDeviceVulkan13Features features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
         VkPhysicalDeviceFeatures2 supported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -487,7 +539,7 @@ int main(int argc, char **argv) try {
             continue;
         auto ext = list<VkExtensionProperties>(
             [&](auto n, auto p) { return vkEnumerateDeviceExtensionProperties(physical, nullptr, n, p); });
-        if (none_of(ext.begin(), ext.end(),
+        if (wsi && none_of(ext.begin(), ext.end(),
                     [](const auto &e) { return !strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME); }))
             continue;
         uint32_t count = 0;
@@ -496,12 +548,13 @@ int main(int argc, char **argv) try {
         vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, families.data());
         for (uint32_t i = 0; i < count; ++i) {
             constexpr auto required = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
-            if ((families[i].queueFlags & required) != required)
+            if (!families[i].queueCount || (families[i].queueFlags & required) != required)
                 continue;
-            VkBool32 presents;
-            VK(vkGetPhysicalDeviceSurfaceSupportKHR(physical, i, surface, &presents));
-            if (!presents)
-                continue;
+            if (wsi) {
+                VkBool32 presents;
+                VK(vkGetPhysicalDeviceSurfaceSupportKHR(physical, i, surface, &presents));
+                if (!presents) continue;
+            }
             float priority = 1;
             VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
             queue.queueFamilyIndex = i;
@@ -520,20 +573,23 @@ int main(int argc, char **argv) try {
             dc.pNext = &enable;
             dc.queueCreateInfoCount = 1;
             dc.pQueueCreateInfos = &queue;
-            dc.enabledExtensionCount = 1;
-            dc.ppEnabledExtensionNames = &swap;
+            if (wsi) {
+                dc.enabledExtensionCount = 1;
+                dc.ppEnabledExtensionNames = &swap;
+            }
             Context c{physical, VK_NULL_HANDLE, VK_NULL_HANDLE, i, surface, api};
             VK(vkCreateDevice(physical, &dc, nullptr, &c.device));
             RELEASE(dropDevice, vkDestroyDevice(c.device, nullptr));
             vkGetDeviceQueue(c.device, i, 0, &c.queue);
             cout << "Vulkan " << version << " device " << prop.deviceName << " vendor " << hex
-                 << prop.vendorID << dec << " type " << prop.deviceType << endl;
+                 << prop.vendorID << ":" << prop.deviceID << dec << " type " << prop.deviceType
+                 << " driver " << prop.driverVersion << " mode " << mode << endl;
             frame(c, 0);
             frame(c, 1);
             return 0;
         }
     }
-    throw runtime_error("No matching Vulkan device with graphics, compute and headless presentation");
+    throw runtime_error("No matching Vulkan device with required graphics/compute and output mode");
 } catch (const exception &e) {
     cerr << e.what() << '\n';
     return 1;

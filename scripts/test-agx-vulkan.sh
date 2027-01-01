@@ -4,9 +4,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 api=${1:-1.3}
 device=${2:-cpu}
+mode=${3:-wsi}
 case "$api" in 1.3|1.4) ;; *) exit 2;; esac
-case "$device" in any|cpu|intel|amd) ;; *) exit 2;; esac
+case "$device" in any|cpu|intel|amd|nvidia|mtt) ;; *) exit 2;; esac
+case "$mode" in wsi|offscreen) ;; *) exit 2;; esac
 out="$PWD/target/agx-vulkan/$api-$device"
+if [[ "$mode" == offscreen ]]; then out="$out-offscreen"; fi
 mkdir -p "$out"
 for stage in vert frag comp; do
     src="tools/agx-vulkan/scene.$stage"
@@ -30,7 +33,7 @@ reference=(cargo run --locked -p aurora-gfx --example agx_vk_reference -- "$out"
     grep -q 'VK_LAYER_KHRONOS_validation' devices.txt
     export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
     export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
-    timeout 60 ./runner "$api" "$device" 2>&1 | tee validation.log
+    timeout 60 ./runner "$api" "$device" "$mode" 2>&1 | tee validation.log
     if grep -Ei 'validation error|VUID-|SYNC-HAZARD|error / spec|failed to load layer' validation.log; then
         exit 1
     fi

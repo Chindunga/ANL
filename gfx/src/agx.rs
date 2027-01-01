@@ -6,6 +6,7 @@
 //! This module is not a Vulkan implementation or driver.
 pub mod buffers;
 pub mod colors;
+pub mod native;
 pub mod scene;
 pub mod spirv;
 pub mod surface;

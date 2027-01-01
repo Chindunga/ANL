@@ -617,3 +617,15 @@ The Linux loader, host shader tools, headless WSI and test file exchange
 are outside AuroraOS. Native driver dispatch, protected GPU memory sharing,
 asynchronous device recovery, live desktop presentation, Intel/AMD device
 drivers, physical measurements and full Vulkan conformance remain open.
+
+## Multi-vendor native bring-up — 2027-01-01
+
+AGX now shares a read-only PCI adapter classifier with the kernel, including
+AMD, Intel, NVIDIA and Moore Threads (MTT). The Linux Vulkan reference now
+supports explicit vendor selection and a non-WSI device-local rendering path.
+The Linux PCI metadata collector and negative selection tests provide reference
+evidence for future native ports. See [vendor bring-up](NATIVE-GPU-VENDORS.md)
+for provenance, verification and security gates. No physical GPU backend, new
+MMIO/DMA grants, native Vulkan ICD, or hardware capability is enabled by this
+checkpoint. Existing virtio, signed Haswell probe and GOP paths retain their
+previous policy. Rust/CI and physical test results remain unconfirmed.

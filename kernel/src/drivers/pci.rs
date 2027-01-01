@@ -89,6 +89,18 @@ impl Dev {
         self.write(0x04, cmd);
         out
     }
+    /// Inventory only: type-0 config header, no writes or resource grants.
+    pub fn agx_adapter(&self) -> Option<aurora_gfx::agx::native::Adapter> {
+        if self.class != 3 { return None; }
+        let id = self.read(0);
+        let class = self.read(8);
+        let header = self.read(0x0c);
+        let subsystem = self.read(0x2c);
+        if id != (u32::from(self.device) << 16 | u32::from(self.vendor))
+            || class >> 8 != (u32::from(self.class) << 16 | u32::from(self.subclass) << 8 | u32::from(self.prog_if))
+            || self.read(0) != id { return None; }
+        aurora_gfx::agx::native::Adapter::from_header(id, class, header, subsystem)
+    }
     pub fn slot(&self) -> String { format!("{:02x}:{:02x}.{}", self.bus, self.dev, self.func) }
     pub fn class_name(&self) -> &'static str { class_name(self.class, self.subclass, self.prog_if) }
     pub fn name(&self) -> &'static str { device_name(self.vendor, self.device) }
@@ -209,7 +221,7 @@ pub fn device_name(v: u16, d: u16) -> &'static str {
 
 pub fn vendor_name(v: u16) -> &'static str {
     match v {
-        0x8086 => "Intel", 0x1022 => "AMD", 0x10DE => "NVIDIA", 0x1002 => "AMD/ATI", 0x10EC => "Realtek",
+        0x1ED5 => "Moore Threads", 0x8086 => "Intel", 0x1022 => "AMD", 0x10DE => "NVIDIA", 0x1002 => "AMD/ATI", 0x10EC => "Realtek",
         0x14E4 => "Broadcom", 0x1B36 => "Red Hat", 0x1AF4 => "Red Hat (virtio)", 0x1234 => "QEMU",
         0x144D => "Samsung", 0x15B7 => "SanDisk/WD", 0x1987 => "Phison", 0x168C => "Qualcomm Atheros",
         0x8087 => "Intel", 0x1106 => "VIA", 0x1912 => "Renesas", 0x1B21 => "ASMedia", 0x15AD => "VMware",

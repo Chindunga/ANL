@@ -120,7 +120,14 @@ pub fn bring_up(acpi: Option<Acpi>, probe_only: bool, log: &mut dyn FnMut(String
                 sound = true;
                 d.driver = crate::udrv::SND_PENDING;
             }
-            (0x03, _, _) => { d.driver = "uefi-gop"; hw.gpu.push(format!("{} {}", d.slot(), pci_label(d))); }
+            (0x03, _, _) => {
+                d.driver = "uefi-gop";
+                hw.gpu.push(format!("{} {}", d.slot(), pci_label(d)));
+                if let Some(a) = d.agx_adapter() {
+                    log(format!("[info] AGX PCI {} {:04x}:{:04x} {}: {}; inventory only",
+                        d.slot(), a.vendor_id, a.device_id, a.vendor().name(), a.route().name()));
+                }
+            }
             (0x06, _, _) => { d.driver = "bridge"; }
             _ => {}
         }
@@ -318,6 +325,22 @@ impl Hw {
             format!("  stable id  pci-{:04x}-{:04x}-{:04x}-{:04x}@{}", d.vendor, d.device, sv, sd, d.slot()),
             format!("  state      {}", crate::devlife::state(bdf).map_or("-", |l| l.name())),
         ];
+        if let Some(a) = d.agx_adapter() {
+            v.push(format!("  AGX        {}: {} (not a driver grant)", a.vendor().name(), a.route().name()));
+            // Never size BARs on a display function. These are programmed bases only.
+            use aurora_gfx::agx::native::{decode_bars, Bar};
+            let raw = core::array::from_fn(|i| d.read(0x10 + i as u8 * 4));
+            for (i, bar) in decode_bars(raw).iter().enumerate() {
+                let desc = match bar {
+                    Bar::Io(base) => format!("I/O {:#x}", base),
+                    Bar::Memory32 { base, prefetch } => format!("mem32 {:#x}, prefetch={}", base, prefetch),
+                    Bar::Memory64 { base, prefetch } => format!("mem64 {:#x}, prefetch={}", base, prefetch),
+                    Bar::Invalid => String::from("invalid/unsupported encoding"),
+                    Bar::Absent | Bar::UpperHalf => continue,
+                };
+                v.push(format!("  BAR{}       {} (size not probed)", i, desc));
+            }
+        }
         match crate::udrv::driver_of(bdf) {
             Some(pid) => {
                 v.push(format!("  driver     {} (pid {}, ring 3)", if d.driver.is_empty() { "user-mode driver" } else { d.driver }, pid));

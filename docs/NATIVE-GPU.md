@@ -75,3 +75,10 @@ This checks EFI-volume loading, signature verification, the unsupported-GPU
 fallback, DMA remaining disabled with and without an emulated Intel IOMMU,
 and byte-for-byte preservation of an attached blank-looking SATA disk.
 It does not emulate Haswell or test its register reads.
+
+## Multi-vendor discovery and Linux reference validation
+
+See [AGX native GPU vendor bring-up](NATIVE-GPU-VENDORS.md) for the AMD, Intel,
+NVIDIA and Moore Threads PCI inventory, host testing commands, public driver
+references and native driver acceptance gates. Device identification does not
+expand this live image's existing Haswell-only register-access policy.
