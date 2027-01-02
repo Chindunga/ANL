@@ -1356,6 +1356,13 @@ pub mod drv {
     pub fn gpu_activity(submits: u32, transfers: u32) {
         syscall(SYS_SCREEN, 12, u64::from(submits) | (u64::from(transfers) << 32));
     }
+    /// Stage guest backing bytes and two 24-bit queue wait totals, then
+    /// commit with op 12. An older kernel still accepts operation counts.
+    pub fn gpu_report(submits: u32, transfers: u32, waits: [u64; 2], backing: Option<u64>) {
+        let op = 13 | (waits[0].min(0xff_ffff) << 8) | (waits[1].min(0xff_ffff) << 32);
+        syscall(SYS_SCREEN, op, backing.unwrap_or(u64::MAX));
+        gpu_activity(submits, transfers);
+    }
     pub fn shown() { syscall(SYS_SCREEN, 2, 0); }
     /// GPU layers: tells the kernel this driver blends the layer over the screen (op 7).
     pub fn layers_on() -> bool { syscall(SYS_SCREEN, 7, 0) == 0 }

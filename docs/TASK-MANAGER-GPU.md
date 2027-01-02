@@ -31,3 +31,27 @@ presentation activity while unsupported driver counters remain blank.
 
 Run `cargo test --locked -p aurora-gfx --lib task_manager` and
 `cargo test --locked -p aurora-gfx --lib wire` for host checks.
+
+## Guest memory and driver wait time
+
+Guest backing counts the union of successful single-segment resource
+attachments in the virtio driver. It includes the screen, so do not add the
+framebuffer figure. Multiple resources can share self-test storage. Only
+the aggregate byte count crosses the driver boundary. The fixed 16-range
+ledger reports unknown on overflow or invalid ranges and restarts at device
+setup. This driver currently releases attachments by resetting the device.
+Any future detach or unref path must update the ledger before enabling it.
+
+The two queue captions report driver wait milliseconds per second for
+successful 3D submissions and transfers. The driver samples uptime just
+before notifying the queue and after validating the reply. Scheduling
+delays are included and sub-tick waits can round to zero. Unfenced 2D
+responses measure acceptance. These are neither engine utilization nor
+individual application GPU time. Batched reports may cross sample windows.
+
+Screen op 13 stages two 24-bit millisecond totals in bits 8–31 and 32–55,
+plus the byte total in the value argument (all ones means unknown).
+Op 12 commits the batch under the owner lock and remains compatible with
+count-only reporters. The kernel drops reports older than one second and
+breaks rate calculations across display driver generations. Rebuild the
+kernel, desktopd and virtio-gpu together.

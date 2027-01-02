@@ -284,9 +284,20 @@ pub fn screen(pid: u32, op: u64, value: u64) -> u64 {
             to_device(r.x0, r.y0, r.x1, r.y1);
             (r.x0 as u64) | (r.y0 as u64) << 16 | (r.x1 as u64) << 32 | (r.y1 as u64) << 48
         }
-        2 => { s.gpu_ops = None; s.owner = pid; 0 }
+        2 => { s.clear_gpu_report(); s.owner = pid; 0 }
         // Batches are informational only. Only the active display owner can report.
-        12 if pid != 0 && s.owner == pid => {
+        // Only the active owner may stage metadata. Commit all fields under
+        // the screen lock when its next count batch arrives, never half a sample.
+        x if x & 255 == 13 && x >> 56 == 0 && pid != 0 && s.owner == pid && !s.reset => {
+            s.gpu_pending = Some(((x >> 8) & 0xff_ffff, x >> 32, value));
+            0
+        }
+        12 if pid != 0 && s.owner == pid && !s.reset => {
+            let pending = s.gpu_pending.take();
+            let old = s.gpu_report.waits.unwrap_or_default();
+            s.gpu_report.waits = pending.map(|(a,b,_)| (old.0.saturating_add(a), old.1.saturating_add(b)));
+            s.gpu_report.backing = pending.and_then(|(_,_,bytes)| (bytes != u64::MAX).then_some(bytes));
+            s.gpu_report.at_ms = crate::arch::idt::TICKS.load(core::sync::atomic::Ordering::Relaxed).saturating_mul(10);
             let (a, b) = s.gpu_ops.get_or_insert((0, 0));
             *a = a.saturating_add(value & 0xffff_ffff);
             *b = b.saturating_add(value >> 32);
@@ -577,7 +588,7 @@ pub fn ended(pid: u32) -> DmaStop {
     drop(g.irqs); // its messages stop, and the vector or line is free again
     let bdf = (g.bus, g.dev, g.func);
     let stopped = stop_dma(bdf);
-    if g.display { without_interrupts(|| { let mut s = SCREEN.lock(); if s.owner == pid { s.owner = 0; s.gpu_ops = None; s.announced = false; } }); }
+    if g.display { without_interrupts(|| { let mut s = SCREEN.lock(); if s.owner == pid { s.owner = 0; s.clear_gpu_report(); s.announced = false; } }); }
     if stopped { DmaStop::Stopped } else { unsure(bdf); DmaStop::Unsure }
 }
 
@@ -1371,7 +1382,7 @@ pub fn recover_blk(bdf: (u8, u8, u8)) -> bool {
 
 /// After wake from sleep: display drivers set their device up again.
 pub fn resume() {
-    let owner = without_interrupts(|| { let mut s = SCREEN.lock(); s.reset = true; s.damage = Some((0, 0, s.w, s.h)); s.regions.add_full(); s.owner });
+    let owner = without_interrupts(|| { let mut s = SCREEN.lock(); s.reset = true; s.clear_gpu_report(); s.damage = Some((0, 0, s.w, s.h)); s.regions.add_full(); s.owner });
     if owner != 0 { proc::nudge(owner); }
 }
 

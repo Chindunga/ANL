@@ -138,7 +138,16 @@ impl State {
         let s = &self.snapshot;
         if self.gpu_detail {
             let values = graphics_values(s);
-            return core::array::from_fn(|i| (graphics_label(i), graphics_value(i, values[i])));
+            return core::array::from_fn(|i| {
+                let mut reading = graphics_value(i, values[i]);
+                if let Some(wait) = queue_wait(s, i) { reading.push_str(&format!(" · {wait}")); }
+                if i == 3 {
+                    if let Some(bytes) = s.graphics.backing {
+                        reading.push_str(&format!(" · {} {}", tr("Guest backing"), size_label(bytes)));
+                    }
+                }
+                (graphics_label(i), reading)
+            });
         }
         [("CPU", percent(s.system_cpu)), ("RAM", format!("{}, {}", percent(used_percent(s.ram_used, s.ram_total)), ram_label(s))), (tr("Disk activity"), percent(s.disk_busy)),
             (tr("Disk throughput"), s.disk_rates.map_or_else(|| String::from(tr("No physical storage data")), |(r, w)| format!("read {}, write {}", rate_label(r), rate_label(w)))),
@@ -245,7 +254,14 @@ fn activity(cv: &mut Canvas, f: &mut Fonts, layout: &Layout, s: &State, pal: &Pa
         f.draw(cv, Face::Semibold, 25.0, PAD, 84.0, tr("GPU monitor"), pal.ink, 1.0, 0.0);
         let mode = if g.virgl_layers { "GPU layers" } else if g.driver { "Display driver" } else { "Framebuffer" };
         let fb = g.framebuffer.map(size_label).unwrap_or_else(|| String::from("—"));
-        text(f, cv, PAD, 109.0, &format!("{}  ·  {} {}", tr(mode), tr("Frame buffer"), fb), pal.ink2);
+        let backing = g.backing.map(size_label).unwrap_or_else(|| String::from("—"));
+        if w >= 600.0 {
+            text(f, cv, PAD, 109.0, &format!("{}  ·  {} {}", tr(mode), tr("Frame buffer"), fb), pal.ink2);
+            f.draw_right(cv, Face::Semibold, T_SMALL, w-PAD, 109.0,
+                &format!("{} {}", tr("Guest backing"), backing), ram_ink(pal), 1.0);
+        } else {
+            text(f, cv, PAD, 109.0, &format!("{} {}", tr("Guest backing"), backing), pal.ink2);
+        }
         text(f, cv, PAD, 143.0, &format!("{}  {}", tr("Engine busy"), percent(s.snapshot.gpu_busy)), pal.ink);
         if w >= 510.0 {
             f.draw_right(cv, Face::Regular, T_SMALL, w-PAD, 143.0, tr("60 seconds  ·  1 s samples"), pal.ink2, 1.0);
@@ -355,6 +371,15 @@ fn graphics_value(i: usize, value: Option<u64>) -> String {
     }
 }
 
+fn queue_wait(snapshot: &TaskSnapshot, i: usize) -> Option<String> {
+    let ms = match i {
+        0 => snapshot.graphics.submit_wait?,
+        1 => snapshot.graphics.transfer_wait?,
+        _ => return None,
+    };
+    Some(format!("{} {ms} ms/s", tr("Queue wait")))
+}
+
 fn graphics(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal) {
     let history = &s.graphics_history;
     let colors = [ram_ink(pal), cpu_ink(pal), disk_ink(pal),
@@ -393,7 +418,9 @@ fn graphics(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal) {
         }
         plot(cv, history, area, i, scale, ink, true);
         if axis {
-            text(f, cv, x+10.0, y+h-7.0, &format!("{} {}", tr("Peak"), graphics_value(i, Some(peak as u64))), pal.ink2);
+            let caption = queue_wait(&s.snapshot, i)
+                .unwrap_or_else(|| format!("{} {}", tr("Peak"), graphics_value(i, Some(peak as u64))));
+            text(f, cv, x+10.0, y+h-7.0, &caption, pal.ink2);
         }
     }
     text(f, cv, PAD, l.h-13.0, if l.w >= 600.0 {
@@ -739,6 +766,18 @@ mod tests {
 #[cfg(test)]
 mod graphics_tests {
     use super::*;
+    #[test]
+    fn queue_timing_is_not_busy_time() {
+        let mut snapshot = TaskSnapshot::default();
+        assert_eq!(queue_wait(&snapshot, 0), None);
+        snapshot.graphics.submit_wait = Some(0);
+        snapshot.graphics.transfer_wait = Some(17);
+        assert!(queue_wait(&snapshot, 0).unwrap().ends_with(" 0 ms/s"));
+        assert!(queue_wait(&snapshot, 1).unwrap().ends_with(" 17 ms/s"));
+        assert_eq!(queue_wait(&snapshot, 2), None);
+        assert_eq!(snapshot.gpu_busy, None);
+    }
+
     #[test]
     fn graphics_history_tracks_zero_gaps_and_navigation() {
         let mut state = State::default();

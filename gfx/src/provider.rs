@@ -184,6 +184,11 @@ impl ServiceRow {
 /// Display pipeline rates. Driver operation counts do not imply engine occupancy.
 #[derive(Clone, Copy, Default)]
 pub struct GraphicsActivity {
+    /// Unique guest bytes attached to GPU resources, including the screen.
+    pub backing: Option<u64>,
+    /// Driver wait milliseconds per second. Includes scheduling delays.
+    pub submit_wait: Option<u64>,
+    pub transfer_wait: Option<u64>,
     pub frames: Option<u64>,
     pub presented: Option<u64>,
     pub device: Option<u64>,

@@ -122,7 +122,7 @@ record!(Vol { name, path, fs, read_only, shared });
 record!(Health { area, level, state, fix });
 record!(MediaInfo { title, video, audio, output, dur_ms });
 record!(HardwareSnapshot { cpu_model, pci_functions, usb_devices, audio_ready, ethernet });
-record!(GraphicsActivity { frames, presented, device, layers, submits, transfers, framebuffer, driver, virgl_layers });
+record!(GraphicsActivity { backing, submit_wait, transfer_wait, frames, presented, device, layers, submits, transfers, framebuffer, driver, virgl_layers });
 record!(TaskSnapshot { system_cpu, ram_used, ram_total, disk_busy, disk_rates, gpu_busy, graphics, hardware, worker_cpu, workers, heap_used, heap_total, processes });
 record!(ServiceRow { name, state, note, own });
 record!(PermRow { name, title, group, note, version, declared, user, allow, deny, running, locked, icon });
@@ -414,7 +414,7 @@ mod tests {
         fn sign_in(&mut self, u: &str, pin: &str) -> Result<(), String> { if u == "alice" && pin == "1234" { Ok(()) } else { Err("wrong PIN".into()) } }
         fn answer_elevation(&mut self, pin: Option<&str>) -> Result<(), String> { if pin.is_some() { Ok(()) } else { Err("refused".into()) } }
         fn task_snapshot(&mut self) -> TaskSnapshot {
-            TaskSnapshot { graphics: GraphicsActivity { submits: Some(0), transfers: Some(30), ..Default::default() }, system_cpu: Some(0.5), ram_used: 7, processes: vec![TaskRow { pid: 3, name: "aush".into(), owner: "alice".into(), state: "Sleeping", cpu_ms: 10, pages: 4, files: 9, net: 1 << 40, can_end: false }], ..TaskSnapshot::default() }
+            TaskSnapshot { graphics: GraphicsActivity { backing: Some(1 << 34), submit_wait: Some(0), transfer_wait: Some(42), submits: Some(0), transfers: Some(30), ..Default::default() }, system_cpu: Some(0.5), ram_used: 7, processes: vec![TaskRow { pid: 3, name: "aush".into(), owner: "alice".into(), state: "Sleeping", cpu_ms: 10, pages: 4, files: 9, net: 1 << 40, can_end: false }], ..TaskSnapshot::default() }
         }
     }
     use alloc::format;
@@ -441,6 +441,7 @@ mod tests {
         assert!(p.sign_in("alice", "1234").is_ok() && p.sign_in("alice", "0").is_err());
         assert!(p.answer_elevation(Some("0000")).is_ok() && p.answer_elevation(None).is_err());
         let t = p.task_snapshot();
+        assert_eq!((t.graphics.backing, t.graphics.submit_wait, t.graphics.transfer_wait), (Some(1 << 34), Some(0), Some(42)));
         assert_eq!((t.graphics.submits, t.graphics.transfers, t.graphics.frames), (Some(0), Some(30), None));
         assert_eq!((t.system_cpu, t.ram_used, t.processes[0].state), (Some(0.5), 7, "Sleeping"));
         assert_eq!(p.volumes()[0].path, "/");

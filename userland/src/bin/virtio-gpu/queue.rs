@@ -25,6 +25,39 @@ pub fn valid_response(ty: u32, written: u32, capacity: u32, flags: u32, fence: u
     }
 }
 
+/// Single-segment attachments remain live until device reset. Merge aliases
+/// before counting bytes. No address leaves this driver. If the fixed ledger
+/// fills or encounters an unsupported range, suppress the total until reset.
+#[derive(Default)]
+pub struct Backing {
+    ranges: [(u64, u64); 16],
+    used: usize,
+    unknown: bool,
+}
+impl Backing {
+    pub fn attach(&mut self, start: u64, bytes: u32) {
+        let Some(mut hi) = start.checked_add(u64::from(bytes)) else { self.unknown = true; return };
+        if bytes == 0 || start == 0 { self.unknown = true; return; }
+        let mut lo = start;
+        let mut i = 0;
+        while i < self.used {
+            let (a, b) = self.ranges[i];
+            if b < lo || hi < a { i += 1; continue; }
+            lo = lo.min(a);
+            hi = hi.max(b);
+            self.used -= 1;
+            self.ranges[i] = self.ranges[self.used];
+        }
+        if self.used == self.ranges.len() { self.unknown = true; return; }
+        self.ranges[self.used] = (lo, hi);
+        self.used += 1;
+    }
+    pub fn bytes(&self) -> Option<u64> {
+        if self.unknown { return None; }
+        self.ranges[..self.used].iter().try_fold(0u64, |n, &(a,b)| n.checked_add(b-a))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,5 +81,35 @@ mod tests {
         assert!(valid_response(0x1101, 408, 408, 0, 0, None));
         assert!(valid_response(0x1200, 24, 408, 0, 0, None));
         assert!(!valid_response(0, 24, 24, 0, 0, None));
+    }
+}
+
+#[cfg(test)]
+mod accounting {
+    use super::Backing;
+
+    #[test]
+    fn overlapping_and_bridged_attachments_count_once() {
+        let mut b = Backing::default();
+        b.attach(0x3000, 4096);
+        b.attach(0x1000, 4096);
+        b.attach(0x1000, 4096);
+        assert_eq!(b.bytes(), Some(8192));
+        b.attach(0x1800, 8192);
+        assert_eq!(b.bytes(), Some(12288));
+        b.attach(0x2000, 256);
+        assert_eq!(b.bytes(), Some(12288));
+    }
+
+    #[test]
+    fn bad_ranges_and_exhaustion_stay_unknown_until_reset() {
+        let mut b = Backing::default();
+        b.attach(u64::MAX, 2);
+        b.attach(4096, 4096);
+        assert_eq!(b.bytes(), None);
+        b = Backing::default();
+        assert_eq!(b.bytes(), Some(0));
+        for i in 1..=17 { b.attach(i*8192, 4096); }
+        assert_eq!(b.bytes(), None);
     }
 }

@@ -81,11 +81,11 @@ pub struct Recorder {
 
 #[derive(Clone, Copy)]
 struct Counters {
-    owner: u32, ops: Option<(u64, u64)>, frames: u64, presented: u64, device: u64,
+    report: crate::video::GpuReport, owner: u32, ops: Option<(u64, u64)>, frames: u64, presented: u64, device: u64,
     layers: u64, layered: bool, framebuffer: Option<u64>, ms: u64, tsc: u64, idle: u64, disk: u64, read: u64, written: u64 }
 impl Counters {
     fn now(ms: u64) -> Self {
-        let (owner, ops, framebuffer) = interrupts::without_interrupts(|| {
+        let (owner, mut ops, framebuffer, mut report) = interrupts::without_interrupts(|| {
             let screen = SCREEN.lock();
             let bytes = u64::from(screen.stride.max(screen.w)).checked_mul(u64::from(screen.h))
                 .and_then(|n| n.checked_mul(4)).filter(|n| *n > 0);
@@ -93,9 +93,15 @@ impl Counters {
                 let n = stats::get(&stats::BOOT_BUFFER);
                 (n != 0).then_some(n)
             });
-            (screen.owner, screen.gpu_ops, bytes)
+            (screen.owner, screen.gpu_ops, bytes, screen.gpu_report)
         });
-        Self { owner, ops, framebuffer, frames: stats::get(&stats::FRAMES),
+        // A stuck queue must not look like an idle device.
+        if ms.saturating_sub(report.at_ms) > 1000 {
+            ops = None;
+            report.waits = None;
+            report.backing = None;
+        }
+        Self { report, owner, ops, framebuffer, frames: stats::get(&stats::FRAMES),
             presented: stats::get(&stats::PRESENTED), device: stats::get(&stats::DEVICE),
             layers: layer::BYTES.load(Relaxed), layered: owner != 0 && layer::DRIVER.load(Relaxed) == owner,
             ms, tsc: stamp(), idle: IDLE_TSC.load(Relaxed), disk: DISK_TSC.load(Relaxed),
@@ -125,9 +131,13 @@ impl Recorder {
             self.rates = disk_seen.then(|| (per_second(now.read.saturating_sub(prev.read)),
                 per_second(now.written.saturating_sub(prev.written))));
             let rate = |new: u64, old: u64| new.checked_sub(old).map(per_second);
-            let same = now.owner != 0 && now.owner == prev.owner;
+            let same = now.owner != 0 && now.owner == prev.owner && now.report.generation == prev.report.generation;
             let ops = now.ops.zip(prev.ops).filter(|_| same);
+            let waits = now.report.waits.zip(prev.report.waits).filter(|_| same);
             self.graphics = GraphicsActivity {
+                backing: now.report.backing,
+                submit_wait: waits.and_then(|(n,p)| rate(n.0, p.0)),
+                transfer_wait: waits.and_then(|(n,p)| rate(n.1, p.1)),
                 frames: rate(now.frames, prev.frames),
                 presented: rate(now.presented, prev.presented),
                 device: if same { rate(now.device, prev.device) } else { None },
@@ -152,6 +162,7 @@ impl Recorder {
         }
         data.graphics = self.graphics;
         if let Some(current) = self.last {
+            data.graphics.backing = current.report.backing;
             data.graphics.framebuffer = current.framebuffer;
             data.graphics.driver = current.owner != 0;
             data.graphics.virgl_layers = current.layered;

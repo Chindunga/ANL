@@ -315,6 +315,8 @@ const WORDS: &[[&str; 5]] = &[
     ["Your session kept running while you were away", "Ihre Sitzung lief weiter, während Sie weg waren", "Votre session a continué en votre absence", "استمرت جلستك في غيابك", "ההפעלה שלך המשיכה בהיעדרך"],
     ["People", "Personen", "Personnes", "الأشخاص", "אנשים"],
     // Task Manager.
+    ["Guest backing", "Gastspeicher", "Mémoire invitée", "ذاكرة الضيف", "זיכרון אורח"],
+    ["Queue wait", "Wartezeit", "Attente", "انتظار الطابور", "המתנה בתור"],
     ["GPU monitor","GPU-Monitor","Moniteur GPU","مراقب الرسوم","צג גרפי"],
     ["Frame buffer","Bildspeicher","Mémoire d’image","ذاكرة الإطار","מאגר תמונה"],
     ["Engine busy","GPU-Auslastung","Charge GPU","انشغال المحرك","עומס מנוע"],

@@ -131,6 +131,7 @@ const QSIZE: u16 = 64;
 
 struct Gpu {
     submits: u32, transfers: u32,
+    waits: [u64; 2], attached: queue::Backing,
     common: u64, notify: u64,
     desc: u64, avail: u64, used: u64, qphys: u64, size: u16, next: u16, seen: u16,
     req: u64, req_phys: u64, resp: u64, resp_phys: u64,
@@ -276,8 +277,8 @@ impl Gpu {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         wr16(self.avail + 2, self.next);
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-        wr16(self.notify, 0);
         let t0 = uptime_ms();
+        wr16(self.notify, 0);
         let mut spins = 0u32;
         while rd16(self.used + 2) == self.seen {
             spins += 1;
@@ -304,9 +305,15 @@ impl Gpu {
         self.seen = self.seen.wrapping_add(1);
         if ty == OK_NODATA {
             match opcode {
-                SUBMIT_3D => self.submits = self.submits.saturating_add(1),
+                SUBMIT_3D => {
+                    self.submits = self.submits.saturating_add(1);
+                    self.waits[0] = self.waits[0].saturating_add(uptime_ms().saturating_sub(t0));
+                }
                 TRANSFER_TO_HOST_2D | TRANSFER_TO_HOST_3D | TRANSFER_FROM_HOST_3D =>
-                    self.transfers = self.transfers.saturating_add(1),
+                {
+                    self.transfers = self.transfers.saturating_add(1);
+                    self.waits[1] = self.waits[1].saturating_add(uptime_ms().saturating_sub(t0));
+                }
                 _ => {}
             }
         }
@@ -365,6 +372,7 @@ impl Gpu {
         self.put(24, RESOURCE); self.put(28, 1);
         wr64(self.req + 32, phys); self.put(40, self.stride * self.h * 4); self.put(44, 0);
         if self.cmd(48, 24) != OK_NODATA { return Err("RESOURCE_ATTACH_BACKING refused"); }
+        self.attached.attach(phys, self.stride * self.h * 4);
         self.hdr(SET_SCANOUT);
         self.rect(24, 0, 0, self.w, self.h); self.put(40, 0); self.put(44, self.shown());
         if self.cmd(48, 24) != OK_NODATA { return Err("SET_SCANOUT refused"); }
@@ -566,7 +574,9 @@ impl Gpu {
         self.hdr(RESOURCE_ATTACH_BACKING);
         self.put(24, id); self.put(28, 1);
         wr64(self.req + 32, phys); self.put(40, bytes); self.put(44, 0);
-        self.cmd(48, 24) == OK_NODATA
+        if self.cmd(48, 24) != OK_NODATA { return false; }
+        self.attached.attach(phys, bytes);
+        true
     }
 
     /// A whole-texture transfer between guest memory and the GPU (to the GPU, or back from it).
@@ -891,6 +901,10 @@ fn copy_region(dst: u32, dst_h: u32, dx: u32, dy: u32, src: u32, src_h: u32, sx:
 
 fn bring_up(g: &mut Gpu, notify0: u64, mul: u32, first: bool) -> Result<(), &'static str> {
     g.notify = notify0;
+    g.attached = queue::Backing::default();
+    g.waits = [0; 2];
+    g.submits = 0;
+    g.transfers = 0;
     let t0 = uptime_ms();
     g.gpu = false;
     g.blend = false;
@@ -969,7 +983,7 @@ fn main() -> i32 {
     for b in bars.iter() { if b.is_some() { nbars += 1; } }
     Line::new().s("[ ok ] virtio-gpu: pid ").u(pid()).s(", device bus ").u(dev.bus as u64).s(" slot ").u(dev.dev as u64).s(" fn ").u(dev.func as u64)
         .s(", virtio 1.0 capabilities in ").u(nbars).s(" BAR(s), control queue polled, cpu").u(cpu()).say();
-    let mut g = Gpu { submits: 0, transfers: 0, common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
+    let mut g = Gpu { submits: 0, transfers: 0, waits: [0; 2], attached: queue::Backing::default(), common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
         req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, fence: 0, screen, w, h, stride, device, mirrors: 0,
         on: 0, pending: 0, modes: [(0, 0); 16], ext: 0, ext_x: [0; 16], dark: 0,
         virgl: false, edid: false, offered: 0, gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0, cs: 0, blend: false,
@@ -982,7 +996,8 @@ fn main() -> i32 {
         // Display hot plug, four times a second (the control queue is polled; so is the event register).
         if uptime_ms() >= next_look {
             next_look = uptime_ms() + LOOK_MS;
-            drv::gpu_activity(g.submits, g.transfers);
+            drv::gpu_report(g.submits, g.transfers, g.waits, g.attached.bytes());
+            g.waits = [0; 2];
             g.submits = 0;
             g.transfers = 0;
             g.hot_plug();
