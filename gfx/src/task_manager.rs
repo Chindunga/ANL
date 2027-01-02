@@ -1020,7 +1020,7 @@ mod graphics_tests {
     #[test]
     fn process_io_rates_follow_pid_and_reject_counter_discontinuities() {
         let mut s = State::default();
-        let row = |pid, cpu_ms, files, net| TaskRow { pid, cpu_ms, files, net, name: "test".into(),
+        let row = |pid, cpu_ms, files, net| crate::provider::TaskRow { pid, cpu_ms, files, net, name: "test".into(),
             owner: "alice".into(), state: "Ready", pages: 0, surfaces: SurfaceUsage::default(), can_end: false };
         let snap = |processes| TaskSnapshot { processes, ..TaskSnapshot::default() };
         s.sample(snap(alloc::vec![row(2,10,100,100),row(1,0,0,0)]), 0);
