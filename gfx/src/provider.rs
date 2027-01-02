@@ -200,6 +200,9 @@ impl ServiceRow {
     pub fn up(&self) -> bool { matches!(self.state.as_str(), "running" | "starting" | "backoff" | "waiting" | "idle") }
 }
 
+/// Sampling period shared by the kernel recorder and visible Task Manager.
+pub const TASK_SAMPLE_MS: u64 = 250;
+
 /// Display pipeline rates. Driver operation counts do not imply engine occupancy.
 #[derive(Clone, Copy, Default)]
 pub struct GraphicsActivity {

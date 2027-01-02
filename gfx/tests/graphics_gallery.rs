@@ -25,7 +25,7 @@ impl Provider for Fixtures {
     fn complete(&self, _: &str) -> Vec<String> { Vec::new() }
     fn task_snapshot(&mut self) -> TaskSnapshot {
         let t = self.tick;
-        let wave = |n: u64| ((t * n) % 48).abs_diff(24);
+        let wave = |n: u64| ((t * n) % 192).abs_diff(96) / 4;
         let frames = 60 - wave(5);
         let names = ["Canvas", "Terminal", "Files", "Video player", "Editor", "Settings", "Clock", "Gallery"];
         let processes = names.iter().enumerate().map(|(i, name)| {
@@ -38,15 +38,15 @@ impl Provider for Fixtures {
         }).collect();
         TaskSnapshot {
             system_cpu: Some(12.0 + wave(7) as f32), workers: 3,
-            ram_used: (3400 + t*12)<<20, ram_total: 8<<30,
+            ram_used: (3400 + t*3)<<20, ram_total: 8<<30,
             heap_used: 24<<20, heap_total: 128<<20,
             disk_busy: Some(wave(3) as f32), disk_rates: Some((wave(3)<<19, wave(7)<<17)),
-            graphics: if t > 60 { GraphicsActivity::default() } else { GraphicsActivity {
+            graphics: if t > 240 { GraphicsActivity::default() } else { GraphicsActivity {
                 frames: Some(frames), presented: Some(frames*98304), device: Some(wave(2)<<18),
                 layers: Some(wave(6)<<17), submits: Some(frames*2), transfers: Some(10+wave(7)),
                 framebuffer: Some(self.bytes), backing: Some(12<<20),
-                submit_wait: Some(wave(3) + if t % 19 == 0 { 30 } else { 0 }),
-                transfer_wait: (!(30..=35).contains(&t)).then_some(wave(5)/2), driver: true, virgl_layers: true,
+                submit_wait: Some(wave(3) + if t % 76 < 4 { 30 } else { 0 }),
+                transfer_wait: (!(120..144).contains(&t)).then_some(wave(5)/2), driver: true, virgl_layers: true,
             } },
             hardware: Some(HardwareSnapshot { cpu_model: "Aurora test system".into(), pci_functions: 9,
                 usb_devices: 2, audio_ready: true, ethernet: Some((Some(1000), 402, 218)) }),
@@ -83,9 +83,9 @@ fn renderer_gallery() {
             capture(&mut d, &format!("desktop-{tag}"));
         }
         d.handle(Event::Key(Key::TaskManager), &mut p);
-        for second in 1..=60 {
-            p.tick = second;
-            d.tick(1000 + second*1000, &mut p);
+        for sample in 1..=240 {
+            p.tick = sample;
+            d.tick(1000 + sample*250, &mut p);
         }
         capture(&mut d, &format!("windows-{tag}"));
         if tag == "compact" {
@@ -111,7 +111,7 @@ fn renderer_gallery() {
         assert!(d.back().px == overview, "overview must repaint exactly after GPU detail: {tag}");
         if tag == "dark" {
             d.handle(Event::Key(Key::Char('g')), &mut p);
-            p.tick = 121;
+            p.tick = 484;
             d.tick(122000, &mut p);
             capture(&mut d, "gpu-unavailable");
         }

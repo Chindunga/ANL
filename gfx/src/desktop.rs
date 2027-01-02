@@ -2536,7 +2536,7 @@ impl Desktop {
         if self.locked.is_none() && self.idx(App::TaskManager).is_some_and(|i| !self.wins[i].min) {
             if now_ms >= self.tasks.next_sample {
                 self.tasks.sample(p.task_snapshot(), now_ms);
-                if self.tasks.view == TaskView::Services { self.task_services(p); }
+                if self.tasks.view == TaskView::Services && now_ms >= self.tasks.next_services { self.task_services(p); }
                 self.mark_content(App::TaskManager);
                 r = Redraw::Full;
             }
@@ -4584,6 +4584,8 @@ impl Desktop {
 
     /// The services as they are now, and what is known about the one whose details show.
     fn task_services(&mut self, p: &mut dyn Provider) {
+        // Service inventory does not need the graph sampling cadence.
+        self.tasks.next_services = self.now.saturating_add(1000);
         self.tasks.admin = p.is_admin();
         self.tasks.serve(p.services());
         if self.tasks.detail.is_some() {

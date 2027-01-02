@@ -13,9 +13,9 @@ const GAP: f32 = 10.0;
 const ROW: f32 = 29.0;
 const LINE: f32 = 17.0;
 pub const PREVIEW_MS: u64 = 400;
-pub const SAMPLE_MS: u64 = 1000;
-const HISTORY: usize = 60;
-const WINDOW_MS: u64 = HISTORY as u64 * SAMPLE_MS;
+pub const SAMPLE_MS: u64 = crate::provider::TASK_SAMPLE_MS;
+const WINDOW_MS: u64 = 60_000;
+const HISTORY: usize = (WINDOW_MS / SAMPLE_MS) as usize;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum View { #[default] Windows, Processes, Performance, Services }
@@ -47,7 +47,7 @@ fn used_percent(used: u64, total: u64) -> Option<f32> {
 }
 
 fn link_samples(previous: u64, current: u64) -> bool {
-    current.saturating_sub(previous) <= SAMPLE_MS * 2
+    current > previous && current - previous <= SAMPLE_MS * 2
 }
 
 /// Tiles in the view of performance.
@@ -84,11 +84,12 @@ pub struct State {
     surface_at: Option<u64>,
     pub next_preview: u64,
     pub next_sample: u64,
+    pub next_services: u64,
 }
 
 impl State {
     pub fn sample(&mut self, snapshot: TaskSnapshot, now: u64) {
-        let dt = self.surface_at.and_then(|t| now.checked_sub(t)).filter(|&n| (500..=2000).contains(&n));
+        let dt = self.surface_at.and_then(|t| now.checked_sub(t)).filter(|&n| (SAMPLE_MS..=2000).contains(&n));
         let mut samples: Vec<_> = snapshot.processes.iter().map(|row| {
             let rates = dt.and_then(|ms| {
                 let i = self.surface_samples.binary_search_by_key(&row.pid, |v| v.0).ok()?;
@@ -299,7 +300,7 @@ fn wait_charts(cv: &mut Canvas, f: &mut Fonts, s: &State, w: f32, pal: &Pal) {
     while scale < peak { scale *= 2.0; }
     let width = (w - 2.0 * PAD - 12.0) / 3.0;
     let x = PAD + width + 6.0;
-    let label = format!("{}  ·  60 s  ·  0–{} ms/s", tr("Queue wait"), scale as u64);
+    let label = format!("{}  ·  60 s  ·  4 Hz  ·  0–{} ms/s", tr("Queue wait"), scale as u64);
     let label = f.fit(Face::Regular, T_SMALL, &label, w-PAD-x, "…");
     text(f, cv, x, 80.0, &label, pal.ink2);
     for (i, ink) in [ram_ink(pal), cpu_ink(pal)].into_iter().enumerate() {
@@ -346,7 +347,7 @@ fn activity(cv: &mut Canvas, f: &mut Fonts, layout: &Layout, s: &State, pal: &Pa
         }
         text(f, cv, PAD, 143.0, &format!("{}  {}", tr("Engine busy"), percent(s.snapshot.gpu_busy)), pal.ink);
         if w >= 510.0 {
-            f.draw_right(cv, Face::Regular, T_SMALL, w-PAD, 143.0, tr("60 seconds  ·  1 s samples"), pal.ink2, 1.0);
+            f.draw_right(cv, Face::Regular, T_SMALL, w-PAD, 143.0, tr("60 seconds  ·  250 ms samples"), pal.ink2, 1.0);
         }
         return;
     }
@@ -384,22 +385,71 @@ fn cpu_ink(pal: &Pal) -> Color { if pal.dark { 0x59E3D2 } else { 0x117C80 } }
 fn ram_ink(pal: &Pal) -> Color { if pal.dark { 0xBEA6FA } else { 0x7754BD } }
 fn disk_ink(pal: &Pal) -> Color { if pal.dark { 0xF5C779 } else { 0xA85B14 } }
 
+// Harmonic-mean slopes flatten extrema and keep each Hermite segment
+// between its endpoints, including when scheduler delays vary the spacing.
+fn slope(left: f32, right: f32) -> f32 {
+    if left * right <= 0.0 { 0.0 } else { 2.0 * left * right / (left + right) }
+}
+
+fn hermite(a: f32, b: f32, m0: f32, m1: f32, t: f32) -> f32 {
+    let u = 1.0 - t;
+    (a + (b-a)*t*t*(1.0+2.0*u) + t*u*(u*m0-t*m1)).clamp(a.min(b), a.max(b))
+}
+
+// Apply a short symmetric triangular filter to the displayed trace only.
+// Never filter across a missing measurement or shift a segment's endpoints.
+fn trace_value<const N: usize>(run: &[Sample<N>], i: usize, metric: usize) -> f32 {
+    let radius = i.min(run.len()-1-i).min(3);
+    let mut sum = 0.0;
+    for j in i-radius..=i+radius {
+        let weight = radius+1-i.abs_diff(j);
+        sum += run[j].values[metric].unwrap() * weight as f32;
+    }
+    sum / ((radius+1)*(radius+1)) as f32
+}
+
 fn plot<const N: usize>(cv: &mut Canvas, history: &[Sample<N>], area: Rect, metric: usize, scale: f32, ink: Color, endpoints: bool) {
     let Some(now) = history.last().map(|s| s.at) else { return; };
-    let mut last = None;
-    for sample in history {
-        let Some(v) = sample.values[metric].filter(|v| v.is_finite()) else { last = None; continue; };
-        let age = now.saturating_sub(sample.at);
-        if age > WINDOW_MS { last = None; continue; }
-        let x = area.x + area.w * (1.0 - age as f32 / WINDOW_MS as f32);
-        let y = area.y + area.h * (1.0 - v.clamp(0.0, scale) / scale);
-        if let Some((_, px, py)) = last.filter(|&(at, _, _)| link_samples(at, sample.at)) {
-            cv.line(px, py, x, y, if endpoints { 2.4 } else { 1.8 }, ink, 1.0);
-        } else { cv.fill_circle(x, y, 1.7, ink, 1.0); }
-        last = Some((sample.at, x, y));
-    }
-    if endpoints {
-        if let Some((_, x, y)) = last { cv.fill_circle(x, y, 3.2, ink, 1.0); }
+    let valid = |s: &Sample<N>| now.saturating_sub(s.at) < WINDOW_MS && s.values[metric].is_some_and(f32::is_finite);
+    let mut start = 0;
+    while start < history.len() {
+        if !valid(&history[start]) { start += 1; continue; }
+        let mut end = start+1;
+        while end < history.len() && valid(&history[end]) && link_samples(history[end-1].at, history[end].at) {
+            end += 1;
+        }
+        let run = &history[start..end];
+        let point = |i: usize| {
+            let age = now.saturating_sub(run[i].at);
+            let x = area.x + area.w * (1.0 - age as f32 / WINDOW_MS as f32);
+            let y = area.y + area.h * (1.0 - trace_value(run, i, metric).clamp(0.0, scale) / scale);
+            (x, y)
+        };
+        let mut a = point(0);
+        if run.len() == 1 { cv.fill_circle(a.0, a.1, 1.7, ink, 1.0); }
+        let mut incoming = None;
+        for i in 1..run.len() {
+            let b = point(i);
+            let dx = (b.0-a.0).max(0.0001);
+            let secant = (b.1-a.1)/dx;
+            let left = incoming.unwrap_or(secant);
+            let right = if i+1 < run.len() {
+                let c = point(i+1);
+                slope(secant, (c.1-b.1)/(c.0-b.0).max(0.0001))
+            } else { secant };
+            let steps = (libm::ceilf(dx*1.5) as usize).clamp(2, 16);
+            let mut prev = a;
+            for n in 1..=steps {
+                let t = n as f32 / steps as f32;
+                let next = (a.0 + dx*t, hermite(a.1, b.1, left*dx, right*dx, t));
+                cv.line(prev.0, prev.1, next.0, next.1, if endpoints { 2.4 } else { 1.8 }, ink, 1.0);
+                prev = next;
+            }
+            incoming = Some(right);
+            a = b;
+        }
+        if endpoints && end == history.len() { cv.fill_circle(a.0, a.1, 3.2, ink, 1.0); }
+        start = end;
     }
 }
 
@@ -790,7 +840,7 @@ mod tests {
             state: "Ready", cpu_ms: 0, pages: 1, files: 0, net: 0, can_end: true };
         s.sample(TaskSnapshot { processes: alloc::vec![row], ..TaskSnapshot::default() }, 0);
         assert_eq!(s.confirm, Some(7));
-        for i in 1..=80 { s.sample(TaskSnapshot::default(), i * 1000); }
+        for i in 1..=300 { s.sample(TaskSnapshot::default(), i * SAMPLE_MS); }
         assert_eq!(s.history.len(), HISTORY);
         assert!(s.confirm.is_none() && s.selected.is_none());
     }
@@ -861,12 +911,28 @@ mod tests {
     }
 
     #[test]
+    fn curves_stay_bounded_and_preserve_live_values() {
+        assert_eq!(HISTORY, 240);
+        assert_eq!(slope(3.0, -1.0), 0.0);
+        for (a,b) in [(0.0_f32,100.0_f32), (90.0, 2.0), (1.0,1.0)] {
+            for i in 0..=100 {
+                let y = hermite(a,b,0.0,0.0,i as f32/100.0);
+                assert!((a.min(b)..=a.max(b)).contains(&y));
+            }
+        }
+        let run = [0.0, 0.0, 100.0, 0.0, 42.0].map(|v| Sample { at: 0, values: [Some(v)] });
+        assert!(trace_value(&run, 2, 0) < 100.0);
+        assert_eq!(trace_value(&run, 4, 0), 42.0);
+        assert_eq!(run[2].values[0], Some(100.0));
+    }
+
+    #[test]
     fn chart_uses_elapsed_time_and_does_not_connect_stale_samples() {
         let mut cv = Canvas::new(76, 24, WHITE);
         let area = Rect::new(6.0, 2.0, 60.0, 20.0);
         let history = [
             Sample { at: 0, values: [Some(50.0), None, None, None, None, None] },
-            Sample { at: 2000, values: [Some(50.0), None, None, None, None, None] },
+            Sample { at: 500, values: [Some(50.0), None, None, None, None, None] },
             Sample { at: 30_000, values: [Some(50.0), None, None, None, None, None] },
         ];
         plot(&mut cv, &history, area, 0, 100.0, BLACK, true);
@@ -906,6 +972,8 @@ mod graphics_tests {
         s.sample(snap(alloc::vec![row(4, 11, 1636), row(9, 2, 10)]), 1500);
         assert_eq!(s.surface_values(&s.snapshot.processes[0]), ["4.0 KiB", "2", "1.0 KiB/s"]);
         assert_eq!(s.surface_values(&s.snapshot.processes[1])[1], "0");
+        s.sample(snap(alloc::vec![row(4, 12, 1892)]), 1750);
+        assert_eq!(s.surface_values(&s.snapshot.processes[0]), ["4.0 KiB", "4", "1.0 KiB/s"]);
         s.sample(snap(alloc::vec![row(4, 0, 0)]), 2500);
         assert_eq!(s.surface_values(&s.snapshot.processes[0])[2], "—");
         s.sample(snap(alloc::vec![row(4, 10, 500)]), 5500);
@@ -919,18 +987,18 @@ mod graphics_tests {
     #[test]
     fn wait_history_retains_gaps_and_replaces_duplicate_ticks() {
         let mut s = State::default();
-        for t in 0..=65 {
+        for t in 0..=245 {
             let mut snap = TaskSnapshot::default();
             snap.graphics.transfer_wait = Some(t);
-            snap.graphics.submit_wait = (t != 64).then_some(0);
-            s.sample(snap, t * 1000);
+            snap.graphics.submit_wait = (t != 244).then_some(0);
+            s.sample(snap, t * SAMPLE_MS);
         }
         assert_eq!(s.waits.len(), HISTORY);
-        assert_eq!(s.waits[58].values, [None, Some(64.0)]);
-        assert_eq!(s.waits[59].values, [Some(0.0), Some(65.0)]);
-        s.sample(TaskSnapshot::default(), 65000);
+        assert_eq!(s.waits[HISTORY-2].values, [None, Some(244.0)]);
+        assert_eq!(s.waits[HISTORY-1].values, [Some(0.0), Some(245.0)]);
+        s.sample(TaskSnapshot::default(), 245 * SAMPLE_MS);
         assert_eq!(s.waits.len(), HISTORY);
-        assert_eq!(s.waits[59].values, [None; 2]);
+        assert_eq!(s.waits[HISTORY-1].values, [None; 2]);
         s.sample(TaskSnapshot::default(), 125000);
         assert_eq!(s.waits.len(), 1);
         s.sample(TaskSnapshot::default(), 0);

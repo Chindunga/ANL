@@ -116,7 +116,7 @@ impl Recorder {
         if interval > 2000 {
             // A closed, locked, or minimized view can leave a long sampling gap.
             *self = Self { last: Some(Counters::now(ms)), ..Self::default() };
-        } else if interval >= 1000 {
+        } else if interval >= aurora_gfx::provider::TASK_SAMPLE_MS {
             let now = Counters::now(ms);
             let elapsed = now.tsc.saturating_sub(prev.tsc);
             self.cpu = percent(now.idle.saturating_sub(prev.idle), elapsed).and_then(|idle_pct| {
