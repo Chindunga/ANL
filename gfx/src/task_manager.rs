@@ -399,7 +399,7 @@ fn hermite(a: f32, b: f32, m0: f32, m1: f32, t: f32) -> f32 {
 // Apply a short symmetric triangular filter to the displayed trace only.
 // Never filter across a missing measurement or shift a segment's endpoints.
 fn trace_value<const N: usize>(run: &[Sample<N>], i: usize, metric: usize) -> f32 {
-    let radius = i.min(run.len()-1-i).min(3);
+    let radius = i.min(run.len()-1-i).min(6);
     let mut sum = 0.0;
     for j in i-radius..=i+radius {
         let weight = radius+1-i.abs_diff(j);
@@ -428,13 +428,12 @@ fn plot<const N: usize>(cv: &mut Canvas, history: &[Sample<N>], area: Rect, metr
         let mut a = point(0);
         if run.len() == 1 { cv.fill_circle(a.0, a.1, 1.7, ink, 1.0); }
         let mut incoming = None;
-        for i in 1..run.len() {
-            let b = point(i);
+        let mut points = (1..run.len()).map(point).peekable();
+        while let Some(b) = points.next() {
             let dx = (b.0-a.0).max(0.0001);
             let secant = (b.1-a.1)/dx;
             let left = incoming.unwrap_or(secant);
-            let right = if i+1 < run.len() {
-                let c = point(i+1);
+            let right = if let Some(c) = points.peek() {
                 slope(secant, (c.1-b.1)/(c.0-b.0).max(0.0001))
             } else { secant };
             let steps = (libm::ceilf(dx*1.5) as usize).clamp(2, 16);

@@ -326,7 +326,7 @@ const WORDS: &[[&str; 5]] = &[
     ["GPU monitor","GPU-Monitor","Moniteur GPU","مراقب الرسوم","צג גרפי"],
     ["Frame buffer","Bildspeicher","Mémoire d’image","ذاكرة الإطار","מאגר תמונה"],
     ["Engine busy","GPU-Auslastung","Charge GPU","انشغال المحرك","עומס מנוע"],
-    ["60 seconds  ·  1 s samples","60 s  ·  jede Sekunde","60 s  ·  chaque seconde","٦٠ ثانية  ·  عينة كل ثانية","60 שניות  ·  דגימה בשנייה"],
+    ["60 seconds  ·  250 ms samples","60 s  ·  alle 250 ms","60 s  ·  toutes les 250 ms","٦٠ ثانية  ·  عينة كل ٢٥٠ مللي ثانية","60 שניות  ·  דגימה כל 250 אלפיות השנייה"],
     ["No samples","Keine Messwerte","Aucune mesure","لا عينات","אין דגימות"],
     ["Peak","Spitze","Pic","الذروة","שיא"],
     ["Esc  ·  Overview     Rates show work per second. A dash means no counter.","Esc  ·  Übersicht     Werte pro Sekunde. Strich bei fehlendem Zähler.","Échap  ·  Aperçu     Débits par seconde. Tiret si compteur absent.","Esc  ·  نظرة عامة     المعدلات في الثانية. الشرطة تعني غياب العداد.","Esc  ·  סקירה     קצבים לשנייה. מקף מציין מונה חסר."],
