@@ -19,7 +19,21 @@ impl Client {
     }
 }
 
+/// Cumulative simulated counters. Wait ends at dispatch, even for a
+/// command that subsequently times out. Only successful copies earn bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Statistics {
+    pub dispatched: u64,
+    pub wait_ms: u64,
+    pub max_wait_ms: u64,
+    pub completed: u64,
+    pub bytes: u64,
+    pub cancelled: u64,
+}
+
 struct Context<'a> {
+    arrivals: alloc::collections::VecDeque<u64>,
+    stats: Statistics,
     weight: u8,
     remaining: u8,
     client: Client,
@@ -39,13 +53,14 @@ pub enum Event {
 }
 
 /// One simulated engine, one command at a time. Weighted round robin
-/// counts commands because every simulated dispatch has the same delay. Clock units are milliseconds supplied by the caller.
+/// counts commands, independently of size. Time is supplied in milliseconds.
 pub struct Engine<'a> {
     profile: Profile,
     clients: Vec<Context<'a>>,
     cursor: usize,
     active: Option<Flight>,
     now: u64,
+    bytes_per_ms: Option<u64>,
     delay: u64,
     timeout: u64,
     lost: bool,
@@ -54,7 +69,15 @@ pub struct Engine<'a> {
 impl<'a> Engine<'a> {
     pub fn new(profile: Profile, delay: u64, timeout: u64) -> Result<Self, Error> {
         if delay == 0 || timeout == 0 { return Err(Error::Range); }
-        Ok(Self { profile, clients: Vec::new(), cursor: 0, active: None, now: 0, delay, timeout, lost: false })
+        Ok(Self { profile, bytes_per_ms: None, clients: Vec::new(), cursor: 0, active: None, now: 0, delay, timeout, lost: false })
+    }
+
+    /// Add transfer time, rounded up to whole milliseconds, to a fixed setup cost.
+    pub fn with_bandwidth(profile: Profile, setup: u64, bytes_per_ms: u64, timeout: u64) -> Result<Self, Error> {
+        if bytes_per_ms == 0 { return Err(Error::Range); }
+        let mut engine = Self::new(profile, setup, timeout)?;
+        engine.bytes_per_ms = Some(bytes_per_ms);
+        Ok(engine)
     }
 
     /// Borrow disjoint buffers for the simulation lifetime. Nothing is pinned.
@@ -74,7 +97,7 @@ impl<'a> Engine<'a> {
         let destination = queue.register(Binding { backing_id: 2, gpu_va: DST, bytes: dst.len() as u64, access: Access::Write })?;
         let client = Client { source, destination };
         self.clients.try_reserve(1).map_err(|_| Error::Allocation)?;
-        self.clients.push(Context { weight, remaining: weight, client, queue, src, dst });
+        self.clients.push(Context { stats: Statistics::default(), arrivals: Default::default(), weight, remaining: weight, client, queue, src, dst });
         Ok(client)
     }
 
@@ -102,14 +125,28 @@ impl<'a> Engine<'a> {
         self.clients.iter_mut().find(|c| c.client == client).ok_or(Error::InvalidHandle)
     }
 
+    /// Remains readable after a fault for diagnosis.
+    pub fn statistics(&self, client: Client) -> Result<Statistics, Error> {
+        self.clients.iter().find(|c| c.client == client).map(|c| c.stats).ok_or(Error::InvalidHandle)
+    }
+
+    /// Arrival time is the most recent poll, or zero before the first poll.
     pub fn enqueue(&mut self, client: Client, requests: &[CopyRequest]) -> Result<(), Error> {
-        self.context(client)?.queue.enqueue(requests)
+        let now = self.now;
+        let c = self.context(client)?;
+        if requests.len() > Scheduler::CAPACITY - c.queue.pending() { return Err(Error::Limit); }
+        c.arrivals.try_reserve(requests.len()).map_err(|_| Error::Allocation)?;
+        c.queue.enqueue(requests)?;
+        c.arrivals.extend(requests.iter().map(|_| now));
+        Ok(())
     }
 
     /// Never retract a published command.
     pub fn cancel(&mut self, client: Client) -> Result<usize, Error> {
         let c = self.context(client)?;
         let count = c.queue.cancel_pending();
+        c.arrivals.clear();
+        c.stats.cancelled = c.stats.cancelled.saturating_add(count as u64);
         if c.remaining < c.weight {
             c.remaining = c.weight;
             self.cursor = (self.cursor + 1) % self.clients.len();
@@ -127,7 +164,7 @@ impl<'a> Engine<'a> {
     pub fn fault(&mut self) {
         self.lost = true;
         self.active = None;
-        for c in &mut self.clients { c.queue.fault(); }
+        for c in &mut self.clients { c.arrivals.clear(); c.queue.fault(); }
     }
 
     /// One observable transition. An unobserved completion at or beyond
@@ -154,6 +191,8 @@ impl<'a> Engine<'a> {
                 self.fault();
                 return Err(Error::InvalidCompletion);
             }
+            c.stats.completed = c.stats.completed.saturating_add(1);
+            c.stats.bytes = c.stats.bytes.saturating_add(bytes);
             self.active = None;
             return Ok(Event::Completed(c.client, ticket, bytes));
         }
@@ -161,9 +200,16 @@ impl<'a> Engine<'a> {
         for offset in 0..n {
             let index = (self.cursor + offset) % n;
             let c = &mut self.clients[index];
-            if c.queue.pending() == 0 { continue; }
-            let due = now.checked_add(self.delay).ok_or(Error::Range)?;
+            let Some(request) = c.queue.pending.front() else { continue };
+            let transfer = self.bytes_per_ms.map_or(0, |rate| request.bytes.div_ceil(rate));
+            let due = now.checked_add(self.delay).and_then(|t| t.checked_add(transfer)).ok_or(Error::Range)?;
+            let arrival = *c.arrivals.front().ok_or(Error::InvalidCompletion)?;
             if let Some(work) = c.queue.dispatch(now, self.timeout)? {
+                c.arrivals.pop_front();
+                let wait = now - arrival;
+                c.stats.dispatched = c.stats.dispatched.saturating_add(1);
+                c.stats.wait_ms = c.stats.wait_ms.saturating_add(wait);
+                c.stats.max_wait_ms = c.stats.max_wait_ms.max(wait);
                 let ticket = work.ticket();
                 self.active = Some(Flight { index, due, work });
                 c.remaining -= 1;
@@ -307,6 +353,34 @@ mod tests {
     }
 
     #[test]
+    fn bandwidth_waits_and_cancelled_arrivals_are_independent() {
+        for profile in PROFILES {
+            let src = vec![9; P*3];
+            let mut a = vec![0; P*3];
+            let mut b = vec![0; P];
+            assert!(matches!(Engine::with_bandwidth(profile, 1, 0, 6), Err(Error::Range)));
+            let mut e = Engine::with_bandwidth(profile, 1, PAGE*2, 6).unwrap();
+            let x = e.attach(&src, &mut a).unwrap();
+            let y = e.attach(&src, &mut b).unwrap();
+            e.enqueue(x, &[x.region(0,0,PAGE*3), x.region(0,0,PAGE)]).unwrap();
+            e.enqueue(y, &[y.region(0,0,PAGE)]).unwrap();
+            assert!(matches!(e.poll(1), Ok(Event::Submitted(..))));
+            assert_eq!(e.poll(3), Ok(Event::Waiting));
+            assert_eq!(e.cancel(y), Ok(1));
+            e.enqueue(y, &[y.region(0,0,PAGE)]).unwrap();
+            assert!(matches!(e.poll(4), Ok(Event::Completed(..))));
+            assert!(matches!(e.poll(4), Ok(Event::Submitted(..))));
+            assert!(matches!(e.poll(6), Ok(Event::Completed(..))));
+            assert!(matches!(e.poll(6), Ok(Event::Submitted(..))));
+            assert!(matches!(e.poll(8), Ok(Event::Completed(..))));
+            assert_eq!(e.statistics(x), Ok(Statistics { dispatched: 2, completed: 2,
+                bytes: PAGE*4, wait_ms: 7, max_wait_ms: 6, cancelled: 0 }));
+            assert_eq!(e.statistics(y), Ok(Statistics { dispatched: 1, completed: 1,
+                bytes: PAGE, wait_ms: 1, max_wait_ms: 1, cancelled: 1 }));
+        }
+    }
+
+    #[test]
     fn timeout_stops_other_clients_without_late_writes() {
         let src = vec![7; P];
         let mut a = vec![1; P];
@@ -317,6 +391,8 @@ mod tests {
         for c in [x,y] { e.enqueue(c, &[c.region(0,0,PAGE)]).unwrap(); }
         assert!(matches!(e.poll(0), Ok(Event::Submitted(..))));
         assert_eq!(e.poll(5), Err(Error::Lost));
+        assert_eq!(e.statistics(x).unwrap(), Statistics { dispatched: 1, ..Statistics::default() });
+        assert_eq!(e.statistics(y).unwrap(), Statistics::default());
         assert_eq!(e.retire(y), Err(Error::Lost));
         assert_eq!(e.poll(100), Err(Error::Lost));
         assert_eq!(e.enqueue(y, &[y.region(0,0,PAGE)]), Err(Error::Lost));

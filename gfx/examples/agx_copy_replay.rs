@@ -43,7 +43,7 @@ fn replay_frames(dir: &std::path::Path) {
     for profile in [Profile::AmdSdma52, Profile::IntelGen8Blt, Profile::NvidiaTuringCopy] {
         let mut a = vec![0; BYTES];
         let mut b = vec![0; BYTES];
-        let mut engine = Engine::new(profile, 2, 10).unwrap();
+        let mut engine = Engine::with_bandwidth(profile, 1, CHUNK, 10).unwrap();
         let x = engine.attach(&cpu, &mut a).unwrap();
         let y = engine.attach(&gpu, &mut b).unwrap();
         for c in [x, y] {
@@ -60,6 +60,10 @@ fn replay_frames(dir: &std::path::Path) {
         assert_eq!(engine.poll(40), Ok(Event::Idle));
         let mut previews = Vec::new();
         for (client, expected, name) in [(x, &cpu, "cpu"), (y, &gpu, "gpu")] {
+            let stats = engine.statistics(client).unwrap();
+            assert_eq!((stats.dispatched, stats.completed, stats.bytes), (10,10,BYTES as u64));
+            assert_eq!((stats.wait_ms, stats.max_wait_ms), if client == x { (180,36) } else { (200,38) });
+            println!("{profile:?} {name} queue wait {} ms total, {} ms maximum", stats.wait_ms, stats.max_wait_ms);
             let image = engine.output(client).unwrap();
             assert!(image == expected.as_slice());
             let mut pool = ImagePool::new(Capabilities::software(BYTES), 2*BYTES);

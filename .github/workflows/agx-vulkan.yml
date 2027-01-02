@@ -45,7 +45,7 @@ jobs:
         run: |
           c++ -std=c++17 -Wall -Wextra -Werror tools/agx-vulkan/test_adapter.cpp -o /tmp/agx-adapter-test
           /tmp/agx-adapter-test
-          AURORA_CAPTURE_DIR="$GITHUB_WORKSPACE/target/graphics-gallery" cargo test --locked -p aurora-gfx --test graphics_gallery
+          AURORA_CAPTURE_DIR="$GITHUB_WORKSPACE/target/graphics-gallery" cargo test --locked -p aurora-gfx --test graphics_gallery -- --nocapture
           AURORA_CAPTURE_DIR="$GITHUB_WORKSPACE/target/graphics-repeat" cargo test --locked -p aurora-gfx --lib --tests
           diff -qr target/graphics-gallery target/graphics-repeat
           AURORA_REPLAY_DIR="$GITHUB_WORKSPACE/target/graphics-gallery" cargo run --locked -p aurora-gfx --example agx_copy_replay

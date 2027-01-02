@@ -203,6 +203,35 @@ impl SoftwareQueue {
         })
     }
 
+    /// Sample a full image into an axis-aligned rectangle. Use the smallest
+    /// supplied level that does not require magnification on either axis.
+    /// Validate even unused levels before submitting any work.
+    pub fn sample_mips(&mut self, pool: &mut resources::ImagePool, source: resources::ImageHandle,
+                       levels: &[resources::ImageHandle], target: resources::ImageHandle,
+                       dst: render::Area, options: render::SamplingOptions) -> Result<(u64, usize), SubmitError> {
+        if levels.len() > 31 { return Err(SubmitError::InvalidRenderArea); }
+        let (l,t,r,b) = dst.bounds();
+        let (mut desc, target_desc) = pair(pool, source, target, options.color_space)?;
+        inside(dst, target_desc)?;
+        let mut chosen = (source, desc, 0);
+        for (i, &level) in levels.iter().enumerate() {
+            let (next, _) = pair(pool, level, target, options.color_space)?;
+            if (desc.width, desc.height) == (1,1) ||
+                (next.width, next.height) != ((desc.width/2).max(1), (desc.height/2).max(1)) {
+                return Err(SubmitError::InvalidRenderArea);
+            }
+            if desc.format != next.format || desc.color != next.color { return Err(SubmitError::Colors); }
+            if next.width as usize >= r-l && next.height as usize >= b-t {
+                chosen = (level, next, i+1);
+            }
+            desc = next;
+        }
+        let (from, size, lod) = chosen;
+        let src = render::Area::new(0,0,size.width as usize,size.height as usize)
+            .map_err(|_| SubmitError::InvalidRenderArea)?;
+        self.run(|| sample(pool, from, target, src, dst, options)).map(|serial| (serial, lod))
+    }
+
     /// Explicit color-space policy for software texture operations.
     /// Srgb filters and blends in linear light and converts between the images'
     /// encodings; Encoded takes the numbers as they are and wants both images
@@ -319,6 +348,17 @@ mod queue_tests {
         assert_eq!(pool.texture(first).unwrap().1, &[188,188,188,255, 0,0,255,128]);
         assert_eq!(pool.state(last), Ok(ShaderRead));
         assert_eq!(pool.texture(last).unwrap().1[3], 192);
+        let opts = render::SamplingOptions { blend: render::TextureBlend::Replace,
+            filter: render::Filter::Linear, color_space: render::ColorSpace::Srgb };
+        let area = |w| render::Area::new(0,0,w,1).unwrap();
+        assert_eq!(q.sample_mips(&mut pool, base, &[first,first], bad, area(2), opts),
+                   Err(SubmitError::InvalidRenderArea));
+        assert_eq!(q.submitted(), 1);
+        assert_eq!(q.sample_mips(&mut pool, base, &[first,last], bad, area(2), opts), Ok((2,1)));
+        assert_eq!(q.sample_mips(&mut pool, base, &[first,last], bad, area(1), opts), Ok((3,2)));
+        pool.barrier(bad, ImageBarrier { before: ColorAttachment, after: TransferSrc }).unwrap();
+        assert_eq!(&pool.bytes(bad).unwrap()[..4], pool.texture(last).unwrap().1);
+        assert_eq!(&pool.bytes(bad).unwrap()[4..], &[0,0,255,128]);
     }
 
     #[test]

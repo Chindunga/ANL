@@ -32,7 +32,7 @@ impl Provider for Fixtures {
             let k = i as u64 + 1;
             TaskRow {
                 pid: 21+i as u32, name: (*name).into(), owner: "alice".into(), state: "Ready",
-                cpu_ms: t*10*k, pages: 2048*k, files: k*32768, net: 0, can_end: false,
+                cpu_ms: t*10*k, pages: 2048*k, files: t*k*32768, net: t*k*1024, can_end: false,
                 surfaces: SurfaceUsage { buffers: k*524288, commits: t*k, copied: t*k*262144 },
             }
         }).collect();
@@ -106,6 +106,8 @@ fn renderer_gallery() {
         }
         d.handle(Event::Key(Key::SwitchTab(false)), &mut p);
         capture(&mut d, &format!("cpu-{tag}"));
+        d.handle(Event::Key(Key::Down), &mut p);
+        capture(&mut d, &format!("io-{tag}"));
         d.handle(Event::Key(Key::Char('g')), &mut p);
         capture(&mut d, &format!("processes-{tag}"));
         d.handle(Event::Key(Key::SwitchTab(false)), &mut p);
@@ -119,6 +121,21 @@ fn renderer_gallery() {
         assert!(d.back().px == overview, "overview must repaint exactly after GPU detail: {tag}");
         if tag == "dark" {
             d.handle(Event::Key(Key::Char('g')), &mut p);
+            {
+                // Synthetic gallery updates, not scanout or real frame intervals.
+                d.render();
+                let mut elapsed = Vec::with_capacity(60);
+                for sample in 241..=300 {
+                    p.tick = sample;
+                    let start = std::time::Instant::now();
+                    d.tick(1000 + sample*250, &mut p);
+                    std::hint::black_box(d.render());
+                    elapsed.push(start.elapsed().as_micros());
+                }
+                elapsed.sort_unstable();
+                println!("GPU monitor host tick+render (60 updates, us) p50={} p95={} max={}",
+                         elapsed[29], elapsed[56], elapsed[59]);
+            }
             p.tick = 484;
             d.tick(122000, &mut p);
             capture(&mut d, "gpu-unavailable");

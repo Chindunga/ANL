@@ -1125,7 +1125,23 @@ pub fn player_stage(w: f32, h: f32) -> (f32, f32, f32, f32) { (14.0, TITLE_H, w 
 /// Centre of the play / pause button.
 pub fn player_button(w: f32, h: f32) -> (f32, f32) { (w * 0.5, h - 38.0) }
 /// The moment under the pointer at `x`, for a track of `dur` ms.
-pub fn player_moment(w: f32, h: f32, x: f32, dur: u64) -> u64 { let (tx, _, tw) = player_track(w, h); (((x - tx) / tw).clamp(0.0, 1.0) as f64 * dur as f64) as u64 }
+pub fn player_moment(w: f32, h: f32, x: f32, dur: u64) -> u64 {
+    let (tx, _, tw) = player_track(w, h);
+    if tw <= 0.0 || dur == 0 || dur == u64::MAX { return 0; }
+    let fraction = ((x - tx) / tw).clamp(0.0, 1.0);
+    ((fraction as f64 * dur as f64) as u64).min(dur - 1)
+}
+
+#[test]
+fn player_scrub_stays_inside_the_last_frame() {
+    let seek = |x, dur| player_moment(248.0, 200.0, x, dur);
+    assert_eq!(seek(0.0, 1000), 0);
+    assert_eq!(seek(124.0, 1000), 500);
+    assert_eq!(seek(224.0, 1000), 999);
+    assert_eq!(seek(300.0, 1), 0);
+    assert_eq!(seek(300.0, 0), 0);
+    assert_eq!(seek(124.0, u64::MAX), 0);
+}
 /// Where a press takes the Player to another moment: the track, with its handle at either end.
 pub fn player_bar(w: f32, h: f32) -> Rect { let (x, y, tw) = player_track(w, h); Rect::new(x - 8.0, y - 12.0, tw + 16.0, 24.0) }
 /// The seek track: (x, y, width).
@@ -1195,9 +1211,10 @@ pub fn player_controls(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Col
     let frac = if s.dur_ms > 0 { (s.at() as f64 / s.dur_ms as f64).clamp(0.0, 1.0) as f32 } else { 0.0 };
     cv.fill_rrect(tx, ty - 2.0, tw, 4.0, 2.0, WHITE, 0.14);
     if frac > 0.0 { cv.fill_rrect(tx, ty - 2.0, (tw * frac).max(4.0), 4.0, 2.0, acc, 1.0); }
-    cv.fill_circle(tx + tw * frac, ty, 6.0, WHITE, 1.0);
+    if s.seekable() { cv.fill_circle(tx + tw * frac, ty, 6.0, WHITE, 1.0); }
     f.draw(cv, Face::Regular, T_SMALL, tx, ty + 22.0, &fmt_time(s.at()), ON_GLASS_DIM, 1.0, 0.0);
-    f.draw_right(cv, Face::Regular, T_SMALL, tx + tw, ty + 22.0, &fmt_time(s.dur_ms), ON_GLASS_DIM, 1.0);
+    let duration = if s.dur_ms == u64::MAX || s.dur_ms == 0 { String::from("—") } else { fmt_time(s.dur_ms) };
+    f.draw_right(cv, Face::Regular, T_SMALL, tx + tw, ty + 22.0, &duration, ON_GLASS_DIM, 1.0);
 
     // Play / pause.
     let (bx, by) = player_button(w, h);
@@ -1211,19 +1228,24 @@ pub fn player_controls(cv: &mut Canvas, f: &mut Fonts, s: &PlayerState, acc: Col
 
     // Format on the left, sync on the right.
     let fmt = if s.video_info.is_empty() { s.audio_info.clone() } else { s.video_info.clone() };
+    let room = (bx - 56.0).max(1.0);
+    let fmt = f.fit(Face::Regular, T_SMALL, &fmt, room, "…");
     f.draw(cv, Face::Regular, T_SMALL, 24.0, by - 4.0, &fmt, ON_GLASS, 1.0, 0.0);
     let sub = if s.audio_failed { String::from(tr("The sound failed; playing silently")) }
         else if s.video_info.is_empty() { s.output.clone() } else { s.audio_info.clone() };
+    let sub = f.fit(Face::Regular, T_LABEL, &sub, room, "…");
     f.draw(cv, Face::Regular, T_LABEL, 24.0, by + 12.0, &sub, ON_GLASS_DIM, 1.0, 0.0);
     let chip = if s.ended { String::from(tr("Finished")) }
         else if s.video_info.is_empty() { if s.playing { String::from(tr("Playing")) } else { String::from(tr("Paused")) } }
         else { tf("In sync · {} dropped", &[&s.dropped]) };
+    let chip = f.fit(Face::Semibold, 11.0, &chip, (room - 20.0).max(1.0), "…");
     let cw = f.measure(Face::Semibold, 11.0, &chip, 0.0) + 20.0;
     let cc = if s.ended { ON_GLASS_DIM } else { GREEN };
     cv.fill_rrect(w - 24.0 - cw, by - 15.0, cw, 22.0, 11.0, cc, 0.16);
     f.draw(cv, Face::Semibold, 11.0, w - 24.0 - cw + 10.0, by, &chip, mix(cc, WHITE, 0.35), 1.0, 0.0);
     if !s.video_info.is_empty() {
-        f.draw_right(cv, Face::Regular, T_LABEL, w - 24.0, by + 16.0, &s.output, ON_GLASS_DIM, 1.0);
+        let output = f.fit(Face::Regular, T_LABEL, &s.output, room, "…");
+        f.draw_right(cv, Face::Regular, T_LABEL, w - 24.0, by + 16.0, &output, ON_GLASS_DIM, 1.0);
     }
 }
 

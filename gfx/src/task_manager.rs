@@ -58,6 +58,8 @@ struct ProcessSample {
     surfaces: SurfaceUsage,
     traffic: Option<(u64, u64)>,
     cpu_ms: u64,
+    io: [u64; 2],
+    rates: [Option<u64>; 2],
     cpu_percent: Option<f32>,
 }
 
@@ -113,7 +115,13 @@ impl State {
                 let elapsed = row.cpu_ms.checked_sub(old.cpu_ms)?;
                 Some((100.0 * elapsed as f32 / (ms as f32 * (1.0 + snapshot.workers as f32))).min(100.0))
             });
-            ProcessSample { pid: row.pid, surfaces: row.surfaces, traffic, cpu_ms: row.cpu_ms, cpu_percent }
+            let io = [row.files, row.net];
+            let rates = core::array::from_fn(|i| prev.and_then(|(old, ms)| {
+                if row.cpu_ms < old.cpu_ms { return None; }
+                let delta = io[i].checked_sub(old.io[i])?;
+                u64::try_from(u128::from(delta) * 1000 / u128::from(ms)).ok()
+            }));
+            ProcessSample { io, rates, pid: row.pid, surfaces: row.surfaces, traffic, cpu_ms: row.cpu_ms, cpu_percent }
         }).collect();
         samples.sort_unstable_by_key(|v| v.pid);
         self.surface_samples = samples;
@@ -211,6 +219,15 @@ impl State {
         let sample = &self.surface_samples[i];
         if sample.cpu_ms != row.cpu_ms { return None; }
         sample.cpu_percent
+    }
+
+    /// File and network bytes per second. A process's file traffic can
+    /// include cached I/O and must not be counted as physical disk activity.
+    pub fn process_rates(&self, row: &crate::provider::TaskRow) -> [Option<u64>; 2] {
+        self.surface_samples.binary_search_by_key(&row.pid, |v| v.pid).ok()
+            .map(|i| &self.surface_samples[i])
+            .filter(|v| v.io == [row.files, row.net] && v.cpu_ms == row.cpu_ms)
+            .map_or([None; 2], |v| v.rates)
     }
 
     pub fn surface_values(&self, row: &crate::provider::TaskRow) -> [String; 3] {
@@ -837,12 +854,22 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
             chip(cv, f, l.page_button(next), label, pal.surface2, if enabled { pal.ink } else { pal.ink3 });
         }
     }
+    let summary_x = if pages > 1 { PAD + 163.0 } else { PAD };
+    let room = l.end().x - summary_x - 8.0;
+    let selected = s.snapshot.processes.iter().skip(start).take(l.capacity)
+        .find(|p| processes && s.selected == Some(p.pid) && room >= 210.0);
     let summary = if !s.message.is_empty() && l.w >= 620.0 { s.message.clone() }
         else if s.confirm.is_some() { String::from(tr("Confirm to end the process")) }
         else if let Some(verb) = s.asked { String::from(if verb == "stop" { tr("Confirm to stop the service") } else { tr("Confirm to restart the service") }) }
+        else if let Some(p) = selected {
+            let [files, net] = s.process_rates(p).map(|rate| rate.map_or_else(|| String::from("—"), rate_label));
+            let prefix = if pages > 1 { format!("{}/{}   ", page+1, pages) } else { String::new() };
+            format!("{prefix}{} {files}   {} {net}", tr("Files"), tr("Network"))
+        }
         else if pages > 1 { tf("Page {} of {}", &[&(page + 1), &pages]) }
         else { tf(if processes { "{} visible" } else if s.view == View::Services { "{} services" } else { "{} open" }, &[&count]) };
-    text(f, cv, if pages > 1 { PAD + 163.0 } else { PAD }, l.h - 19.0, &summary, pal.ink2);
+    let summary = if processes { f.fit(Face::Regular, T_SMALL, &summary, room.max(1.0), "…") } else { summary };
+    text(f, cv, summary_x, l.h - 19.0, &summary, pal.ink2);
 }
 
 #[cfg(test)]
@@ -988,6 +1015,24 @@ mod graphics_tests {
         u.replace(16384, 0);
         u.replace(8192, 0);
         assert_eq!(u, SurfaceUsage { buffers: 0, commits: 1, copied: 512 });
+    }
+
+    #[test]
+    fn process_io_rates_follow_pid_and_reject_counter_discontinuities() {
+        let mut s = State::default();
+        let row = |pid, cpu_ms, files, net| TaskRow { pid, cpu_ms, files, net, name: "test".into(),
+            owner: "alice".into(), state: "Ready", pages: 0, surfaces: SurfaceUsage::default(), can_end: false };
+        let snap = |processes| TaskSnapshot { processes, ..TaskSnapshot::default() };
+        s.sample(snap(alloc::vec![row(2,10,100,100),row(1,0,0,0)]), 0);
+        assert_eq!(s.process_rates(&row(2,10,100,100)), [None,None]);
+        s.sample(snap(alloc::vec![row(1,0,0,0),row(2,20,356,100)]), 250);
+        assert_eq!(s.process_rates(&row(2,20,356,100)), [Some(1024),Some(0)]);
+        s.sample(snap(alloc::vec![row(2,30,0,110)]), 750);
+        assert_eq!(s.process_rates(&row(2,30,0,110)), [None,Some(20)]);
+        s.sample(snap(alloc::vec![row(2,0,1,120)]), 1000);
+        assert_eq!(s.process_rates(&row(2,0,1,120)), [None,None]);
+        s.sample(snap(alloc::vec![row(2,2,2,130)]), 4000);
+        assert_eq!(s.process_rates(&row(2,2,2,130)), [None,None]);
     }
 
     #[test]
