@@ -6,7 +6,7 @@ use aurora_gfx::provider::{Found, Item, Provider, Run, TaskSnapshot, GraphicsAct
 use std::io::Write;
 
 #[derive(Default)]
-struct Fixtures { tick: u64 }
+struct Fixtures { tick: u64, bytes: u64 }
 
 impl Provider for Fixtures {
     fn user_name(&self) -> String { "alice".into() }
@@ -41,12 +41,12 @@ impl Provider for Fixtures {
             ram_used: (3400 + t*12)<<20, ram_total: 8<<30,
             heap_used: 24<<20, heap_total: 128<<20,
             disk_busy: Some(wave(3) as f32), disk_rates: Some((wave(3)<<19, wave(7)<<17)),
-            graphics: GraphicsActivity {
+            graphics: if t > 60 { GraphicsActivity::default() } else { GraphicsActivity {
                 frames: Some(frames), presented: Some(frames*98304), device: Some(wave(2)<<18),
                 layers: Some(wave(6)<<17), submits: Some(frames*2), transfers: Some(10+wave(7)),
-                framebuffer: Some(1280*800*4), backing: Some(12<<20),
+                framebuffer: Some(self.bytes), backing: Some(12<<20),
                 submit_wait: Some(18), transfer_wait: Some(6), driver: true, virgl_layers: true,
-            },
+            } },
             hardware: Some(HardwareSnapshot { cpu_model: "Aurora test system".into(), pci_functions: 9,
                 usb_devices: 2, audio_ready: true, ethernet: Some((Some(1000), 402, 218)) }),
             processes, ..Default::default()
@@ -72,7 +72,7 @@ fn capture(d: &mut Desktop, name: &str) {
 #[test]
 fn renderer_gallery() {
     for (w,h,dark,tag) in [(1280,800,false,"light"), (1280,800,true,"dark"), (640,480,false,"compact")] {
-        let mut p = Fixtures::default();
+        let mut p = Fixtures { tick: 0, bytes: (w*h*4) as u64 };
         let mut d = Desktop::new(w, h, common::fonts(), &mut p, Vec::new(), "08:30".into());
         d.dark = dark;
         if tag != "compact" {
@@ -87,6 +87,15 @@ fn renderer_gallery() {
             d.tick(1000 + second*1000, &mut p);
         }
         capture(&mut d, &format!("windows-{tag}"));
+        if tag == "compact" {
+            // Cold first composition, no intervening desktop render. Both live
+            // panes must contain actual window pixels inside the letterbox.
+            for x in [171, 468] {
+                let pixels = &d.back().px;
+                let center = pixels[195*w + x];
+                assert!((164..223).any(|y| pixels[y*w+x] != center), "blank preview at {x}");
+            }
+        }
         d.handle(Event::Key(Key::SwitchTab(false)), &mut p);
         d.handle(Event::Key(Key::Char('g')), &mut p);
         capture(&mut d, &format!("processes-{tag}"));
@@ -99,5 +108,11 @@ fn renderer_gallery() {
         d.handle(Event::Key(Key::Escape), &mut p);
         d.render();
         assert!(d.back().px == overview, "overview must repaint exactly after GPU detail: {tag}");
+        if tag == "dark" {
+            d.handle(Event::Key(Key::Char('g')), &mut p);
+            p.tick = 121;
+            d.tick(122000, &mut p);
+            capture(&mut d, "gpu-unavailable");
+        }
     }
 }

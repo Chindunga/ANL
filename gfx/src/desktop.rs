@@ -862,7 +862,9 @@ impl Desktop {
     fn settle_bodies(&mut self) {
         let mut any = false;
         self.redrawn.clear();
-        for i in 0..self.wins.len() {
+        // Compare source windows against their old pixels before taking live previews.
+        let manager = self.idx(App::TaskManager).filter(|&i| self.wins[i].diff);
+        for i in (0..self.wins.len()).filter(|&i| Some(i) != manager).chain(manager) {
             if !self.wins[i].diff { continue; }
             self.wins[i].diff = false;
             if self.wins[i].min { continue; }
@@ -870,6 +872,10 @@ impl Desktop {
             let t0 = tsc();
             let r = self.wins[i].r;
             let (bw, bh) = (r.w as usize, r.h as usize);
+            // Content damage can paint Task Manager before compose_under runs.
+            if Some(i) == manager && self.tasks.view == TaskView::Windows {
+                self.paint_sources(true);
+            }
             let old = self.wins[i].body.as_ref().filter(|b| (b.w, b.h) == (bw, bh)).map(|b| b.px.clone());
             self.render_body(i);
             let t1 = tsc();
@@ -4837,18 +4843,22 @@ impl Desktop {
         win.gen = win.gen.wrapping_add(1);
     }
 
-    /// Renders what changed, then has the compositor build the desktop layer: wallpaper, windows bottom to top,
-    /// then the chrome drawn here (focus outline, shelf, bar).
-    fn compose_under(&mut self) {
-        let top = self.wins.iter().rposition(|w| !w.min);
-        let tm = self.idx(App::TaskManager).filter(|&i| !self.wins[i].min);
-        let previews = tm.is_some_and(|i| self.wins[i].dirty) && self.tasks.view == TaskView::Windows;
+    fn paint_sources(&mut self, previews: bool) {
         for i in 0..self.wins.len() {
             let w = &self.wins[i];
             if w.app != App::TaskManager && (!w.min || previews) && (w.dirty || w.body.is_none()) {
                 self.render_body(i);
             }
         }
+    }
+
+    /// Renders what changed, then has the compositor build the desktop layer: wallpaper, windows bottom to top,
+    /// then the chrome drawn here (focus outline, shelf, bar).
+    fn compose_under(&mut self) {
+        let top = self.wins.iter().rposition(|w| !w.min);
+        let tm = self.idx(App::TaskManager).filter(|&i| !self.wins[i].min);
+        let previews = tm.is_some_and(|i| self.wins[i].dirty) && self.tasks.view == TaskView::Windows;
+        self.paint_sources(previews);
         if let Some(i) = tm {
             if self.wins[i].dirty || self.wins[i].body.is_none() { self.render_body(i); }
         }

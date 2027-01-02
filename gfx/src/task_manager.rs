@@ -432,9 +432,15 @@ fn graphics(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal) {
         let ink = colors[i];
         cv.fill_rrect(x, y, w, h, 11.0, pal.card, 1.0);
         cv.stroke_rrect(x, y, w, h, 11.0, 1.0, pal.hairline, 1.0);
-        let stacked = w < 200.0 && h >= 42.0;
-        text(f, cv, x+10.0, y+17.0, graphics_label(i), pal.ink2);
+        let title = graphics_label(i);
         let label = graphics_value(i, value);
+        let width = (w - 20.0).max(1.0);
+        let need = f.measure(Face::Semibold, T_SMALL, &label, 0.0);
+        let stacked = h >= 42.0 && (w < 200.0 || f.measure(Face::Regular, T_SMALL, title, 0.0) + need + 8.0 > width);
+        let room = if stacked { width } else { (width - need - 8.0).max(1.0) };
+        let title = f.fit(Face::Regular, T_SMALL, title, room, "…");
+        text(f, cv, x+10.0, y+17.0, &title, pal.ink2);
+        let label = f.fit(Face::Semibold, T_SMALL, &label, width, "…");
         let baseline = if stacked { 34.0 } else { 17.0 };
         f.draw_right(cv, Face::Semibold, T_SMALL, x+w-10.0, y+baseline, &label, ink, 1.0);
         let top = baseline + 11.0;
@@ -462,6 +468,12 @@ fn graphics(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal) {
         if axis {
             let caption = queue_wait(&s.snapshot, i)
                 .unwrap_or_else(|| format!("{} {}", tr("Peak"), graphics_value(i, Some(peak as u64))));
+            let ceiling = format!("0–{}", graphics_value(i, Some(scale as u64)));
+            let left = width - f.measure(Face::Regular, T_SMALL, &ceiling, 0.0) - 10.0;
+            if f.measure(Face::Regular, T_SMALL, &caption, 0.0) <= left {
+                f.draw_right(cv, Face::Regular, T_SMALL, x+w-10.0, y+h-7.0, &ceiling, pal.ink2, 1.0);
+            }
+            let caption = f.fit(Face::Regular, T_SMALL, &caption, width, "…");
             text(f, cv, x+10.0, y+h-7.0, &caption, pal.ink2);
         }
     }
