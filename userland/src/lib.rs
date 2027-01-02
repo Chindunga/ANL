@@ -1352,6 +1352,10 @@ pub mod drv {
         }
     }
     /// Tells the kernel the screen is now on the display.
+    /// Successful control queue requests since the last report, by class.
+    pub fn gpu_activity(submits: u32, transfers: u32) {
+        syscall(SYS_SCREEN, 12, u64::from(submits) | (u64::from(transfers) << 32));
+    }
     pub fn shown() { syscall(SYS_SCREEN, 2, 0); }
     /// GPU layers: tells the kernel this driver blends the layer over the screen (op 7).
     pub fn layers_on() -> bool { syscall(SYS_SCREEN, 7, 0) == 0 }

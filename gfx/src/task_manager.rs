@@ -67,12 +67,21 @@ pub struct State {
     pub detail_line: usize,
     pub snapshot: TaskSnapshot,
     history: Vec<Sample>,
+    graphics_history: Vec<Sample>,
+    pub gpu_detail: bool,
     pub next_preview: u64,
     pub next_sample: u64,
 }
 
 impl State {
     pub fn sample(&mut self, snapshot: TaskSnapshot, now: u64) {
+        if self.history.last().is_some_and(|s| s.at > now) {
+            self.history.clear();
+            self.graphics_history.clear();
+        }
+        self.graphics_history.retain(|sample| now.saturating_sub(sample.at) < WINDOW_MS);
+        if self.graphics_history.len() == HISTORY { self.graphics_history.remove(0); }
+        self.graphics_history.push(Sample { at: now, values: graphics_values(&snapshot).map(|v| v.map(|n| n as f32)) });
         self.history.retain(|sample| now.saturating_sub(sample.at) < WINDOW_MS);
         if self.history.len() == HISTORY { self.history.remove(0); }
         let rates = snapshot.disk_rates;
@@ -127,9 +136,13 @@ impl State {
     /// What the tiles of the view of performance show now, in their order.
     pub fn readings(&self) -> [(&'static str, String); TILES] {
         let s = &self.snapshot;
+        if self.gpu_detail {
+            let values = graphics_values(s);
+            return core::array::from_fn(|i| (graphics_label(i), graphics_value(i, values[i])));
+        }
         [("CPU", percent(s.system_cpu)), ("RAM", format!("{}, {}", percent(used_percent(s.ram_used, s.ram_total)), ram_label(s))), (tr("Disk activity"), percent(s.disk_busy)),
             (tr("Disk throughput"), s.disk_rates.map_or_else(|| String::from(tr("No physical storage data")), |(r, w)| format!("read {}, write {}", rate_label(r), rate_label(w)))),
-            ("GPU", percent(s.gpu_busy)), (tr("Hardware"), s.hardware.as_ref().map_or_else(|| String::from(tr("No hardware telemetry")), |h| format!("{}, {}", h.cpu_model.trim(), hardware(h).join(", "))))]
+            ("GPU", format!("{} · {} · G", percent(s.gpu_busy), graphics_value(2, s.graphics.frames))), (tr("Hardware"), s.hardware.as_ref().map_or_else(|| String::from(tr("No hardware telemetry")), |h| format!("{}, {}", h.cpu_model.trim(), hardware(h).join(", "))))]
     }
 
     /// The button under the processes: what it says, whether it waits for a second yes, and whether it can be used.
@@ -148,6 +161,7 @@ impl State {
     }
 
     pub fn tab(&mut self, view: View) {
+        self.gpu_detail = false;
         self.view = view;
         self.page = 0;
         self.window = 0;
@@ -226,6 +240,18 @@ fn chip(cv: &mut Canvas, f: &mut Fonts, r: Rect, label: &str, bg: Color, fg: Col
 
 fn activity(cv: &mut Canvas, f: &mut Fonts, layout: &Layout, s: &State, pal: &Pal) {
     let w = layout.w;
+    if s.view == View::Performance && s.gpu_detail {
+        let g = s.snapshot.graphics;
+        f.draw(cv, Face::Semibold, 25.0, PAD, 84.0, tr("GPU monitor"), pal.ink, 1.0, 0.0);
+        let mode = if g.virgl_layers { "GPU layers" } else if g.driver { "Display driver" } else { "Framebuffer" };
+        let fb = g.framebuffer.map(size_label).unwrap_or_else(|| String::from("—"));
+        text(f, cv, PAD, 109.0, &format!("{}  ·  {} {}", tr(mode), tr("Frame buffer"), fb), pal.ink2);
+        text(f, cv, PAD, 143.0, &format!("{}  {}", tr("Engine busy"), percent(s.snapshot.gpu_busy)), pal.ink);
+        if w >= 510.0 {
+            f.draw_right(cv, Face::Regular, T_SMALL, w-PAD, 143.0, tr("60 seconds  ·  1 s samples"), pal.ink2, 1.0);
+        }
+        return;
+    }
     if s.view == View::Performance {
         f.draw(cv, Face::Semibold, 25.0, PAD, 88.0, tr("Resource utilization"), pal.ink, 1.0, 0.0);
         if w >= 450.0 {
@@ -311,6 +337,70 @@ fn hardware(hw: &crate::provider::HardwareSnapshot) -> [String; 3] {
         }]
 }
 
+fn graphics_values(s: &TaskSnapshot) -> [Option<u64>; TILES] {
+    let g = s.graphics;
+    [g.submits, g.transfers, g.frames, g.presented, g.device, g.layers]
+}
+
+fn graphics_label(i: usize) -> &'static str {
+    tr(["3D submits", "Transfers", "Desktop", "Present", "To device", "Layers"][i])
+}
+
+fn graphics_value(i: usize, value: Option<u64>) -> String {
+    match (i, value) {
+        (_, None) => String::from("—"),
+        (0 | 1, Some(n)) => format!("{n}/s"),
+        (2, Some(n)) => format!("{n} fps"),
+        (_, Some(n)) => rate_label(n),
+    }
+}
+
+fn graphics(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal) {
+    let history = &s.graphics_history;
+    let colors = [ram_ink(pal), cpu_ink(pal), disk_ink(pal),
+        if pal.dark { 0x83BFFF } else { 0x1E63C4 }, cpu_ink(pal), ram_ink(pal)];
+    for (i, value) in graphics_values(&s.snapshot).into_iter().enumerate() {
+        let r = l.tile(i);
+        let (x, y, w, h) = (r.x, r.y, r.w, r.h);
+        let ink = colors[i];
+        cv.fill_rrect(x, y, w, h, 11.0, pal.card, 1.0);
+        cv.stroke_rrect(x, y, w, h, 11.0, 1.0, pal.hairline, 1.0);
+        let stacked = w < 200.0 && h >= 42.0;
+        text(f, cv, x+10.0, y+17.0, graphics_label(i), pal.ink2);
+        let label = graphics_value(i, value);
+        let baseline = if stacked { 34.0 } else { 17.0 };
+        f.draw_right(cv, Face::Semibold, T_SMALL, x+w-10.0, y+baseline, &label, ink, 1.0);
+        let top = baseline + 11.0;
+        if h < top + 18.0 { continue; }
+        let peak = history.iter().filter_map(|p| p.values[i]).reduce(f32::max);
+        let Some(peak) = peak else {
+            if w > 140.0 {
+                f.draw_centered(cv, Face::Regular, T_SMALL, x+w/2.0, y+(h+top)/2.0, tr("No samples"), pal.ink2, 1.0);
+            }
+            continue;
+        };
+        let mut scale = if i >= 3 { 16384.0 } else if i == 2 { 60.0 } else { 1.0 };
+        while scale < peak { scale *= 2.0; }
+        let axis = h >= top + 51.0 && w >= 165.0;
+        let area = Rect::new(x+10.0, y+top, w-20.0, h-top-if axis { 24.0 } else { 10.0 });
+        for n in 0..=6 {
+            let gx = area.x + area.w * n as f32 / 6.0;
+            cv.line(gx, area.y, gx, area.y+area.h, 1.0, pal.hairline, 1.0);
+        }
+        for n in 0..=2 {
+            let gy = area.y + area.h * n as f32 / 2.0;
+            cv.line(area.x, gy, area.x+area.w, gy, 1.0, pal.hairline, 1.0);
+        }
+        plot(cv, history, area, i, scale, ink, true);
+        if axis {
+            text(f, cv, x+10.0, y+h-7.0, &format!("{} {}", tr("Peak"), graphics_value(i, Some(peak as u64))), pal.ink2);
+        }
+    }
+    text(f, cv, PAD, l.h-13.0, if l.w >= 600.0 {
+        tr("Esc  ·  Overview     Rates show work per second. A dash means no counter.")
+    } else { tr("Esc  ·  Overview     —  No counter") }, pal.ink2);
+}
+
 fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal) {
     let snap = &s.snapshot;
     let ram = used_percent(snap.ram_used, snap.ram_total);
@@ -325,7 +415,7 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
         (1, "RAM", pct(ram), ram_label.as_str(), ram_ink(pal), ram.is_some()),
         (2, tr("Disk activity"), pct(snap.disk_busy), tr("Time servicing block I/O"), disk_ink(pal), snap.disk_busy.is_some()),
         (4, tr("Disk throughput"), String::new(), "", read_ink, snap.disk_rates.is_some()),
-        (3, "GPU", pct(snap.gpu_busy), tr("No engine counters from driver"), pal.ink2, snap.gpu_busy.is_some()),
+        (3, "GPU  ›", if snap.gpu_busy.is_some() { pct(snap.gpu_busy) } else { graphics_value(2, snap.graphics.frames) }, tr("Driver counters unavailable"), read_ink, snap.gpu_busy.is_some()),
         (6, tr("Hardware"), String::new(), "", pal.ink2, snap.hardware.is_some()),
     ].into_iter().enumerate() {
         let (x, y) = (l.tile(cell).x, l.tile(cell).y);
@@ -334,6 +424,16 @@ fn performance(cv: &mut Canvas, f: &mut Fonts, l: &Layout, s: &State, pal: &Pal)
         cv.fill_circle(x + 14.0, y + 16.0, 3.2, ink, 1.0);
         f.draw(cv, Face::Semibold, T_BODY, x + 24.0, y + 20.0, label, pal.ink, 1.0, 0.0);
         f.draw_right(cv, Face::Semibold, T_BODY, x + cw - 12.0, y + 20.0, &value, if available { ink } else { pal.ink2 }, 1.0);
+        if i == 3 && !available {
+            if ch >= 49.0 { text(f, cv, x+12.0, y+39.0, tr("Desktop frames"), pal.ink2); }
+            if ch >= 90.0 {
+                let area = Rect::new(x+12.0, y+48.0, cw-24.0, ch-74.0);
+                let scale = s.graphics_history.iter().filter_map(|a| a.values[2]).fold(60.0f32, f32::max);
+                plot(cv, &s.graphics_history, area, 2, scale, ink, true);
+            }
+            if ch > 68.0 { text(f, cv, x + 12.0, y + ch - 12.0, tr("G  ·  GPU monitor"), ink); }
+            continue;
+        }
         if i == 6 {
             if let Some(hw) = &snap.hardware {
                 let [inventory, audio, link] = hardware(hw);
@@ -414,13 +514,17 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
             match s.view {
                 View::Processes => tr("Scheduler data · refreshed once a second"),
                 View::Windows => tr("Live previews · select to switch or restore"),
-                View::Performance => tr("Live history · sampled about once a second"),
+                View::Performance if s.gpu_detail => tr("Esc  ·  Back to performance"),
+                View::Performance => tr("G  ·  Open GPU monitor"),
                 View::Services if s.detail.is_some() => tr("Space or Esc goes back to the list"),
                 View::Services => tr("Enter restarts · S starts or stops · Space shows details"),
             },
             pal.ink2, 1.0);
     }
-    if s.view == View::Performance { performance(cv, f, &l, s, pal); return; }
+    if s.view == View::Performance {
+        if s.gpu_detail { graphics(cv, f, &l, s, pal); } else { performance(cv, f, &l, s, pal); }
+        return;
+    }
     let count = s.count(windows.len());
     let page = l.page(s.page, count);
     let start = page * l.capacity;
@@ -629,5 +733,32 @@ mod tests {
         assert_ne!(cv.px[11 * 76 + 37], WHITE);
         assert_eq!(cv.px[11 * 76 + 54], WHITE);
         assert_eq!(cv.px[11 * 76 + 66], BLACK);
+    }
+}
+
+#[cfg(test)]
+mod graphics_tests {
+    use super::*;
+    #[test]
+    fn graphics_history_tracks_zero_gaps_and_navigation() {
+        let mut state = State::default();
+        let mut snapshot = TaskSnapshot::default();
+        snapshot.graphics.submits = Some(0);
+        snapshot.graphics.frames = Some(47);
+        snapshot.graphics.presented = Some(1048576);
+        state.sample(snapshot, 1000);
+        state.tab(View::Performance);
+        state.gpu_detail = true;
+        let readings = state.readings();
+        assert_eq!(readings[0].1, "0/s");
+        assert_eq!(readings[1].1, "—");
+        assert_eq!(readings[2].1, "47 fps");
+        assert_eq!(readings[3].1, "1.0 MiB/s");
+        assert_eq!(state.snapshot.gpu_busy, None);
+        state.sample(TaskSnapshot::default(), 61000);
+        assert_eq!(state.graphics_history.len(), 1);
+        assert_eq!(state.graphics_history[0].values, [None; 6]);
+        state.tab(View::Processes);
+        assert!(!state.gpu_detail);
     }
 }

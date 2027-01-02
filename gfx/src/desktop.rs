@@ -4658,7 +4658,9 @@ impl Desktop {
         let l = TaskLayout::new(r.w, r.h, rows);
         if let Some(tab) = TaskView::ALL.into_iter().find(|&tab| l.tabs(tab).contains(x, y)) {
             self.task_tab(tab, p);
-        } else if view != TaskView::Performance {
+        } else if view == TaskView::Performance {
+            if !self.tasks.gpu_detail && l.tile(4).contains(x, y) { self.tasks.gpu_detail = true; }
+        } else {
             let apps = self.task_windows();
             let count = self.tasks.count(apps.len());
             let start = l.page(self.tasks.page, count) * l.capacity;
@@ -4710,6 +4712,8 @@ impl Desktop {
                 }
                 self.tasks.detail_top = match k { Key::Up => at.saturating_sub(1), Key::Down => at + 1, Key::PageUp => at.saturating_sub(fit), Key::PageDown => at + fit, Key::Home => 0, _ => most }.min(most);
             }
+            Key::Char('g' | 'G') if view == TaskView::Performance => self.tasks.gpu_detail = !s.gpu_detail,
+            Key::Escape if view == TaskView::Performance && s.gpu_detail => self.tasks.gpu_detail = false,
             Key::Escape => self.close(App::TaskManager),
             _ if view == TaskView::Performance => return Redraw::None,
             Key::PageUp | Key::PageDown => self.task_page(&l, count, k == Key::PageDown),

@@ -181,6 +181,20 @@ impl ServiceRow {
     pub fn up(&self) -> bool { matches!(self.state.as_str(), "running" | "starting" | "backoff" | "waiting" | "idle") }
 }
 
+/// Display pipeline rates. Driver operation counts do not imply engine occupancy.
+#[derive(Clone, Copy, Default)]
+pub struct GraphicsActivity {
+    pub frames: Option<u64>,
+    pub presented: Option<u64>,
+    pub device: Option<u64>,
+    pub layers: Option<u64>,
+    pub submits: Option<u64>,
+    pub transfers: Option<u64>,
+    pub framebuffer: Option<u64>,
+    pub driver: bool,
+    pub virgl_layers: bool,
+}
+
 #[derive(Default)]
 pub struct TaskSnapshot {
     pub system_cpu: Option<f32>,
@@ -192,6 +206,7 @@ pub struct TaskSnapshot {
     pub disk_rates: Option<(u64, u64)>,
     /// GPU-engine busy time only, never compositor or scanout activity.
     pub gpu_busy: Option<f32>,
+    pub graphics: GraphicsActivity,
     pub hardware: Option<HardwareSnapshot>,
     pub worker_cpu: Option<u8>,
     pub workers: usize,

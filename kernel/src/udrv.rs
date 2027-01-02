@@ -284,7 +284,14 @@ pub fn screen(pid: u32, op: u64, value: u64) -> u64 {
             to_device(r.x0, r.y0, r.x1, r.y1);
             (r.x0 as u64) | (r.y0 as u64) << 16 | (r.x1 as u64) << 32 | (r.y1 as u64) << 48
         }
-        2 => { s.owner = pid; 0 }
+        2 => { s.gpu_ops = None; s.owner = pid; 0 }
+        // Batches are informational only. Only the active display owner can report.
+        12 if pid != 0 && s.owner == pid => {
+            let (a, b) = s.gpu_ops.get_or_insert((0, 0));
+            *a = a.saturating_add(value & 0xffff_ffff);
+            *b = b.saturating_add(value >> 32);
+            0
+        }
         // The driver composes GPU layers (`video::layer`): desktopd may lift a dragged window onto one.
         7 => { crate::video::layer::DRIVER.store(pid, core::sync::atomic::Ordering::Relaxed); 0 }
         _ => u64::MAX,
@@ -570,7 +577,7 @@ pub fn ended(pid: u32) -> DmaStop {
     drop(g.irqs); // its messages stop, and the vector or line is free again
     let bdf = (g.bus, g.dev, g.func);
     let stopped = stop_dma(bdf);
-    if g.display { without_interrupts(|| { let mut s = SCREEN.lock(); if s.owner == pid { s.owner = 0; s.announced = false; } }); }
+    if g.display { without_interrupts(|| { let mut s = SCREEN.lock(); if s.owner == pid { s.owner = 0; s.gpu_ops = None; s.announced = false; } }); }
     if stopped { DmaStop::Stopped } else { unsure(bdf); DmaStop::Unsure }
 }
 

@@ -1,6 +1,8 @@
 //! System resource accounting. Block requests are issued synchronously on CPU 0.
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use x86_64::instructions::interrupts;
+use aurora_gfx::provider::GraphicsActivity;
+use crate::video::{layer, stats, SCREEN};
 
 static IDLE_START: AtomicU64 = AtomicU64::new(0);
 static IDLE_TSC: AtomicU64 = AtomicU64::new(0);
@@ -71,16 +73,28 @@ impl Drop for BlockIo {
 #[derive(Default)]
 pub struct Recorder {
     last: Option<Counters>,
+    graphics: GraphicsActivity,
     cpu: Option<f32>,
     disk: Option<f32>,
     rates: Option<(u64, u64)>,
 }
 
 #[derive(Clone, Copy)]
-struct Counters { ms: u64, tsc: u64, idle: u64, disk: u64, read: u64, written: u64 }
+struct Counters {
+    owner: u32, ops: Option<(u64, u64)>, frames: u64, presented: u64, device: u64,
+    layers: u64, layered: bool, framebuffer: Option<u64>, ms: u64, tsc: u64, idle: u64, disk: u64, read: u64, written: u64 }
 impl Counters {
     fn now(ms: u64) -> Self {
-        Self { ms, tsc: stamp(), idle: IDLE_TSC.load(Relaxed), disk: DISK_TSC.load(Relaxed),
+        let (owner, ops, framebuffer) = interrupts::without_interrupts(|| {
+            let screen = SCREEN.lock();
+            let bytes = u64::from(screen.stride.max(screen.w)).checked_mul(u64::from(screen.h))
+                .and_then(|n| n.checked_mul(4)).filter(|n| *n > 0);
+            (screen.owner, screen.gpu_ops, bytes)
+        });
+        Self { owner, ops, framebuffer, frames: stats::get(&stats::FRAMES),
+            presented: stats::get(&stats::PRESENTED), device: stats::get(&stats::DEVICE),
+            layers: layer::BYTES.load(Relaxed), layered: owner != 0 && layer::DRIVER.load(Relaxed) == owner,
+            ms, tsc: stamp(), idle: IDLE_TSC.load(Relaxed), disk: DISK_TSC.load(Relaxed),
             read: DISK_READ_BYTES.load(Relaxed), written: DISK_WRITE_BYTES.load(Relaxed) }
     }
 }
@@ -106,6 +120,18 @@ impl Recorder {
             let per_second = |delta: u64| delta.saturating_mul(1000) / interval;
             self.rates = disk_seen.then(|| (per_second(now.read.saturating_sub(prev.read)),
                 per_second(now.written.saturating_sub(prev.written))));
+            let rate = |new: u64, old: u64| new.checked_sub(old).map(per_second);
+            let same = now.owner != 0 && now.owner == prev.owner;
+            let ops = now.ops.zip(prev.ops).filter(|_| same);
+            self.graphics = GraphicsActivity {
+                frames: rate(now.frames, prev.frames),
+                presented: rate(now.presented, prev.presented),
+                device: if same { rate(now.device, prev.device) } else { None },
+                layers: if same && now.layered && prev.layered { rate(now.layers, prev.layers) } else { None },
+                submits: ops.and_then(|(n, p)| rate(n.0, p.0)),
+                transfers: ops.and_then(|(n, p)| rate(n.1, p.1)),
+                framebuffer: now.framebuffer, driver: now.owner != 0, virgl_layers: now.layered,
+            };
             self.last = Some(now);
             #[cfg(feature = "test-serial")]
             {
@@ -119,6 +145,12 @@ impl Recorder {
                     "performance-live: cpu={:?} ram_used_bytes={} ram_total_bytes={} online_cpus={}",
                     self.cpu, data.ram_used, data.ram_total, data.workers + 1));
             }
+        }
+        data.graphics = self.graphics;
+        if let Some(current) = self.last {
+            data.graphics.framebuffer = current.framebuffer;
+            data.graphics.driver = current.owner != 0;
+            data.graphics.virgl_layers = current.layered;
         }
         data.system_cpu = self.cpu;
         data.disk_busy = self.disk;

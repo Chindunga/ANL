@@ -130,6 +130,7 @@ const DRAW_FLIP_TEX: bool = true;
 const QSIZE: u16 = 64;
 
 struct Gpu {
+    submits: u32, transfers: u32,
     common: u64, notify: u64,
     desc: u64, avail: u64, used: u64, qphys: u64, size: u16, next: u16, seen: u16,
     req: u64, req_phys: u64, resp: u64, resp_phys: u64,
@@ -255,7 +256,8 @@ impl Gpu {
         // Device acceptance is not completion for 3D commands. Fence every
         // transfer/draw before touching backing memory, reusing resources or
         // presenting a result. A 2D transfer feeding 3D also needs completion.
-        let fenced = matches!(rd32(self.req), TRANSFER_TO_HOST_3D | TRANSFER_FROM_HOST_3D | SUBMIT_3D)
+        let opcode = rd32(self.req);
+        let fenced = matches!(opcode, TRANSFER_TO_HOST_3D | TRANSFER_FROM_HOST_3D | SUBMIT_3D)
             || self.gpu && rd32(self.req) == TRANSFER_TO_HOST_2D;
         let expected = if fenced {
             self.fence = self.fence.checked_add(1).unwrap_or_else(|| exit(fail("GPU fence space exhausted")));
@@ -300,6 +302,14 @@ impl Gpu {
             exit(fail("malformed GPU response or incorrect completion fence"));
         }
         self.seen = self.seen.wrapping_add(1);
+        if ty == OK_NODATA {
+            match opcode {
+                SUBMIT_3D => self.submits = self.submits.saturating_add(1),
+                TRANSFER_TO_HOST_2D | TRANSFER_TO_HOST_3D | TRANSFER_FROM_HOST_3D =>
+                    self.transfers = self.transfers.saturating_add(1),
+                _ => {}
+            }
+        }
         ty
     }
 
@@ -959,7 +969,7 @@ fn main() -> i32 {
     for b in bars.iter() { if b.is_some() { nbars += 1; } }
     Line::new().s("[ ok ] virtio-gpu: pid ").u(pid()).s(", device bus ").u(dev.bus as u64).s(" slot ").u(dev.dev as u64).s(" fn ").u(dev.func as u64)
         .s(", virtio 1.0 capabilities in ").u(nbars).s(" BAR(s), control queue polled, cpu").u(cpu()).say();
-    let mut g = Gpu { common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
+    let mut g = Gpu { submits: 0, transfers: 0, common, notify, desc: qva, avail: qva + 4096, used: qva + 8192, qphys, size: QSIZE, next: 0, seen: 0,
         req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, fence: 0, screen, w, h, stride, device, mirrors: 0,
         on: 0, pending: 0, modes: [(0, 0); 16], ext: 0, ext_x: [0; 16], dark: 0,
         virgl: false, edid: false, offered: 0, gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0, cs: 0, blend: false,
@@ -972,6 +982,9 @@ fn main() -> i32 {
         // Display hot plug, four times a second (the control queue is polled; so is the event register).
         if uptime_ms() >= next_look {
             next_look = uptime_ms() + LOOK_MS;
+            drv::gpu_activity(g.submits, g.transfers);
+            g.submits = 0;
+            g.transfers = 0;
             g.hot_plug();
             g.answers();
         }

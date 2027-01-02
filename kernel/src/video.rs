@@ -39,12 +39,14 @@ pub struct Screen {
     /// Set after wake from sleep: the driver must set the device up again.
     pub reset: bool,
     /// Driver pid that showed the buffer, and how many updates it has taken.
+    /// Driver reports, valid for the current display owner only.
+    pub gpu_ops: Option<(u64, u64)>,
     pub owner: u32, pub flushes: u64, pub announced: bool,
     pub phys: u64, pub w: u32, pub h: u32,
     /// Pixels from one row to the next (at least `w`; wider leaves room for an extended display).
     pub stride: u32,
 }
-pub static SCREEN: crate::klock::Mutex<Screen> = crate::klock::Mutex::new(Screen { damage: None, regions: Damage::new(0, 0), reset: false, owner: 0, flushes: 0, announced: false, phys: 0, w: 0, h: 0, stride: 0 });
+pub static SCREEN: crate::klock::Mutex<Screen> = crate::klock::Mutex::new(Screen { damage: None, regions: Damage::new(0, 0), reset: false, gpu_ops: None, owner: 0, flushes: 0, announced: false, phys: 0, w: 0, h: 0, stride: 0 });
 
 /// An extended output (docs/GRAPHICS.md): the driver output it is on, the size it shows, and where it stands:
 /// on `side` (`aurora_gfx::compositor::Side`) of output `of` (0 the primary), moved `along` pixels along that edge.
