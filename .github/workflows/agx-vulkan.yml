@@ -39,6 +39,8 @@ jobs:
         run: |
           rustc --edition=2021 --test userland/src/bin/virtio-gpu/queue.rs -o /tmp/gpu-queue
           /tmp/gpu-queue
+      - name: Check incomplete JPEG frames
+        run: cargo test --locked -p aurora-media --lib incomplete_progressive_frames_stop_before_decode
       - name: Check AGX, CTS report parsing and both API profiles
         run: |
           c++ -std=c++17 -Wall -Wextra -Werror tools/agx-vulkan/test_adapter.cpp -o /tmp/agx-adapter-test

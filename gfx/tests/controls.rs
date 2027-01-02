@@ -357,7 +357,7 @@ fn the_reader_says_where_it_is_once_and_what_came_of_it() {
     for t in 1..5 { d.tick(t * 1000, p); }
     assert_eq!(said(&mut d), [""; 0]);
     key(&mut d, p, Key::Down);
-    assert_eq!(said(&mut d), ["prog2, list item, PID 2, alice, ready, 5 ms of CPU, selected, 2 of 30"]);
+    assert_eq!(said(&mut d), ["prog2, list item, PID 2, alice, ready, 5 ms of CPU, CPU 0.0%, selected, 2 of 30"]);
     key(&mut d, p, Key::Enter);
     assert_eq!(said(&mut d), ["End PID 2? Confirm to proceed."]);
     assert_eq!(d.caption, "End PID 2? Confirm to proceed.");

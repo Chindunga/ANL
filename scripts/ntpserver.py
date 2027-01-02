@@ -1,6 +1,6 @@
 """A time server for the tests, written from RFC 5905 apart from the system's own code (`netproto::ntp`): it says what
 time it is on this computer, or is wrong in the way `mode` says."""
-import socket, struct, threading, time
+import calendar, socket, struct, threading, time
 
 TO_1970 = 2208988800
 
@@ -33,7 +33,8 @@ class Server(threading.Thread):
             if mode == "forged": mine = bytes(b ^ 0xFF for b in mine)
             if mode == "busy": leap, stratum, name = 3, 0, b"RATE"
             if mode == "unset": leap = 3
-            if mode == "old": now -= 27 * 365.25 * 86400
+            # Always report a moving clock in 1999, independent of the host year.
+            if mode == "old": now = calendar.timegm((1999, 6, 15, 0, 0, 0)) + now % 86400
             if mode == "torn": now += 3600 * len(self.asked)
             # Version and "from a server"; how far it is from a clock that knows: 1/64 s there and back, 1/64 s in doubt.
             head = struct.pack(">BBbbII4s", leap << 6 | 4 << 3 | 4, stratum, 6, -20, 1024, 1024, name)

@@ -28,11 +28,13 @@ The hardware checklist below is deferred. The disabled physical copy backend sta
    choosing the lowest extra area. Run further frame pacing benchmarks under QEMU.
 6. **Multimedia.** In a seekable Player, keys 0 through 9 jump to tenths of
    the duration. End seeks to the final millisecond. Arrow seeks saturate.
-   Continue software codec timeout analysis and player UI work separately.
+   The JPEG decoder now rejects missing end markers before decoding. Both
+   recorded media fuzz timeout inputs are regression tests. Continue player UI work.
 7. **Testing.** The AGX workflow compares two independent software gallery runs,
    including CPU and shelf views. This catches nondeterminism. Compare to a
    reviewed previous build for appearance changes. The prior 64ac6b3 GPU boot
-   suite passed. The separate clock test and media fuzz timeout remain open.
+   suite passed. The clock fixture now uses a fixed 1999 date with a moving time of day.
+   Recheck clock and media fuzz results for this build before closing those failures.
 
 ## Deferred physical validation
 
