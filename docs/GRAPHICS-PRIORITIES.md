@@ -8,8 +8,10 @@ The hardware checklist below is deferred. The disabled physical copy backend sta
 1. **Graphics drivers.** The native copy scheduler admits up to 64 pending validated
    requests for one engine and one active submission. It preserves mappings on
    timeout and requires external quiescence before recovery. It does not publish
-   rings or supply a hardware interrupt handler. Next, connect it to a simulated
-   asynchronous transport with cancellation and competing clients.
+   rings or supply a hardware interrupt handler. The CPU transport in copy::simulation now rotates between up to 16
+   clients, validates decoded packets and checks cancellation and deadlines.
+   Next add weighted service budgets and independent client retirement.
+   Hardware execution and Moore Threads packet support remain deferred.
 2. **AGX.** SoftwareQueue::generate_mips takes preallocated consecutive levels,
    checks all descriptors up front and uses alpha-aware linear filtering. A single
    serial covers the chain. Odd dimensions halve with truncation to at least one
@@ -34,7 +36,8 @@ The hardware checklist below is deferred. The disabled physical copy backend sta
    including CPU and shelf views. This catches nondeterminism. Compare to a
    reviewed previous build for appearance changes. The prior 64ac6b3 GPU boot
    suite passed. The clock fixture now uses a fixed 1999 date with a moving time of day.
-   Recheck clock and media fuzz results for this build before closing those failures.
+   The clock and media fuzz checks passed on e2d8131. The updates smoke
+   test required one retry on that commit.
 
 ## Deferred physical validation
 

@@ -48,7 +48,7 @@ jobs:
           AURORA_CAPTURE_DIR="$GITHUB_WORKSPACE/target/graphics-gallery" cargo test --locked -p aurora-gfx --test graphics_gallery
           AURORA_CAPTURE_DIR="$GITHUB_WORKSPACE/target/graphics-repeat" cargo test --locked -p aurora-gfx --lib --tests
           diff -qr target/graphics-gallery target/graphics-repeat
-          cargo run --locked -p aurora-gfx --example agx_copy_replay
+          AURORA_REPLAY_DIR="$GITHUB_WORKSPACE/target/graphics-gallery" cargo run --locked -p aurora-gfx --example agx_copy_replay
           python3 -B tools/agx-vulkan/test_cts.py
           python3 -B tools/agx-vulkan/test_inventory.py
           bash scripts/test-agx-vulkan.sh 1.3 cpu

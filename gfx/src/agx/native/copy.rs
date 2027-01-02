@@ -6,6 +6,7 @@
 //! memory, make an IOMMU domain, start a device, or accept client-supplied packets.
 //! A lost queue cannot release registrations; the service must stop the engine,
 //! block DMA and invalidate the GPU VM before discarding its metadata.
+pub mod simulation;
 use alloc::vec::Vec;
 use super::packets;
 use crate::agx::{resources, sync};
