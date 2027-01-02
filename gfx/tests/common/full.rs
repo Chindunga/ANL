@@ -90,7 +90,7 @@ impl Provider for Full {
         }
     }
     fn task_snapshot(&mut self) -> TaskSnapshot {
-        let row = |pid, can_end| TaskRow { pid, name: format!("prog{pid}"), owner: "alice".into(), state: "ready", cpu_ms: 5, pages: 9, files: 0, net: 0, can_end };
+        let row = |pid, can_end| TaskRow { pid, surfaces: Default::default(), name: format!("prog{pid}"), owner: "alice".into(), state: "ready", cpu_ms: 5, pages: 9, files: 0, net: 0, can_end };
         TaskSnapshot { processes: (0..30).map(|i| row(i + 1, i > 0)).collect(), hardware: Some(HardwareSnapshot::default()), ..TaskSnapshot::default() }
     }
     fn file_do(&mut self, what: FileDo, path: &str, to: &str) -> Result<bool, String> {

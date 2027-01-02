@@ -20,6 +20,15 @@ impl Provider for System {
     fn sphere_note(&mut self, _: &str) -> String { String::new() }
     fn about(&mut self) -> Vec<(String, String)> { Vec::new() }
     fn complete(&self, _: &str) -> Vec<String> { Vec::new() }
+    fn task_snapshot(&mut self) -> aurora_gfx::provider::TaskSnapshot {
+        use aurora_gfx::provider::{SurfaceUsage, TaskRow, TaskSnapshot};
+        let row = TaskRow {
+            pid: 17, name: "Canvas".into(), owner: "alice".into(), state: "Ready",
+            cpu_ms: 20, pages: 1024, files: 0, net: 0, can_end: false,
+            surfaces: SurfaceUsage { buffers: 1024 * 768 * 4, commits: 8, copied: 1 << 24 },
+        };
+        TaskSnapshot { processes: vec![row], ..Default::default() }
+    }
     fn services(&mut self) -> Vec<ServiceRow> {
         let own = ServiceRow { name: "sync".into(), state: if self.stopped { "stopped" } else { "running" }.into(), note: "(pid 90)".into(), own: true };
         vec![own.clone(), ServiceRow { state: "running".into(), own: false, ..own }]
