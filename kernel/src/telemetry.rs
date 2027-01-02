@@ -89,6 +89,10 @@ impl Counters {
             let screen = SCREEN.lock();
             let bytes = u64::from(screen.stride.max(screen.w)).checked_mul(u64::from(screen.h))
                 .and_then(|n| n.checked_mul(4)).filter(|n| *n > 0);
+            let bytes = bytes.or_else(|| {
+                let n = stats::get(&stats::BOOT_BUFFER);
+                (n != 0).then_some(n)
+            });
             (screen.owner, screen.gpu_ops, bytes)
         });
         Self { owner, ops, framebuffer, frames: stats::get(&stats::FRAMES),

@@ -83,6 +83,7 @@ pub fn pointer_onto_outputs(x: i32, y: i32, w: usize, h: usize) -> (i32, i32) {
 /// and from a RAM screen to the device (what the display driver was told to send).
 pub mod stats {
     use core::sync::atomic::{AtomicU64, Ordering};
+    pub static BOOT_BUFFER: AtomicU64 = AtomicU64::new(0);
     pub static FRAMES: AtomicU64 = AtomicU64::new(0);
     pub static WHOLE: AtomicU64 = AtomicU64::new(0);
     pub static PULLED: AtomicU64 = AtomicU64::new(0);

@@ -111,3 +111,30 @@ fn details_scroll_and_the_buttons_do_what_they_say() {
     click(&mut d, &mut p, l.action(2));
     assert_eq!(d.trace.last().map(String::as_str), Some("tasks: back to the services"));
 }
+
+#[test]
+fn gpu_monitor_opens_by_pointer_and_key_and_returns_to_overview() {
+    let mut p = System::default();
+    let mut d = desktop(&mut p);
+    for _ in 0..3 { d.handle(Event::Key(Key::SwitchTab(false)), &mut p); }
+    d.render();
+    assert_eq!(d.trace.last().map(String::as_str), Some("tasks: performance"));
+    let w = d.wins.iter().find(|w| w.app == App::TaskManager).unwrap().r;
+    let tile = aurora_gfx::task_manager::Layout::new(w.w, w.h, false).tile(4);
+    d.handle(Event::Pointer { x: (w.x + tile.x + tile.w/2.0) as i32,
+        y: (w.y + tile.y + tile.h/2.0) as i32 }, &mut p);
+    d.handle(Event::Button(true), &mut p);
+    d.handle(Event::Button(false), &mut p);
+    d.render();
+    assert_eq!(d.trace.last().map(String::as_str), Some("tasks: gpu monitor"));
+    let detail = d.back().px.clone();
+    d.handle(Event::Key(Key::Escape), &mut p);
+    d.render();
+    assert_eq!(d.trace.last().map(String::as_str), Some("tasks: performance"));
+    assert!(d.back().px != detail);
+    d.handle(Event::Key(Key::Char('g')), &mut p);
+    d.render();
+    assert_eq!(d.trace.last().map(String::as_str), Some("tasks: gpu monitor"));
+    assert!(d.back().px == detail);
+    assert!(p.asked.is_empty());
+}

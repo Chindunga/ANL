@@ -4659,7 +4659,10 @@ impl Desktop {
         if let Some(tab) = TaskView::ALL.into_iter().find(|&tab| l.tabs(tab).contains(x, y)) {
             self.task_tab(tab, p);
         } else if view == TaskView::Performance {
-            if !self.tasks.gpu_detail && l.tile(4).contains(x, y) { self.tasks.gpu_detail = true; }
+            if !self.tasks.gpu_detail && l.tile(4).contains(x, y) {
+                self.tasks.gpu_detail = true;
+                self.trace.push(String::from("tasks: gpu monitor"));
+            }
         } else {
             let apps = self.task_windows();
             let count = self.tasks.count(apps.len());
@@ -4712,8 +4715,11 @@ impl Desktop {
                 }
                 self.tasks.detail_top = match k { Key::Up => at.saturating_sub(1), Key::Down => at + 1, Key::PageUp => at.saturating_sub(fit), Key::PageDown => at + fit, Key::Home => 0, _ => most }.min(most);
             }
-            Key::Char('g' | 'G') if view == TaskView::Performance => self.tasks.gpu_detail = !s.gpu_detail,
-            Key::Escape if view == TaskView::Performance && s.gpu_detail => self.tasks.gpu_detail = false,
+            Key::Char('g' | 'G') if view == TaskView::Performance => {
+                self.tasks.gpu_detail = !s.gpu_detail;
+                self.trace.push(String::from(if self.tasks.gpu_detail { "tasks: gpu monitor" } else { "tasks: performance" }));
+            }
+            Key::Escape if view == TaskView::Performance && s.gpu_detail => self.task_tab(view, p),
             Key::Escape => self.close(App::TaskManager),
             _ if view == TaskView::Performance => return Redraw::None,
             Key::PageUp | Key::PageDown => self.task_page(&l, count, k == Key::PageDown),

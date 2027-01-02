@@ -294,6 +294,9 @@ extern "C" fn kernel_main(old: u64, new: u64, size: u64) -> Status {
         // driver after boot services exit. Without a match, output is serial-only.
         ram_framebuffer(1280, 800, 1280)
     };
+    // Account for linear GOP too, without exposing it to display driver grants.
+    video::stats::BOOT_BUFFER.store((fb.stride as u64).saturating_mul(fb.h as u64).saturating_mul(4),
+        core::sync::atomic::Ordering::Relaxed);
     if fb.shadow {
         let mut s = video::SCREEN.lock();
         s.phys = fb.ptr as u64; s.w = fb.w as u32; s.h = fb.h as u32; s.stride = fb.stride as u32;
