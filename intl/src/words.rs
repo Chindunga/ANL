@@ -317,6 +317,12 @@ const WORDS: &[[&str; 5]] = &[
     // Task Manager.
     ["Guest backing", "Gastspeicher", "Mémoire invitée", "ذاكرة الضيف", "זיכרון אורח"],
     ["Queue wait", "Wartezeit", "Attente", "انتظار الطابور", "המתנה בתור"],
+    ["G · Graphics","G · Grafik","G · Graphismes","G · الرسوم","G · גרפיקה"],
+    ["G · Standard","G · Standard","G · Standard","G · عادي","G · רגיל"],
+    ["BUFFERS","PUFFER","TAMPONS","المخازن","חוצצים"],
+    ["UPDATES/S","UPDATES/S","MAJ/S","تحديثات/ث","עדכונים/שנ׳"],
+    ["COPIED/S","KOPIERT/S","COPIÉ/S","نسخ/ث","הועתק/שנ׳"],
+    ["PID {}, buffers {}, updates per second {}, copied {}","PID {}, Puffer {}, Aktualisierungen pro Sekunde {}, kopiert {}","PID {}, tampons {}, mises à jour par seconde {}, copie {}","العملية {}، المخازن {}، التحديثات في الثانية {}، النسخ {}","תהליך {}, חוצצים {}, עדכונים בשנייה {}, הועתק {}"],
     ["GPU monitor","GPU-Monitor","Moniteur GPU","مراقب الرسوم","צג גרפי"],
     ["Frame buffer","Bildspeicher","Mémoire d’image","ذاكرة الإطار","מאגר תמונה"],
     ["Engine busy","GPU-Auslastung","Charge GPU","انشغال المحرك","עומס מנוע"],

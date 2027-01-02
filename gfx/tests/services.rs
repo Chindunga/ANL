@@ -138,3 +138,19 @@ fn gpu_monitor_opens_by_pointer_and_key_and_returns_to_overview() {
     assert!(d.back().px == detail);
     assert!(p.asked.is_empty());
 }
+
+#[test]
+fn process_graphics_toggle_returns_without_process_actions() {
+    let mut p = System::default();
+    let mut d = desktop(&mut p);
+    for _ in 0..2 { d.handle(Event::Key(Key::SwitchTab(false)), &mut p); }
+    d.render();
+    let standard = d.back().px.clone();
+    d.handle(Event::Key(Key::Char('g')), &mut p);
+    d.render();
+    assert!(d.back().px != standard);
+    d.handle(Event::Key(Key::Escape), &mut p);
+    d.render();
+    assert!(d.back().px == standard);
+    assert!(p.asked.is_empty());
+}

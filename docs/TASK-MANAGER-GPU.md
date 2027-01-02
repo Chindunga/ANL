@@ -55,3 +55,23 @@ Op 12 commits the batch under the owner lock and remains compatible with
 count-only reporters. The kernel drops reports older than one second and
 breaks rate calculations across display driver generations. Rebuild the
 kernel, desktopd and virtio-gpu together.
+
+## Per-process graphics
+
+In Processes, select G · Graphics or press G. Esc returns to standard
+columns. PID selection and pagination stay in place. Switching columns
+cancels any pending end-process confirmation.
+
+Buffers counts the current packed desktop pixel footprint of each app's
+surfaces, including scale changes. Updates/s counts accepted surface
+commits. Copied/s measures bytes copied from the app for those commits,
+including partial rectangles. Only visible process rows are sampled.
+The kernel charges the creating thread's process leader and removes the
+live footprint when a window goes away. A process keeps its cumulative
+traffic after closing windows. Rates use elapsed time and require two
+samples of the same PID between 500 and 2000 ms apart.
+
+These counters cover the app surface API. Built-in desktop windows and
+driver submissions are outside this accounting. The pixels reside in
+desktop memory. They must not be added to GPU backing or interpreted as
+physical VRAM, engine utilization or frames actually displayed.

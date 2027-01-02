@@ -188,6 +188,7 @@ struct Task {
     call_at: u64,
     /// Bytes a process moved with its data calls (`Io`); on the group leader.
     io: [u64; 4],
+    surfaces: aurora_gfx::provider::SurfaceUsage,
     /// How often it was woken from a wait: in the ten seconds that are being counted, and in those before.
     wakes: (u32, u32),
 }
@@ -396,7 +397,7 @@ fn text(b: &[u8; 16]) -> String { String::from_utf8_lossy(&b[..b.iter().position
 
 fn blank(pid: u32, uid: u32, name: &str, user: &str) -> Task {
     Task { pid, uid, name: fixed(name), user: fixed(user), ruid: uid, suid: uid, ruser: fixed(user), suser: fixed(user), state: State::Ready, rsp: 0, cr3: paging::kernel_root(), kstack_top: 0,
-        kstack: None, space: None, thread: false, out: [0; OUT], head: 0, tail: 0, ended: (0, 0), ticks: 0, part: 0, io: [0; 4], wakes: (0, 0), started: TICKS.load(Ordering::Relaxed), code: 0,
+        kstack: None, space: None, thread: false, out: [0; OUT], head: 0, tail: 0, ended: (0, 0), ticks: 0, part: 0, io: [0; 4], surfaces: Default::default(), wakes: (0, 0), started: TICKS.load(Ordering::Relaxed), code: 0,
         fault: (0, 0, 0), fault_ctx: (0, 0), fault_regs: [0; 15], image: (0, 0, 0), on: NONE, pin: NONE, last: NONE, idle: false, req: (0, 0, 0, 0), taken: false, died: 0, declared: 0,
         nice: 0, vrun: 0, boost: 0, app: false, appname: [0; 16], agent: false,
         parent: 0, group: pid, prio: 1, wait: 0, cpu_limit: 0, tls: 0, svc: 0, hbase: 0, mem_limit: 0, req2: (0, 0), nowait: 0, guard: false, pagein: 0, pwait: (0, 0, 0),
@@ -1129,6 +1130,15 @@ pub fn add_io(pid: u32, kind: Io, n: usize) {
         if let Some(t) = find(&mut s.tasks, group) { let c = &mut t.io[kind as usize]; *c = c.saturating_add(n as u64); }
     });
 }
+/// The surface records its process leader at creation, so cleanup after
+/// a worker exits can still uncharge the surviving process.
+pub fn surface_usage(group: u32, update: impl FnOnce(&mut aurora_gfx::provider::SurfaceUsage)) {
+    without_interrupts(|| {
+        let mut lock = SCHED.lock();
+        if let Some(t) = find(&mut lock.tasks, group) { update(&mut t.surfaces); }
+    });
+}
+
 /// `tasks io`: who moved how much, the most first; a person sees their own processes, the admin every one.
 pub fn io_list(uid: u32, admin: bool) -> Vec<String> {
     let mut rows: Vec<(u32, [u8; 16], [u8; 16], [u64; 4])> = without_interrupts(|| {
@@ -1584,6 +1594,7 @@ pub fn task_snapshot(uid: u32, admin: bool, shell: u32) -> aurora_gfx::provider:
                     State::Input => "Input", State::Paging(_) | State::MsgWait(_) | State::Futex(_) | State::ChanWait(_) | State::WaitChild(_) => "Waiting", State::Call => "In call", State::Driver | State::Grow => "Setup", State::Dead => "Ending",
                 },
                 cpu_ms: t.ticks.saturating_mul(10), pages: t.own(&s.spaces).map(|p| p.pages() as u64).unwrap_or(0),
+                surfaces: t.surfaces,
                 files: t.io[0].saturating_add(t.io[1]), net: t.io[2].saturating_add(t.io[3]),
                 can_end: task_control(t, shell),
             }).collect();

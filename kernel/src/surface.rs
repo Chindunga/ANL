@@ -27,7 +27,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use aurora_gfx::scale::Scale;
 use aurora_gfx::surfspec::{Desc, Refusal};
 
+fn footprint(desc: Desc) -> u64 { desc.bytes(desc.min_stride()) }
+
 struct Surf {
+    group: u32,
     id: u32,
     pid: u32,
     /// Size, format and generation (the contract's rules are in `aurora_gfx::surfspec`).
@@ -192,7 +195,9 @@ impl Surfaces {
                 let prog = proc::package_of(req.pid, screen_uid).unwrap_or_default();
                 match desk.surface_new(id, w, h, title, &prog, p) {
                     Some(addr) if desk.desktop_pid() == Some(dpid) && valid_buffer(addr, desc) => {
-                        self.list.push(Surf { id, pid: req.pid, desc: Desc { id, ..desc }, seq: 0, shown: 0, title: String::from(title), prog: proc::name_of(req.pid).unwrap_or_default(), dpid, addr, commits: 0, bytes: 0, noted: None, sized: 0, pending: VecDeque::new() });
+                        let group = proc::group_of(req.pid).unwrap_or(req.pid);
+                        proc::surface_usage(group, |u| u.replace(0, footprint(desc)));
+                        self.list.push(Surf { group, id, pid: req.pid, desc: Desc { id, ..desc }, seq: 0, shown: 0, title: String::from(title), prog: proc::name_of(req.pid).unwrap_or_default(), dpid, addr, commits: 0, bytes: 0, noted: None, sized: 0, pending: VecDeque::new() });
                         bump(&CREATED);
                         OPEN.store(self.list.len() as u64, Ordering::Relaxed);
                         crate::serial::write_line(&format!("[ ok ] surface: {} for pid {} ({}x{} \"{}\")", id, req.pid, w, h, title));
@@ -269,6 +274,7 @@ impl Surfaces {
                     answer(&req, Err((Errno::NoEnt, "the desktop was restarted")));
                     return r;
                 }
+                proc::surface_usage(self.list[k].group, |u| u.commit(bytes));
                 answer(&req, Ok(if submit { format!("ok {}", seq) } else { String::from("ok") }));
                 r
             }
@@ -281,6 +287,7 @@ impl Surfaces {
                 match desk.surface_resize(id, w, h, p) {
                     Some(addr) if desk.desktop_pid() == Some(dpid) && valid_buffer(addr, desc) => {
                         let s = &mut self.list[k];
+                        proc::surface_usage(s.group, |u| u.replace(footprint(s.desc), footprint(desc)));
                         s.desc = desc;
                         s.addr = addr;
                         bump(&RESIZES);
@@ -318,6 +325,7 @@ impl Surfaces {
                     answer(&req, Err((Errno::Fault, "invalid replacement surface buffer")));
                     return Redraw::None;
                 };
+                proc::surface_usage(self.list[k].group, |u| u.replace(footprint(self.list[k].desc), footprint(desc)));
                 (self.list[k].desc, self.list[k].addr) = (desc, addr);
                 let (w, h) = desc.pixels();
                 if desc.scale != was { crate::serial::write_line(&format!("[ ok ] surface: {} of pid {} drawn at {}%, {}x{} pixels (generation {})", id, req.pid, desc.scale.percent(), w, h, desc.generation)); }
@@ -463,6 +471,7 @@ impl Surfaces {
 
     fn drop_at(&mut self, k: usize) -> Surf {
         let s = self.list.remove(k);
+        proc::surface_usage(s.group, |u| u.replace(footprint(s.desc), 0));
         OPEN.store(self.list.len() as u64, Ordering::Relaxed);
         crate::serial::write_line(&format!("[ ok ] surface: {} of pid {} gone ({} commit(s), {} KiB copied)", s.id, s.pid, s.commits, s.bytes / 1024));
         s

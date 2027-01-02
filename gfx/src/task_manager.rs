@@ -3,7 +3,7 @@
 use crate::canvas::{mix, Canvas, Color};
 use crate::desktop::Rect;
 use crate::icons::{self, AppIcon, Sign};
-use crate::provider::{ServiceRow, TaskSnapshot};
+use crate::provider::{ServiceRow, SurfaceUsage, TaskSnapshot};
 use crate::text::{Face, Fonts};
 use crate::theme::*;
 use alloc::{format, string::String, vec::Vec};
@@ -69,12 +69,30 @@ pub struct State {
     history: Vec<Sample>,
     graphics_history: Vec<Sample>,
     pub gpu_detail: bool,
+    pub process_graphics: bool,
+    // Separate from the current rows, which can be refreshed between ticks.
+    surface_samples: Vec<(u32, SurfaceUsage, Option<(u64, u64)>)>,
+    surface_at: Option<u64>,
     pub next_preview: u64,
     pub next_sample: u64,
 }
 
 impl State {
     pub fn sample(&mut self, snapshot: TaskSnapshot, now: u64) {
+        let dt = self.surface_at.and_then(|t| now.checked_sub(t)).filter(|&n| (500..=2000).contains(&n));
+        let mut samples: Vec<_> = snapshot.processes.iter().map(|row| {
+            let rates = dt.and_then(|ms| {
+                let i = self.surface_samples.binary_search_by_key(&row.pid, |v| v.0).ok()?;
+                let old = self.surface_samples[i].1;
+                let rate = |delta: u64| delta.saturating_mul(1000) / ms;
+                Some((rate(row.surfaces.commits.checked_sub(old.commits)?),
+                      rate(row.surfaces.copied.checked_sub(old.copied)?)))
+            });
+            (row.pid, row.surfaces, rates)
+        }).collect();
+        samples.sort_unstable_by_key(|v| v.0);
+        self.surface_samples = samples;
+        self.surface_at = Some(now);
         if self.history.last().is_some_and(|s| s.at > now) {
             self.history.clear();
             self.graphics_history.clear();
@@ -169,7 +187,27 @@ impl State {
             (if self.detail.is_some() { tr("Back") } else { tr("Details") }, false, chosen.is_some())]
     }
 
+    pub fn surface_values(&self, row: &crate::provider::TaskRow) -> [String; 3] {
+        let rates = self.surface_samples.binary_search_by_key(&row.pid, |v| v.0).ok()
+            .and_then(|i| self.surface_samples[i].2);
+        let missing = || String::from("—");
+        [size_label(row.surfaces.buffers),
+         rates.map_or_else(missing, |r| format!("{}", r.0)),
+         rates.map_or_else(missing, |r| rate_label(r.1))]
+    }
+
+    pub fn toggle_columns(&mut self) {
+        self.process_graphics = !self.process_graphics;
+        self.confirm = None;
+        self.message.clear();
+    }
+
+    pub fn column_label(&self) -> &'static str {
+        if self.process_graphics { tr("G · Standard") } else { tr("G · Graphics") }
+    }
+
     pub fn tab(&mut self, view: View) {
+        self.process_graphics = false;
         self.gpu_detail = false;
         self.view = view;
         self.page = 0;
@@ -221,6 +259,10 @@ impl Layout {
         let cw = (self.w - PAD * 2.0 - (cols - 1) as f32 * GAP) / cols as f32;
         let ch = (self.h - 35.0 - self.start - (rows - 1) as f32 * GAP) / rows as f32;
         Rect::new(PAD + (i % cols) as f32 * (cw + GAP), self.start + (i / cols) as f32 * (ch + GAP), cw, ch)
+    }
+    pub fn column_button(&self) -> Rect {
+        if self.w >= 630.0 { Rect::new(self.w - PAD - 144.0, self.start - 45.0, 144.0, 33.0) }
+        else { Rect::new(PAD, self.start, (self.w - PAD*2.0)*0.31, 24.0) }
     }
     pub fn end(&self) -> Rect { Rect::new(self.w - PAD - 110.0, self.h - 37.0, 110.0, 26.0) }
     /// The buttons for a service, from the right: restart, stop or start, details. The pages' buttons keep their place.
@@ -536,7 +578,10 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
     for tab in View::ALL {
         chip(cv, f, l.tabs(tab), tab.label(), if s.view == tab { tint } else { pal.surface2 }, pal.ink);
     }
-    if l.w >= 780.0 {
+    if processes {
+        let label = if l.w >= 440.0 { s.column_label() } else { "G ⇄" };
+        chip(cv, f, l.column_button(), label, if s.process_graphics { tint } else { pal.surface2 }, pal.ink);
+    } else if l.w >= 780.0 {
         f.draw_right(cv, Face::Regular, T_SMALL, l.w - PAD, l.start - 24.0,
             match s.view {
                 View::Processes => tr("Scheduler data · refreshed once a second"),
@@ -562,9 +607,20 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
         let cols: [Option<f32>; 8] = if full { [0.0, 0.20, 0.28, 0.42, 0.54, 0.65, 0.74, 0.87].map(Some) }
             else if wide { [Some(0.0), Some(0.31), Some(0.44), Some(0.63), Some(0.80), Some(0.93), None, None] }
             else { [Some(0.0), Some(0.37), None, Some(0.54), Some(0.77), None, None, None] };
-        for (i, label) in ["PROCESS", "PID", "OWNER", "STATE", "CPU MS", "PAGES", "FILES", "NETWORK"].into_iter().enumerate() {
+        let (cols, labels) = if s.process_graphics {
+            let at = if l.w >= 530.0 { [Some(0.0), Some(0.32), Some(0.44), Some(0.64), Some(0.80), None, None, None] }
+                else { [Some(0.0), None, Some(0.34), Some(0.57), Some(0.75), None, None, None] };
+            (at, ["PROCESS", "PID", "BUFFERS", "UPDATES/S", "COPIED/S", "", "", ""])
+        } else { (cols, ["PROCESS", "PID", "OWNER", "STATE", "CPU MS", "PAGES", "FILES", "NETWORK"]) };
+        let room = |i: usize, at: f32| {
+            let next = cols[i+1..].iter().flatten().next().copied().unwrap_or(1.0);
+            ((next-at) * (l.w - PAD*2.0 - 18.0) - 4.0).max(1.0)
+        };
+        for (i, label) in labels.into_iter().enumerate() {
+            if i == 0 && l.w < 630.0 { continue; }
             let Some(at) = cols[i] else { continue };
-            text(f, cv, PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * at, l.start + 15.0, tr(label), pal.ink2);
+            let label = f.fit(Face::Regular, T_SMALL, tr(label), room(i, at), "…");
+            text(f, cv, PAD + 9.0 + (l.w - PAD * 2.0 - 18.0) * at, l.start + 15.0, &label, pal.ink2);
         }
         for (i, p) in s.snapshot.processes.iter().skip(start).take(l.capacity).enumerate() {
             let r = l.row(i);
@@ -572,8 +628,13 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
             cv.fill_rrect(r.x, r.y, r.w, r.h - 2.0, 7.0, if selected { tint } else { pal.surface2 }, 1.0);
             let name: String = p.name.chars().take(if wide { 16 } else { 13 }).collect();
             let owner: String = p.owner.chars().take(13).collect();
-            for (j, word) in [name, format!("{}", p.pid), owner, String::from(tr(p.state)), format!("{}", p.cpu_ms), format!("{}", p.pages), size_label(p.files), size_label(p.net)].into_iter().enumerate() {
+            let words = if s.process_graphics {
+                let [memory, updates, traffic] = s.surface_values(p);
+                [name, format!("{}", p.pid), memory, updates, traffic, String::new(), String::new(), String::new()]
+            } else { [name, format!("{}", p.pid), owner, String::from(tr(p.state)), format!("{}", p.cpu_ms), format!("{}", p.pages), size_label(p.files), size_label(p.net)] };
+            for (j, word) in words.into_iter().enumerate() {
                 let Some(at) = cols[j] else { continue };
+                let word = f.fit(Face::Regular, T_SMALL, &word, room(j, at), "…");
                 text(f, cv, r.x + 9.0 + (r.w - 18.0) * at, r.y + 17.0, &word, pal.ink);
             }
         }
@@ -673,7 +734,7 @@ mod tests {
         let mut s = State::default();
         s.selected = Some(7);
         s.confirm = Some(7);
-        let row = TaskRow { pid: 7, name: String::from("spin"), owner: String::from("alice"),
+        let row = TaskRow { surfaces: Default::default(), pid: 7, name: String::from("spin"), owner: String::from("alice"),
             state: "Ready", cpu_ms: 0, pages: 1, files: 0, net: 0, can_end: true };
         s.sample(TaskSnapshot { processes: alloc::vec![row], ..TaskSnapshot::default() }, 0);
         assert_eq!(s.confirm, Some(7));
@@ -766,6 +827,43 @@ mod tests {
 #[cfg(test)]
 mod graphics_tests {
     use super::*;
+    #[test]
+    fn surface_footprint_and_traffic_have_different_lifetimes() {
+        let mut u = SurfaceUsage::default();
+        u.replace(0, 4096);
+        u.replace(0, 8192);
+        u.replace(4096, 16384);
+        assert_eq!(u.buffers, 24576);
+        u.commit(512);
+        u.replace(16384, 0);
+        u.replace(8192, 0);
+        assert_eq!(u, SurfaceUsage { buffers: 0, commits: 1, copied: 512 });
+    }
+
+    #[test]
+    fn surface_rates_follow_pid_not_row_and_expire() {
+        let mut s = State::default();
+        let row = |pid, commits, copied| crate::provider::TaskRow {
+            pid, name: "app".into(), owner: "alice".into(), state: "Ready", cpu_ms: 0,
+            pages: 0, files: 0, net: 0, can_end: true,
+            surfaces: SurfaceUsage { buffers: 4096, commits, copied },
+        };
+        let snap = |processes| TaskSnapshot { processes, ..Default::default() };
+        s.sample(snap(alloc::vec![row(9, 2, 10), row(4, 8, 100)]), 0);
+        assert_eq!(s.surface_values(&s.snapshot.processes[0])[1], "—");
+        s.sample(snap(alloc::vec![row(4, 11, 1636), row(9, 2, 10)]), 1500);
+        assert_eq!(s.surface_values(&s.snapshot.processes[0]), ["4.0 KiB", "2", "1.0 KiB/s"]);
+        assert_eq!(s.surface_values(&s.snapshot.processes[1])[1], "0");
+        s.sample(snap(alloc::vec![row(4, 0, 0)]), 2500);
+        assert_eq!(s.surface_values(&s.snapshot.processes[0])[2], "—");
+        s.sample(snap(alloc::vec![row(4, 10, 500)]), 5500);
+        assert_eq!(s.surface_values(&s.snapshot.processes[0])[1], "—");
+        s.selected = Some(4);
+        s.confirm = Some(4);
+        s.toggle_columns();
+        assert!(s.process_graphics && s.confirm.is_none() && s.selected == Some(4));
+    }
+
     #[test]
     fn queue_timing_is_not_busy_time() {
         let mut snapshot = TaskSnapshot::default();

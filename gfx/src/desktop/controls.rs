@@ -401,7 +401,10 @@ impl Desktop {
             TaskView::Processes => {
                 let chosen = s.position();
                 s.snapshot.processes.iter().enumerate().fold(Node::new(Role::List, tr("Processes"), below), |t, (k, p)|
-                    t.child(row(p.name.clone(), place(k), k, count, chosen == Some(k)).value(tf("PID {}, {}, {}, {} ms of CPU", &[&p.pid, &p.owner, &p.state, &p.cpu_ms])).live(Live::Quiet)))
+                    t.child(row(p.name.clone(), place(k), k, count, chosen == Some(k)).value(if s.process_graphics {
+                        let [memory, updates, traffic] = s.surface_values(p);
+                        tf("PID {}, buffers {}, updates per second {}, copied {}", &[&p.pid, &memory, &updates, &traffic])
+                    } else { tf("PID {}, {}, {}, {} ms of CPU", &[&p.pid, &p.owner, &p.state, &p.cpu_ms]) }).live(Live::Quiet)))
             }
             _ => {
                 let chosen = s.window.max(start).min(start + l.capacity - 1);
@@ -415,6 +418,7 @@ impl Desktop {
             v.push(Control::button(NEXT, tr("Next page"), l.page_button(true), start + l.capacity < count));
         }
         if s.view == TaskView::Processes {
+            v.push(Control::button(SECOND, s.column_label(), l.column_button(), true));
             let (name, _, on) = s.ending();
             v.push(Control::button(FIRST, name, l.end(), on));
         } else if s.view == TaskView::Services {

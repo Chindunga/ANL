@@ -143,14 +143,15 @@ choice!(Kind [Folder, Document, App, Setting]);
 
 /// Process states the task list shows (a row carries one of these, by position).
 pub const STATES: [&str; 8] = ["Running", "Ready", "Sleeping", "Input", "Waiting", "In call", "Setup", "Ending"];
+record!(SurfaceUsage { buffers, commits, copied });
 impl Wire for TaskRow {
     fn put(&self, w: &mut W) {
         self.pid.put(w); self.name.put(w); self.owner.put(w);
         w.u8(STATES.iter().position(|s| *s == self.state).unwrap_or(1) as u8);
-        self.cpu_ms.put(w); self.pages.put(w); self.files.put(w); self.net.put(w); self.can_end.put(w);
+        self.cpu_ms.put(w); self.pages.put(w); self.files.put(w); self.net.put(w); self.surfaces.put(w); self.can_end.put(w);
     }
     fn get(r: &mut R) -> Option<Self> {
-        Some(TaskRow { pid: r.get()?, name: r.get()?, owner: r.get()?, state: STATES.get(r.u8()? as usize)?, cpu_ms: r.get()?, pages: r.get()?, files: r.get()?, net: r.get()?, can_end: r.get()? })
+        Some(TaskRow { pid: r.get()?, name: r.get()?, owner: r.get()?, state: STATES.get(r.u8()? as usize)?, cpu_ms: r.get()?, pages: r.get()?, files: r.get()?, net: r.get()?, surfaces: r.get()?, can_end: r.get()? })
     }
 }
 impl Wire for Visibility {
@@ -414,7 +415,7 @@ mod tests {
         fn sign_in(&mut self, u: &str, pin: &str) -> Result<(), String> { if u == "alice" && pin == "1234" { Ok(()) } else { Err("wrong PIN".into()) } }
         fn answer_elevation(&mut self, pin: Option<&str>) -> Result<(), String> { if pin.is_some() { Ok(()) } else { Err("refused".into()) } }
         fn task_snapshot(&mut self) -> TaskSnapshot {
-            TaskSnapshot { graphics: GraphicsActivity { backing: Some(1 << 34), submit_wait: Some(0), transfer_wait: Some(42), submits: Some(0), transfers: Some(30), ..Default::default() }, system_cpu: Some(0.5), ram_used: 7, processes: vec![TaskRow { pid: 3, name: "aush".into(), owner: "alice".into(), state: "Sleeping", cpu_ms: 10, pages: 4, files: 9, net: 1 << 40, can_end: false }], ..TaskSnapshot::default() }
+            TaskSnapshot { graphics: GraphicsActivity { backing: Some(1 << 34), submit_wait: Some(0), transfer_wait: Some(42), submits: Some(0), transfers: Some(30), ..Default::default() }, system_cpu: Some(0.5), ram_used: 7, processes: vec![TaskRow { pid: 3, name: "aush".into(), owner: "alice".into(), state: "Sleeping", cpu_ms: 10, pages: 4, files: 9, net: 1 << 40, surfaces: SurfaceUsage { buffers: 4096, commits: 2, copied: 1 << 35 }, can_end: false }], ..TaskSnapshot::default() }
         }
     }
     use alloc::format;
@@ -441,6 +442,7 @@ mod tests {
         assert!(p.sign_in("alice", "1234").is_ok() && p.sign_in("alice", "0").is_err());
         assert!(p.answer_elevation(Some("0000")).is_ok() && p.answer_elevation(None).is_err());
         let t = p.task_snapshot();
+        assert_eq!(t.processes[0].surfaces, SurfaceUsage { buffers: 4096, commits: 2, copied: 1 << 35 });
         assert_eq!((t.graphics.backing, t.graphics.submit_wait, t.graphics.transfer_wait), (Some(1 << 34), Some(0), Some(42)));
         assert_eq!((t.graphics.submits, t.graphics.transfers, t.graphics.frames), (Some(0), Some(30), None));
         assert_eq!((t.system_cpu, t.ram_used, t.processes[0].state), (Some(0.5), 7, "Sleeping"));

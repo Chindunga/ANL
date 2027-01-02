@@ -127,6 +127,24 @@ pub enum MediaCtl { Toggle, Stop,
     /// To this moment (ms).
     Seek(u64) }
 
+/// Desktop-owned pixel buffers charged to the app that owns each surface.
+/// Traffic is cumulative over the process lifetime, including closed surfaces.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct SurfaceUsage {
+    pub buffers: u64,
+    pub commits: u64,
+    pub copied: u64,
+}
+impl SurfaceUsage {
+    pub fn replace(&mut self, old: u64, new: u64) {
+        self.buffers = self.buffers.saturating_sub(old).saturating_add(new);
+    }
+    pub fn commit(&mut self, bytes: u64) {
+        self.commits = self.commits.saturating_add(1);
+        self.copied = self.copied.saturating_add(bytes);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskRow {
     pub pid: u32,
@@ -134,6 +152,7 @@ pub struct TaskRow {
     pub owner: String,
     pub state: &'static str,
     pub cpu_ms: u64,
+    pub surfaces: SurfaceUsage,
     pub pages: u64,
     /// Bytes read and written through open files, and moved over network connections.
     pub files: u64,
