@@ -10,7 +10,12 @@ The hardware checklist below is deferred. The disabled physical copy backend sta
    timeout and requires external quiescence before recovery. It does not publish
    rings or supply a hardware interrupt handler. The CPU transport in copy::simulation now rotates between up to 16
    clients, validates decoded packets and checks cancellation and deadlines.
-   Next add weighted service budgets and independent client retirement.
+   Clients can now request one to eight transfers per turn. Each command
+   costs the same simulated delay, so weights control dispatch count, not
+   byte throughput. Cancellation and empty queues forfeit unused credit.
+   Retirement returns an idle client's destination while other work continues.
+   The e0f555b AGX, host, fuzz and QEMU smoke workflows passed.
+   Next test variable transfer costs and per-client wait statistics.
    Hardware execution and Moore Threads packet support remain deferred.
 2. **AGX.** SoftwareQueue::generate_mips takes preallocated consecutive levels,
    checks all descriptors up front and uses alpha-aware linear filtering. A single

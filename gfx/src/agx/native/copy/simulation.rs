@@ -20,6 +20,8 @@ impl Client {
 }
 
 struct Context<'a> {
+    weight: u8,
+    remaining: u8,
     client: Client,
     queue: Scheduler,
     src: &'a [u8],
@@ -36,8 +38,8 @@ pub enum Event {
     Completed(Client, Ticket, u64),
 }
 
-/// One simulated engine, one command at a time. Pending queues rotate after
-/// each dispatch. Clock units are milliseconds supplied by the caller.
+/// One simulated engine, one command at a time. Weighted round robin
+/// counts commands because every simulated dispatch has the same delay. Clock units are milliseconds supplied by the caller.
 pub struct Engine<'a> {
     profile: Profile,
     clients: Vec<Context<'a>>,
@@ -57,6 +59,12 @@ impl<'a> Engine<'a> {
 
     /// Borrow disjoint buffers for the simulation lifetime. Nothing is pinned.
     pub fn attach(&mut self, src: &'a [u8], dst: &'a mut [u8]) -> Result<Client, Error> {
+        self.attach_weighted(src, dst, 1)
+    }
+
+    /// One to eight commands per turn. A drained queue forfeits unused credit.
+    pub fn attach_weighted(&mut self, src: &'a [u8], dst: &'a mut [u8], weight: u8) -> Result<Client, Error> {
+        if !(1..=8).contains(&weight) { return Err(Error::Range); }
         if self.lost { return Err(Error::Lost); }
         if self.clients.len() == MAX_CLIENTS { return Err(Error::Limit); }
         let budget = (src.len() as u64).checked_add(dst.len() as u64)
@@ -66,8 +74,27 @@ impl<'a> Engine<'a> {
         let destination = queue.register(Binding { backing_id: 2, gpu_va: DST, bytes: dst.len() as u64, access: Access::Write })?;
         let client = Client { source, destination };
         self.clients.try_reserve(1).map_err(|_| Error::Allocation)?;
-        self.clients.push(Context { client, queue, src, dst });
+        self.clients.push(Context { weight, remaining: weight, client, queue, src, dst });
         Ok(client)
+    }
+
+    /// Return the destination only after completion or cancellation of all work.
+    /// Removal preserves the next turn and any other client's in-flight command.
+    pub fn retire(&mut self, client: Client) -> Result<&'a mut [u8], Error> {
+        if self.lost { return Err(Error::Lost); }
+        let index = self.clients.iter().position(|c| c.client == client)
+            .ok_or(Error::InvalidHandle)?;
+        if self.clients[index].queue.pending() != 0 ||
+            self.active.as_ref().is_some_and(|f| f.index == index) {
+            return Err(Error::Busy);
+        }
+        let retired = self.clients.remove(index);
+        if let Some(f) = &mut self.active {
+            if f.index > index { f.index -= 1; }
+        }
+        if self.cursor > index { self.cursor -= 1; }
+        if self.cursor == self.clients.len() { self.cursor = 0; }
+        Ok(retired.dst)
     }
 
     fn context(&mut self, client: Client) -> Result<&mut Context<'a>, Error> {
@@ -81,7 +108,13 @@ impl<'a> Engine<'a> {
 
     /// Never retract a published command.
     pub fn cancel(&mut self, client: Client) -> Result<usize, Error> {
-        Ok(self.context(client)?.queue.cancel_pending())
+        let c = self.context(client)?;
+        let count = c.queue.cancel_pending();
+        if c.remaining < c.weight {
+            c.remaining = c.weight;
+            self.cursor = (self.cursor + 1) % self.clients.len();
+        }
+        Ok(count)
     }
 
     pub fn output(&self, client: Client) -> Result<&[u8], Error> {
@@ -133,7 +166,13 @@ impl<'a> Engine<'a> {
             if let Some(work) = c.queue.dispatch(now, self.timeout)? {
                 let ticket = work.ticket();
                 self.active = Some(Flight { index, due, work });
-                self.cursor = (index + 1) % n;
+                c.remaining -= 1;
+                if c.remaining == 0 || c.queue.pending() == 0 {
+                    c.remaining = c.weight;
+                    self.cursor = (index + 1) % n;
+                } else {
+                    self.cursor = index;
+                }
                 return Ok(Event::Submitted(c.client, ticket));
             }
         }
@@ -218,6 +257,56 @@ mod tests {
     }
 
     #[test]
+    fn weighted_turns_and_independent_retirement() {
+        for profile in PROFILES {
+            let src = vec![7; P];
+            let mut a = vec![0; P];
+            let mut b = vec![0; P];
+            let mut e = Engine::new(profile, 1, 5).unwrap();
+            let x = e.attach_weighted(&src, &mut a, 2).unwrap();
+            let y = e.attach(&src, &mut b).unwrap();
+            e.enqueue(x, &[x.region(0,0,PAGE); 4]).unwrap();
+            e.enqueue(y, &[y.region(0,0,PAGE); 2]).unwrap();
+            assert_eq!(e.retire(y), Err(Error::Busy));
+            for (i, client) in [x,x,y,x,x,y].into_iter().enumerate() {
+                let now = i as u64;
+                let Event::Submitted(id, ticket) = e.poll(now).unwrap() else { panic!() };
+                assert_eq!(id, client);
+                assert_eq!(e.retire(client), Err(Error::Busy));
+                if i == 5 {
+                    let dst = e.retire(x).unwrap();
+                    assert_eq!(&*dst, &src[..]);
+                    let fresh = e.attach(&src, dst).unwrap();
+                    assert_ne!(x, fresh);
+                    assert_eq!(e.cancel(x), Err(Error::InvalidHandle));
+                    assert_eq!(e.enqueue(fresh, &[x.region(0,0,PAGE)]), Err(Error::InvalidHandle));
+                    e.retire(fresh).unwrap();
+                }
+                assert_eq!(e.poll(now+1), Ok(Event::Completed(client, ticket, PAGE)));
+            }
+            assert_eq!(&*e.retire(y).unwrap(), &src[..]);
+            assert_eq!(e.poll(6), Ok(Event::Idle));
+        }
+    }
+
+    #[test]
+    fn cancellation_yields_unused_credit_even_after_refill() {
+        let src = vec![7; P];
+        let mut a = vec![0; P];
+        let mut b = vec![0; P];
+        let mut e = Engine::new(Profile::IntelGen8Blt, 1, 5).unwrap();
+        let x = e.attach_weighted(&src, &mut a, 8).unwrap();
+        let y = e.attach(&src, &mut b).unwrap();
+        e.enqueue(x, &[x.region(0,0,PAGE); 8]).unwrap();
+        e.enqueue(y, &[y.region(0,0,PAGE)]).unwrap();
+        assert!(matches!(e.poll(0), Ok(Event::Submitted(id, _) ) if id == x));
+        assert_eq!(e.cancel(x), Ok(7));
+        e.enqueue(x, &[x.region(0,0,PAGE)]).unwrap();
+        assert!(matches!(e.poll(1), Ok(Event::Completed(..))));
+        assert!(matches!(e.poll(1), Ok(Event::Submitted(id, _) ) if id == y));
+    }
+
+    #[test]
     fn timeout_stops_other_clients_without_late_writes() {
         let src = vec![7; P];
         let mut a = vec![1; P];
@@ -228,6 +317,7 @@ mod tests {
         for c in [x,y] { e.enqueue(c, &[c.region(0,0,PAGE)]).unwrap(); }
         assert!(matches!(e.poll(0), Ok(Event::Submitted(..))));
         assert_eq!(e.poll(5), Err(Error::Lost));
+        assert_eq!(e.retire(y), Err(Error::Lost));
         assert_eq!(e.poll(100), Err(Error::Lost));
         assert_eq!(e.enqueue(y, &[y.region(0,0,PAGE)]), Err(Error::Lost));
         assert!(e.output(x).unwrap().iter().all(|&v| v == 1));
