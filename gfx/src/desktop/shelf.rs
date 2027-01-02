@@ -193,7 +193,8 @@ impl Desktop {
             let k = to.items().iter().position(|i| i.0 == it)?;
             // Keep hit testing and the running indicators anchored to their slots.
             // Do not magnify dragged icons or interfere with a reorder animation.
-            if self.fx.animations && !self.access.reduce_motion && held.is_none()
+            if self.fx.animations && self.fx.windows != Some(false) && !self.access.reduce_motion
+                && self.zoom <= 1 && held.is_none()
                 && self.shelf.lit.is_none() && look[k].less == 0.0 && look[k].dx == 0.0 {
                 look[k].less = -0.14;
                 look[k].dy -= place.icon * 0.09;
