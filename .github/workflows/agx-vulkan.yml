@@ -4,8 +4,9 @@ on:
   push:
     branches: [GPT]
     paths:
-      - 'gfx/src/agx.rs'
-      - 'gfx/src/agx/**'
+      - 'gfx/src/**'
+      - 'gfx/tests/**'
+      - 'assets/fonts/**'
       - 'gfx/examples/agx_vk_reference.rs'
       - 'gfx/examples/agx_copy_replay.rs'
       - 'tools/agx-vulkan/**'
@@ -36,13 +37,20 @@ jobs:
         run: |
           c++ -std=c++17 -Wall -Wextra -Werror tools/agx-vulkan/test_adapter.cpp -o /tmp/agx-adapter-test
           /tmp/agx-adapter-test
-          cargo test --locked -p aurora-gfx --lib agx
+          AURORA_CAPTURE_DIR="$GITHUB_WORKSPACE/target/graphics-gallery" cargo test --locked -p aurora-gfx --test graphics_gallery
+          cargo test --locked -p aurora-gfx --lib --tests
           cargo run --locked -p aurora-gfx --example agx_copy_replay
           python3 -B tools/agx-vulkan/test_cts.py
           python3 -B tools/agx-vulkan/test_inventory.py
           bash scripts/test-agx-vulkan.sh 1.3 cpu
           bash scripts/test-agx-vulkan.sh 1.4 cpu
           bash scripts/test-agx-vulkan.sh 1.3 cpu offscreen
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: aurora-render-tests
+          path: target/graphics-gallery/*.ppm
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
