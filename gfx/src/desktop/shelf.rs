@@ -191,6 +191,13 @@ impl Desktop {
         let over = self.shelf_over.and_then(|_| place.at(self.over_at().0)).or(self.shelf.lit).map(|i| (i, false));
         let name = self.shelf_focus.map(|i| (i, true)).or(over).and_then(|(it, keys)| {
             let k = to.items().iter().position(|i| i.0 == it)?;
+            // Keep hit testing and the running indicators anchored to their slots.
+            // Do not magnify dragged icons or interfere with a reorder animation.
+            if self.fx.animations && !self.access.reduce_motion && held.is_none()
+                && self.shelf.lit.is_none() && look[k].less == 0.0 && look[k].dx == 0.0 {
+                look[k].less = -0.14;
+                look[k].dy -= place.icon * 0.09;
+            }
             Some((to.items()[k].1 + off[k].dx, keys, self.shelf_name(it)))
         });
         Drawn { place, look, name, gone }

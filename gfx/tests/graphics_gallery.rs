@@ -81,6 +81,13 @@ fn renderer_gallery() {
             d.ensure_open(App::Terminal, &mut p);
             d.tick(1000, &mut p);
             capture(&mut d, &format!("desktop-{tag}"));
+            let original = d.back().px.clone();
+            d.handle(Event::Pointer { x: 517, y: 754 }, &mut p);
+            capture(&mut d, &format!("dock-{tag}"));
+            assert!(d.back().px != original);
+            d.handle(Event::Pointer { x: 640, y: 400 }, &mut p);
+            d.render();
+            assert!(d.back().px == original, "hover should repaint cleanly");
         }
         d.handle(Event::Key(Key::TaskManager), &mut p);
         for sample in 1..=240 {
@@ -98,6 +105,7 @@ fn renderer_gallery() {
             }
         }
         d.handle(Event::Key(Key::SwitchTab(false)), &mut p);
+        capture(&mut d, &format!("cpu-{tag}"));
         d.handle(Event::Key(Key::Char('g')), &mut p);
         capture(&mut d, &format!("processes-{tag}"));
         d.handle(Event::Key(Key::SwitchTab(false)), &mut p);

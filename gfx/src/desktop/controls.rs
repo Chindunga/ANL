@@ -404,7 +404,11 @@ impl Desktop {
                     t.child(row(p.name.clone(), place(k), k, count, chosen == Some(k)).value(if s.process_graphics {
                         let [memory, updates, traffic] = s.surface_values(p);
                         tf("PID {}, buffers {}, updates per second {}, copied {}", &[&p.pid, &memory, &updates, &traffic])
-                    } else { tf("PID {}, {}, {}, {} ms of CPU", &[&p.pid, &p.owner, &p.state, &p.cpu_ms]) }).live(Live::Quiet)))
+                    } else {
+                        let mut label = tf("PID {}, {}, {}, {} ms of CPU", &[&p.pid, &p.owner, &p.state, &p.cpu_ms]);
+                        if let Some(cpu) = s.process_cpu(p) { label.push_str(&format!(", CPU {cpu:.1}%")); }
+                        label
+                    }).live(Live::Quiet)))
             }
             _ => {
                 let chosen = s.window.max(start).min(start + l.capacity - 1);

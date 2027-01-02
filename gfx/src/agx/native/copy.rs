@@ -170,17 +170,21 @@ impl Queue {
     /// the actual hardware is proven quiescent. Never submit the packet twice.
     pub fn begin(&mut self, request: CopyRequest) -> Result<Submission, Error> {
         self.ready()?;
+        let packet = self.validate(request)?;
+        let serial = self.timeline.reserve().map_err(|_| Error::SerialExhausted)?;
+        let ticket = Ticket { queue: self.id, serial };
+        self.state = State::InFlight(ticket);
+        Ok(Submission { ticket, packet })
+    }
+
+    fn validate(&self, request: CopyRequest) -> Result<Packet, Error> {
         if request.bytes == 0 || request.bytes > MAX_COPY_BYTES || request.bytes % PAGE != 0 {
             return Err(Error::Range);
         }
         if request.source == request.destination { return Err(Error::Aliased); }
         let src = self.resolve(request.source, request.source_offset, request.bytes, true)?;
         let dst = self.resolve(request.destination, request.destination_offset, request.bytes, false)?;
-        let packet = packets::lower(self.profile, src, dst, request.bytes);
-        let serial = self.timeline.reserve().map_err(|_| Error::SerialExhausted)?;
-        let ticket = Ticket { queue: self.id, serial };
-        self.state = State::InFlight(ticket);
-        Ok(Submission { ticket, packet })
+        Ok(packets::lower(self.profile, src, dst, request.bytes))
     }
 
     /// Trusted completion callback only, after observing the original hardware
@@ -202,6 +206,76 @@ impl Queue {
     pub fn mark_lost(&mut self) { self.state = State::Lost; }
 }
 
+/// Software scheduling for one isolated transfer engine. The driver still
+/// owns the DMA mappings and must verify device retirement before complete().
+/// Pending requests hold the registrations stable until drained or cancelled.
+pub struct Scheduler {
+    queue: Queue,
+    pending: alloc::collections::VecDeque<CopyRequest>,
+    deadline: Option<u64>,
+}
+
+impl Scheduler {
+    pub const CAPACITY: usize = 64;
+    pub fn new(profile: Profile, budget: u64) -> Result<Self, Error> {
+        Ok(Self { queue: Queue::new(profile, budget)?, pending: Default::default(), deadline: None })
+    }
+    pub fn queue(&self) -> &Queue { &self.queue }
+    pub fn pending(&self) -> usize { self.pending.len() }
+    pub fn register(&mut self, b: Binding) -> Result<Handle, Error> {
+        self.queue.ready()?;
+        if !self.pending.is_empty() { return Err(Error::Busy); }
+        self.queue.register(b)
+    }
+    pub fn unregister(&mut self, h: Handle) -> Result<Binding, Error> {
+        self.queue.ready()?;
+        if !self.pending.is_empty() { return Err(Error::Busy); }
+        self.queue.unregister(h)
+    }
+    /// Validate the whole batch before adding any work. No serial is issued here.
+    pub fn enqueue(&mut self, batch: &[CopyRequest]) -> Result<(), Error> {
+        if self.queue.state() == State::Lost { return Err(Error::Lost); }
+        if batch.is_empty() { return Err(Error::Range); }
+        if batch.len() > Self::CAPACITY - self.pending.len() { return Err(Error::Limit); }
+        for &r in batch { self.queue.validate(r)?; }
+        self.pending.try_reserve(batch.len()).map_err(|_| Error::Allocation)?;
+        self.pending.extend(batch.iter().copied());
+        Ok(())
+    }
+    pub fn cancel_pending(&mut self) -> usize {
+        let n = self.pending.len();
+        self.pending.clear();
+        n
+    }
+    /// Caller supplies monotonic milliseconds and a finite positive timeout.
+    pub fn dispatch(&mut self, now: u64, timeout: u64) -> Result<Option<Submission>, Error> {
+        self.check_deadline(now)?;
+        self.queue.ready()?;
+        let Some(&r) = self.pending.front() else { return Ok(None) };
+        let deadline = now.checked_add(timeout).filter(|&d| d > now).ok_or(Error::Range)?;
+        let work = self.queue.begin(r)?;
+        self.pending.pop_front();
+        self.deadline = Some(deadline);
+        Ok(Some(work))
+    }
+    pub fn check_deadline(&mut self, now: u64) -> Result<(), Error> {
+        if self.deadline.is_some_and(|d| now >= d) { self.fault(); }
+        if self.queue.state() == State::Lost { Err(Error::Lost) } else { Ok(()) }
+    }
+    pub fn complete(&mut self, ticket: Ticket, now: u64) -> Result<(), Error> {
+        self.check_deadline(now)?;
+        self.queue.observe_completion(ticket)?;
+        self.deadline = None;
+        Ok(())
+    }
+    /// Submission uncertainty or timeout retains all mappings until external reset.
+    pub fn fault(&mut self) {
+        self.queue.mark_lost();
+        self.deadline = None;
+        self.cancel_pending();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,6 +288,35 @@ mod tests {
         let source = q.register(binding(1, 0x1_0000_0000, Access::Read)).unwrap();
         let destination = q.register(binding(2, 0x2_0000_0000, Access::Write)).unwrap();
         (q, CopyRequest { source, source_offset: PAGE, destination, destination_offset: 0, bytes: PAGE })
+    }
+
+    #[test]
+    fn schedule_checked_batches_and_quarantine_timeouts() {
+        for profile in [Profile::AmdSdma52, Profile::IntelGen8Blt, Profile::NvidiaTuringCopy] {
+            let mut s = Scheduler::new(profile, PAGE*4).unwrap();
+            let source = s.register(binding(1, PAGE, Access::Read)).unwrap();
+            let destination = s.register(binding(2, PAGE*3, Access::Write)).unwrap();
+            let a = CopyRequest { source, destination, source_offset: 0, destination_offset: 0, bytes: PAGE };
+            let b = CopyRequest { source_offset: PAGE, ..a };
+            assert_eq!(s.enqueue(&[a, CopyRequest { bytes: 1, ..b }]), Err(Error::Range));
+            assert_eq!(s.pending(), 0);
+            assert_eq!(s.enqueue(&[a; Scheduler::CAPACITY+1]), Err(Error::Limit));
+            s.enqueue(&[a,b]).unwrap();
+            assert_eq!(s.unregister(source), Err(Error::Busy));
+            assert_eq!(s.dispatch(u64::MAX, 1), Err(Error::Range));
+            let first = s.dispatch(10, 5).unwrap().unwrap();
+            assert_eq!(s.dispatch(11, 5), Err(Error::Busy));
+            s.complete(first.ticket(), 12).unwrap();
+            let second = s.dispatch(12, 5).unwrap().unwrap();
+            assert_ne!(first.packet(), second.packet());
+            assert_eq!(s.complete(first.ticket(), 13), Err(Error::InvalidCompletion));
+            s.enqueue(&[a]).unwrap();
+            assert_eq!(s.complete(second.ticket(), 17), Err(Error::Lost));
+            assert_eq!(s.pending(), 0);
+            assert_eq!(s.queue().completed(), 1);
+            assert_eq!(s.unregister(source), Err(Error::Lost));
+            assert_eq!(s.queue().mapped_bytes(), PAGE*4);
+        }
     }
 
     #[test]

@@ -165,6 +165,44 @@ impl SoftwareQueue {
         self.sample_image_with_options(pool, source, target, src, dst, render::SamplingOptions { blend, filter, color_space: render::ColorSpace::Encoded })
     }
 
+    /// Build consecutive mip levels in one serial. The source is ShaderRead.
+    /// All destinations must be distinct ColorAttachments of the same format
+    /// and encoding. Successful levels are left ShaderRead for subsequent draws.
+    /// Validate every level before modifying pixels, states or the timeline.
+    pub fn generate_mips(&mut self, pool: &mut resources::ImagePool, source: resources::ImageHandle,
+                         levels: &[resources::ImageHandle]) -> Result<u64, SubmitError> {
+        use state::{ImageBarrier, ImageState};
+        if levels.is_empty() || levels.len() > 31 { return Err(SubmitError::InvalidRenderArea); }
+        let mut desc = pool.descriptor(source).map_err(SubmitError::ImageTarget)?;
+        let area = |d: ImageDesc| render::Area::new(0, 0, d.width as usize, d.height as usize)
+            .map_err(|_| SubmitError::InvalidRenderArea);
+        let mut plan = alloc::vec::Vec::new();
+        plan.try_reserve_exact(levels.len()).map_err(|_| SubmitError::ImageTarget(resources::Error::Allocation))?;
+        let mut from = source;
+        for (i, &target) in levels.iter().enumerate() {
+            if levels[..i].contains(&target) { return Err(SubmitError::ImageTarget(resources::Error::AliasedImages)); }
+            let (_, next) = pair(pool, source, target, render::ColorSpace::Srgb)?;
+            if (desc.width, desc.height) == (1, 1) ||
+                (next.width, next.height) != ((desc.width/2).max(1), (desc.height/2).max(1)) {
+                return Err(SubmitError::InvalidRenderArea);
+            }
+            if desc.format != next.format || desc.color != next.color { return Err(SubmitError::Colors); }
+            plan.push((from, target, area(desc)?, area(next)?));
+            desc = next;
+            from = target;
+        }
+        self.run(|| {
+            for (from, target, src, dst) in plan {
+                sample(pool, from, target, src, dst, render::SamplingOptions {
+                    blend: render::TextureBlend::Replace, filter: render::Filter::Linear,
+                    color_space: render::ColorSpace::Srgb,
+                });
+                pool.barrier(target, ImageBarrier { before: ImageState::ColorAttachment, after: ImageState::ShaderRead })
+                    .expect("prevalidated distinct mip destination");
+            }
+        })
+    }
+
     /// Explicit color-space policy for software texture operations.
     /// Srgb filters and blends in linear light and converts between the images'
     /// encodings; Encoded takes the numbers as they are and wants both images
@@ -259,6 +297,30 @@ fn sample(pool: &mut resources::ImagePool, source: resources::ImageHandle, targe
 mod queue_tests {
     use super::*;
     use commands::{Command, Encoder};
+    #[test]
+    fn mip_chain_checks_every_level_before_writing() {
+        use state::{ImageBarrier, ImageState::*};
+        let mut pool = resources::ImagePool::new(Capabilities::software(64), 64);
+        let mut make = |w| pool.create(ImageDesc::new(w, 1, Format::Rgba8)).unwrap();
+        let (base, first, last, bad) = (make(4), make(2), make(1), make(2));
+        pool.barrier(base, ImageBarrier { before: Undefined, after: TransferDst }).unwrap();
+        pool.upload(base, 0, &[0,0,0,255, 255,255,255,255, 255,0,0,0, 0,0,255,255]).unwrap();
+        pool.barrier(base, ImageBarrier { before: TransferDst, after: ShaderRead }).unwrap();
+        for h in [first, last, bad] {
+            pool.barrier(h, ImageBarrier { before: Undefined, after: ColorAttachment }).unwrap();
+        }
+        let mut q = SoftwareQueue::default();
+        let before = pool.all();
+        assert_eq!(q.generate_mips(&mut pool, base, &[first, bad]), Err(SubmitError::InvalidRenderArea));
+        assert!(q.generate_mips(&mut pool, base, &[first, first]).is_err());
+        assert_eq!(pool.all(), before);
+        assert_eq!(q.submitted(), 0);
+        assert_eq!(q.generate_mips(&mut pool, base, &[first, last]), Ok(1));
+        assert_eq!(pool.texture(first).unwrap().1, &[188,188,188,255, 0,0,255,128]);
+        assert_eq!(pool.state(last), Ok(ShaderRead));
+        assert_eq!(pool.texture(last).unwrap().1[3], 192);
+    }
+
     #[test]
     fn software_submission_orders_commands_and_preserves_clip() {
         let mut target = crate::Canvas::new(4, 4, 0);

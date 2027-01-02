@@ -53,6 +53,14 @@ fn link_samples(previous: u64, current: u64) -> bool {
 /// Tiles in the view of performance.
 const TILES: usize = 6;
 
+struct ProcessSample {
+    pid: u32,
+    surfaces: SurfaceUsage,
+    traffic: Option<(u64, u64)>,
+    cpu_ms: u64,
+    cpu_percent: Option<f32>,
+}
+
 #[derive(Default)]
 pub struct State {
     pub view: View,
@@ -80,7 +88,7 @@ pub struct State {
     pub gpu_detail: bool,
     pub process_graphics: bool,
     // Separate from the current rows, which can be refreshed between ticks.
-    surface_samples: Vec<(u32, SurfaceUsage, Option<(u64, u64)>)>,
+    surface_samples: Vec<ProcessSample>,
     surface_at: Option<u64>,
     pub next_preview: u64,
     pub next_sample: u64,
@@ -91,16 +99,23 @@ impl State {
     pub fn sample(&mut self, snapshot: TaskSnapshot, now: u64) {
         let dt = self.surface_at.and_then(|t| now.checked_sub(t)).filter(|&n| (SAMPLE_MS..=2000).contains(&n));
         let mut samples: Vec<_> = snapshot.processes.iter().map(|row| {
-            let rates = dt.and_then(|ms| {
-                let i = self.surface_samples.binary_search_by_key(&row.pid, |v| v.0).ok()?;
-                let old = self.surface_samples[i].1;
+            let prev = self.surface_samples.binary_search_by_key(&row.pid, |v| v.pid).ok()
+                .and_then(|i| self.surface_samples.get(i)).zip(dt);
+            let traffic = prev.and_then(|(old, ms)| {
                 let rate = |delta: u64| delta.saturating_mul(1000) / ms;
-                Some((rate(row.surfaces.commits.checked_sub(old.commits)?),
-                      rate(row.surfaces.copied.checked_sub(old.copied)?)))
+                Some((rate(row.surfaces.commits.checked_sub(old.surfaces.commits)?),
+                      rate(row.surfaces.copied.checked_sub(old.surfaces.copied)?)))
             });
-            (row.pid, row.surfaces, rates)
+            // Machine capacity, consistent with the CPU graph. A worker
+            // topology change or counter reset starts a fresh interval.
+            let cpu_percent = prev.and_then(|(old, ms)| {
+                if snapshot.workers != self.snapshot.workers { return None; }
+                let elapsed = row.cpu_ms.checked_sub(old.cpu_ms)?;
+                Some((100.0 * elapsed as f32 / (ms as f32 * (1.0 + snapshot.workers as f32))).min(100.0))
+            });
+            ProcessSample { pid: row.pid, surfaces: row.surfaces, traffic, cpu_ms: row.cpu_ms, cpu_percent }
         }).collect();
-        samples.sort_unstable_by_key(|v| v.0);
+        samples.sort_unstable_by_key(|v| v.pid);
         self.surface_samples = samples;
         self.surface_at = Some(now);
         record(&mut self.waits, now, [snapshot.graphics.submit_wait, snapshot.graphics.transfer_wait]
@@ -191,9 +206,16 @@ impl State {
             (if self.detail.is_some() { tr("Back") } else { tr("Details") }, false, chosen.is_some())]
     }
 
+    pub fn process_cpu(&self, row: &crate::provider::TaskRow) -> Option<f32> {
+        let i = self.surface_samples.binary_search_by_key(&row.pid, |v| v.pid).ok()?;
+        let sample = &self.surface_samples[i];
+        if sample.cpu_ms != row.cpu_ms { return None; }
+        sample.cpu_percent
+    }
+
     pub fn surface_values(&self, row: &crate::provider::TaskRow) -> [String; 3] {
-        let rates = self.surface_samples.binary_search_by_key(&row.pid, |v| v.0).ok()
-            .and_then(|i| self.surface_samples[i].2);
+        let rates = self.surface_samples.binary_search_by_key(&row.pid, |v| v.pid).ok()
+            .and_then(|i| self.surface_samples[i].traffic);
         let missing = || String::from("—");
         [size_label(row.surfaces.buffers),
          rates.map_or_else(missing, |r| format!("{}", r.0)),
@@ -712,7 +734,7 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
             let at = if l.w >= 530.0 { [Some(0.0), Some(0.32), Some(0.44), Some(0.64), Some(0.80), None, None, None] }
                 else { [Some(0.0), None, Some(0.34), Some(0.57), Some(0.75), None, None, None] };
             (at, ["PROCESS", "PID", "BUFFERS", "UPDATES/S", "COPIED/S", "", "", ""])
-        } else { (cols, ["PROCESS", "PID", "OWNER", "STATE", "CPU MS", "PAGES", "FILES", "NETWORK"]) };
+        } else { (cols, ["PROCESS", "PID", "OWNER", "STATE", "CPU %", "PAGES", "FILES", "NETWORK"]) };
         let room = |i: usize, at: f32| {
             let next = cols[i+1..].iter().flatten().next().copied().unwrap_or(1.0);
             ((next-at) * (l.w - PAD*2.0 - 18.0) - 4.0).max(1.0)
@@ -729,12 +751,23 @@ pub fn render(cv: &mut Canvas, f: &mut Fonts, s: &State, windows: &[Preview<'_>]
             cv.fill_rrect(r.x, r.y, r.w, r.h - 2.0, 7.0, if selected { tint } else { pal.surface2 }, 1.0);
             let name: String = p.name.chars().take(if wide { 16 } else { 13 }).collect();
             let owner: String = p.owner.chars().take(13).collect();
+            let cpu = s.process_cpu(p);
             let words = if s.process_graphics {
                 let [memory, updates, traffic] = s.surface_values(p);
                 [name, format!("{}", p.pid), memory, updates, traffic, String::new(), String::new(), String::new()]
-            } else { [name, format!("{}", p.pid), owner, String::from(tr(p.state)), format!("{}", p.cpu_ms), format!("{}", p.pages), size_label(p.files), size_label(p.net)] };
+            } else { [name, format!("{}", p.pid), owner, String::from(tr(p.state)), cpu.map_or_else(|| String::from("—"), |value| percent(Some(value))), format!("{}", p.pages), size_label(p.files), size_label(p.net)] };
             for (j, word) in words.into_iter().enumerate() {
                 let Some(at) = cols[j] else { continue };
+                if j == 4 && !s.process_graphics {
+                    if let Some(value) = cpu {
+                        let x = r.x + 9.0 + (r.w - 18.0) * at;
+                        let w = (room(j, at)-6.0).max(1.0);
+                        cv.fill_rrect(x, r.y+20.0, w, 2.0, 1.0, pal.hairline, 1.0);
+                        if value > 0.0 {
+                            cv.fill_rrect(x, r.y+20.0, (w*value/100.0).max(1.0), 2.0, 1.0, cpu_ink(pal), 1.0);
+                        }
+                    }
+                }
                 let word = f.fit(Face::Regular, T_SMALL, &word, room(j, at), "…");
                 text(f, cv, r.x + 9.0 + (r.w - 18.0) * at, r.y + 17.0, &word, pal.ink);
             }
@@ -955,6 +988,25 @@ mod graphics_tests {
         u.replace(16384, 0);
         u.replace(8192, 0);
         assert_eq!(u, SurfaceUsage { buffers: 0, commits: 1, copied: 512 });
+    }
+
+    #[test]
+    fn process_cpu_tracks_elapsed_time_and_online_capacity() {
+        let mut s = State::default();
+        let row = |pid, cpu_ms| crate::provider::TaskRow { pid, cpu_ms, name: "test".into(), owner: "alice".into(),
+            state: "Ready", pages: 0, surfaces: SurfaceUsage::default(), files: 0, net: 0, can_end: false };
+        let snap = |processes, workers| TaskSnapshot { processes, workers, ..TaskSnapshot::default() };
+        s.sample(snap(alloc::vec![row(1, 0), row(2, 80)], 3), 0);
+        assert_eq!(s.process_cpu(&row(2,80)), None);
+        s.sample(snap(alloc::vec![row(2, 180), row(1, 0)], 3), 250);
+        assert_eq!(s.process_cpu(&row(2,180)), Some(10.0));
+        assert_eq!(s.process_cpu(&row(1,0)), Some(0.0));
+        s.sample(snap(alloc::vec![row(2, 5)], 3), 500);
+        assert_eq!(s.process_cpu(&row(2,5)), None);
+        s.sample(snap(alloc::vec![row(2, 105)], 1), 750);
+        assert_eq!(s.process_cpu(&row(2,105)), None);
+        s.sample(snap(alloc::vec![row(2, 150)], 1), 3000);
+        assert_eq!(s.process_cpu(&row(2,150)), None);
     }
 
     #[test]

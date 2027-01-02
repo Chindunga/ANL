@@ -324,6 +324,27 @@ pub enum MediaDraw { None, Rect(usize, usize, usize, usize), Full }
 /// How far the arrow keys take the Player.
 const PLAYER_STEP_MS: u64 = 10_000;
 
+/// Number keys jump to tenths of the running time, even for long files.
+fn player_seek_key(key: Key, at: u64, duration: u64) -> Option<u64> {
+    Some(match key {
+        Key::Home => 0,
+        Key::End => duration.saturating_sub(1),
+        Key::Left => at.saturating_sub(PLAYER_STEP_MS).min(duration),
+        Key::Right => at.saturating_add(PLAYER_STEP_MS).min(duration),
+        Key::Char(c @ '0'..='9') => ((duration as u128 * (c as u8 - b'0') as u128) / 10) as u64,
+        _ => return None,
+    })
+}
+
+#[test]
+fn player_seeks_are_bounded() {
+    assert_eq!(player_seek_key(Key::Char('5'), 0, 60101), Some(30050));
+    assert_eq!(player_seek_key(Key::Char('9'), 0, 1000), Some(900));
+    assert_eq!(player_seek_key(Key::Right, u64::MAX-2, u64::MAX), Some(u64::MAX));
+    assert_eq!(player_seek_key(Key::End, 0, 0), Some(0));
+    assert_eq!(player_seek_key(Key::Char('a'), 0, 42), None);
+}
+
 /// The refusal of an application service: `err <errno> <why>`.
 fn err(e: Errno, why: &str) -> String { format!("err {} {}", e as i32, why) }
 
@@ -3469,9 +3490,9 @@ impl Desktop {
                 match k {
                     Key::Char(' ') | Key::Enter => { self.media_requests.push(MediaCtl::Toggle); self.trace.push(String::from("player: toggle")); }
                     Key::Escape => self.close(App::Player),
-                    Key::Left | Key::Right | Key::Home if self.player.seekable() => {
-                        let at = self.player.at();
-                        self.player_to(match k { Key::Left => at.saturating_sub(PLAYER_STEP_MS), Key::Right => (at + PLAYER_STEP_MS).min(self.player.dur_ms), _ => 0 });
+                    key if self.player.seekable() => {
+                        let Some(ms) = player_seek_key(key, self.player.at(), self.player.dur_ms) else { return Redraw::None };
+                        self.player_to(ms);
                     }
                     _ => return Redraw::None,
                 }

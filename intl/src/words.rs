@@ -478,6 +478,7 @@ const WORDS: &[[&str; 5]] = &[
     ["PROCESS", "PROZESS", "PROCESSUS", "العملية", "תהליך"],
     ["OWNER", "BESITZER", "PROPRIÉTAIRE", "المالك", "בעלים"],
     ["STATE", "ZUSTAND", "ÉTAT", "الحالة", "מצב"],
+    ["CPU %", "CPU %", "CPU %", "المعالج ٪", "מעבד %"],
     ["CPU MS", "CPU MS", "CPU MS", "المعالج م‌ث", "מעבד (ms)"],
     ["PAGES", "SEITEN", "PAGES", "الصفحات", "דפים"],
     ["FILES", "DATEIEN", "FICHIERS", "الملفات", "קבצים"],

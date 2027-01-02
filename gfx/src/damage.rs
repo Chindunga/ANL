@@ -57,7 +57,7 @@ impl Damage {
         let mut r = r;
         let mut i = 0;
         while i < self.n {
-            if self.rects[i].touches(&r) && self.rects[i].union(&r).area() <= self.rects[i].area() + r.area() + r.area() / 2 {
+            if self.rects[i].touches(&r) && self.rects[i].union(&r).area() <= self.rects[i].area().saturating_add(r.area()).saturating_add(r.area() / 2) {
                 r = r.union(&self.rects[i]);
                 self.n -= 1;
                 self.rects[i] = self.rects[self.n];
@@ -66,25 +66,34 @@ impl Damage {
             }
             i += 1;
         }
-        if self.n == MAX_RECTS { self.merge_cheapest(); }
-        self.rects[self.n] = r;
-        self.n += 1;
-        if self.area() * 100 >= self.w as u64 * self.h as u64 * FULL_PERCENT { self.add_full(); }
+        if self.n == MAX_RECTS {
+            self.merge_cheapest(r);
+        } else {
+            self.rects[self.n] = r;
+            self.n += 1;
+        }
+        if u128::from(self.area()) * 100 >= self.w as u128 * self.h as u128 * FULL_PERCENT as u128 { self.add_full(); }
     }
 
-    /// Merges the pair whose union adds the least area.
-    fn merge_cheapest(&mut self) {
-        let (mut bi, mut bj, mut best) = (0, 1, u64::MAX);
+    /// Include the incoming rectangle in the comparison. Otherwise a
+    /// one-pixel gap near the pointer can merge distant windows instead.
+    fn merge_cheapest(&mut self, incoming: Region) {
+        let mut best = (u64::MAX, 0, self.n);
         for i in 0..self.n {
-            for j in i + 1..self.n {
-                let (a, b) = (self.rects[i], self.rects[j]);
-                let cost = a.union(&b).area().saturating_sub(a.area() + b.area());
-                if cost < best { best = cost; bi = i; bj = j; }
+            for j in i+1..=self.n {
+                let a = self.rects[i];
+                let b = if j == self.n { incoming } else { self.rects[j] };
+                let cost = a.union(&b).area().saturating_sub(a.area()).saturating_sub(b.area());
+                if cost < best.0 { best = (cost, i, j); }
             }
         }
-        self.rects[bi] = self.rects[bi].union(&self.rects[bj]);
-        self.n -= 1;
-        self.rects[bj] = self.rects[self.n];
+        let (_, i, j) = best;
+        if j == self.n {
+            self.rects[i] = self.rects[i].union(&incoming);
+        } else {
+            self.rects[i] = self.rects[i].union(&self.rects[j]);
+            self.rects[j] = incoming;
+        }
     }
 
     /// Everything in `other` as well.
@@ -96,7 +105,7 @@ impl Damage {
     /// The rectangles (empty when full).
     pub fn rects(&self) -> &[Region] { &self.rects[..self.n] }
     /// Sum of the rectangles' areas (they may overlap a little, so this can exceed the covered area).
-    pub fn area(&self) -> u64 { if self.full { self.w as u64 * self.h as u64 } else { self.rects().iter().map(|r| r.area()).sum() } }
+    pub fn area(&self) -> u64 { if self.full { self.w as u64 * self.h as u64 } else { self.rects().iter().fold(0u64, |sum, r| sum.saturating_add(r.area())) } }
     /// One rectangle around all of it.
     pub fn bounds(&self) -> Option<Region> {
         if self.full { return Some(Region::new(0, 0, self.w, self.h)); }
@@ -143,6 +152,18 @@ mod tests {
         assert_eq!(d.rects(), &[Region::new(0, 0, 20, 10)]);
         d.add(Region::new(500, 500, 510, 510));
         assert_eq!(d.rects().len(), 2);
+    }
+
+    #[test]
+    fn incoming_region_can_be_the_best_merge() {
+        let mut d = Damage::new(4096, 1024);
+        for i in 0..MAX_RECTS as u32 { d.add(Region::new(i*200, 0, i*200+1, 1)); }
+        d.add(Region::new(2,0,3,1));
+        assert_eq!(d.area(), MAX_RECTS as u64+2);
+        assert!(d.rects().contains(&Region::new(0,0,3,1)));
+        let mut huge = Damage::new(u32::MAX, u32::MAX);
+        huge.add(Region::new(0,0,u32::MAX,u32::MAX));
+        assert!(huge.is_full());
     }
 
     #[test]
