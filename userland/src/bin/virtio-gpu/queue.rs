@@ -113,3 +113,101 @@ mod accounting {
         assert_eq!(b.bytes(), None);
     }
 }
+
+/// One coherent snapshot of the movable desktop layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layer {
+    pub generation: u32, pub x: i32, pub y: i32,
+    pub width: u32, pub height: u32, pub pixels: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Draw {
+    pub layer: Layer, pub dx: u32, pub dy: u32, pub sx: u32, pub sy: u32,
+    pub width: u32, pub height: u32,
+}
+
+pub trait Overlay {
+    fn snapshot(&self) -> Option<Layer>;
+    fn upload(&mut self, width: u32, height: u32) -> bool;
+}
+
+/// Prepare the draw before starting a command stream. An upload also uses
+/// the request page. A racing writer invalidates even the old texture.
+pub fn prepare_draw(source: &mut impl Overlay, cached: &mut Option<(u32, u32, u32)>,
+                    damage: [u32; 4]) -> Result<Option<Draw>, ()> {
+    let [x0, y0, x1, y1] = damage.map(i64::from);
+    for _ in 0..4 {
+        let Some(layer) = source.snapshot() else { break };
+        let (x, y) = (i64::from(layer.x), i64::from(layer.y));
+        let (left, top) = (x0.max(x), y0.max(y));
+        let (right, bottom) = (x1.min(x + i64::from(layer.width)), y1.min(y + i64::from(layer.height)));
+        if left >= right || top >= bottom { break; }
+        let key = (layer.pixels, layer.width, layer.height);
+        if *cached != Some(key) {
+            *cached = None;
+            if !source.upload(layer.width, layer.height) { return Err(()); }
+            if source.snapshot() != Some(layer) { continue; }
+            *cached = Some(key);
+        }
+        return Ok(Some(Draw { layer, dx: left as u32, dy: top as u32,
+            sx: (left-x) as u32, sy: (top-y) as u32,
+            width: (right-left) as u32, height: (bottom-top) as u32 }));
+    }
+    // No stable visible overlay. The caller still submits the base copy.
+    Ok(None)
+}
+
+#[cfg(test)]
+mod layers {
+    use super::*;
+    const L: Layer = Layer { generation: 2, x: -3, y: 5, width: 16, height: 10, pixels: 0 };
+    const DAMAGE: [u32; 4] = [0, 7, 10, 100];
+    struct Mock { l: Option<Layer>, uploads: usize, races: usize, fail: bool }
+    impl Overlay for Mock {
+        fn snapshot(&self) -> Option<Layer> { self.l }
+        fn upload(&mut self, _: u32, _: u32) -> bool {
+            self.uploads += 1;
+            if self.uploads <= self.races { self.l.as_mut().unwrap().generation += 2; }
+            !self.fail
+        }
+    }
+    fn mock() -> Mock { Mock { l: Some(L), uploads: 0, races: 0, fail: false } }
+
+    #[test]
+    fn clip_and_reuse_only_matching_pixels_and_dimensions() {
+        let (mut m, mut cache) = (mock(), None);
+        assert_eq!(prepare_draw(&mut m, &mut cache, DAMAGE), Ok(Some(Draw {
+            layer: L, dx: 0, dy: 7, sx: 3, sy: 2, width: 10, height: 8 })));
+        m.l = Some(Layer { x: 3, generation: 4, ..L });
+        assert_eq!(prepare_draw(&mut m, &mut cache, DAMAGE).unwrap().unwrap().dx, 3);
+        assert_eq!(m.uploads, 1);
+        m.l = Some(Layer { width: 12, ..L });
+        assert!(prepare_draw(&mut m, &mut cache, DAMAGE).unwrap().is_some());
+        assert_eq!(m.uploads, 2);
+    }
+
+    #[test]
+    fn bounded_races_fall_back_to_base_and_drop_stale_cache() {
+        let (mut m, mut cache) = (mock(), Some((8, 16, 10)));
+        m.races = 4;
+        assert_eq!(prepare_draw(&mut m, &mut cache, DAMAGE), Ok(None));
+        assert_eq!((m.uploads, cache), (4, None));
+        assert!(prepare_draw(&mut m, &mut cache, DAMAGE).unwrap().is_some());
+        assert_eq!(m.uploads, 5);
+        m.l = Some(Layer { pixels: 9, ..L });
+        m.fail = true;
+        assert_eq!(prepare_draw(&mut m, &mut cache, DAMAGE), Err(()));
+        assert_eq!(cache, None);
+    }
+
+    #[test]
+    fn empty_and_extreme_positions_skip_uploads() {
+        let mut m = mock();
+        for l in [None, Some(Layer { x: i32::MAX, ..L }), Some(Layer { y: i32::MIN, ..L }), Some(Layer { x: 10, ..L })] {
+            m.l = l;
+            assert_eq!(prepare_draw(&mut m, &mut None, DAMAGE), Ok(None));
+        }
+        assert_eq!(m.uploads, 0);
+    }
+}

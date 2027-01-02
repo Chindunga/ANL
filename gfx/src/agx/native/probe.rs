@@ -67,6 +67,8 @@ pub struct Observation {
 /// the supplied transport once, with required ordering; false may mean
 /// partial submission. sample must check device/translation faults and read
 /// coherent private status and retirement, returning None on uncertainty.
+/// Before publication, sample must independently confirm an idle transport
+/// (retired = true) and a zero status word after installation.
 /// readback must return actual synchronized source/destination bytes both
 /// before and after submission, not synthesize success. finish must reset if requested, stop DMA, revoke the
 /// mappings and confirm invalidations before releasing resources; false
@@ -176,6 +178,11 @@ impl Broker {
                 let mut destination = pattern;
                 if !backend.readback(&mut lease, &mut source, &mut destination) { Fault }
                 else if source != pattern || destination.iter().zip(&pattern).any(|(&d, &p)| d != !p) { DataMismatch }
+                // Preparation metadata can go stale during installation.
+                // Never publish work to a busy engine or after cancellation.
+                else if !may_poll() { Timeout }
+                else if backend.sample(&mut lease) != Some(Observation { word: 0, retired: true }) { Fault }
+                else if !may_poll() { Timeout }
                 else if !backend.submit(&mut lease, transport) { Fault }
                 else {
                     let mut result = Timeout;
@@ -241,7 +248,7 @@ mod tests {
         events: Vec<&'static str>, data: [u8; PAGE_BYTES], observations: Vec<Observation>,
         bad_binding: bool, install_fails: bool, submit_fails: bool, read_fails: bool,
         bad_data: bool, bad_source: bool, finish_fails: bool, pending_forever: bool,
-        submitted: bool, initial_bad: bool, initial_read_fails: bool, partial_initial: bool, partial_final: bool,
+        idle: Option<Observation>, submitted: bool, initial_bad: bool, initial_read_fails: bool, partial_initial: bool, partial_final: bool,
     }
     impl Model {
         fn new() -> Self {
@@ -249,7 +256,7 @@ mod tests {
                 observations: alloc::vec![Observation { word: 1, retired: true }],
                 bad_binding: false, install_fails: false, submit_fails: false, read_fails: false,
                 bad_data: false, bad_source: false, finish_fails: false, pending_forever: false,
-                submitted: false, initial_bad: false, initial_read_fails: false, partial_initial: false, partial_final: false }
+                idle: Some(Observation { word: 0, retired: true }), submitted: false, initial_bad: false, initial_read_fails: false, partial_initial: false, partial_final: false }
         }
     }
     fn binding(id: u64, access: Access) -> Binding {
@@ -281,6 +288,7 @@ mod tests {
             !self.submit_fails
         }
         fn sample(&mut self, _: &mut Self::Lease) -> Option<Observation> {
+            if !self.submitted { self.events.push("idle"); return self.idle; }
             self.events.push("sample");
             if self.pending_forever { return Some(Observation { word: 0, retired: false }); }
             if self.observations.is_empty() { None } else { Some(self.observations.remove(0)) }
@@ -320,7 +328,7 @@ mod tests {
             m.observations.insert(0, Observation { word: 1, retired: false });
             m.observations.insert(0, Observation { word: 0, retired: false });
             assert_eq!(Broker::new().run(profile, &mut m, || true), Complete);
-            assert_eq!(m.events, ["prepare", "install", "preflight", "submit", "sample", "sample", "sample", "readback", "retire/revoke"]);
+            assert_eq!(m.events, ["prepare", "install", "preflight", "idle", "submit", "sample", "sample", "sample", "readback", "retire/revoke"]);
         }
     }
 
@@ -337,7 +345,7 @@ mod tests {
         let mut m = Model::new();
         m.submit_fails = true;
         assert_eq!(Broker::new().run(AMD, &mut m, || true), Fault);
-        assert_eq!(m.events, ["prepare", "install", "preflight", "submit", "reset/revoke"]);
+        assert_eq!(m.events, ["prepare", "install", "preflight", "idle", "submit", "reset/revoke"]);
     }
 
     #[test]
@@ -358,6 +366,30 @@ mod tests {
         m.partial_final = true;
         assert_eq!(Broker::new().run(AMD, &mut m, || true), DataMismatch);
         assert_eq!(m.events.last(), Some(&"reset/revoke"));
+    }
+
+    #[test]
+    fn reject_stale_install_or_expired_deadline_before_publication() {
+        for profile in [AMD, DiagnosticProfile::IntelGen8Blt, DiagnosticProfile::NvidiaTuringCopy] {
+            for idle in [None, Some(Observation { word: 1, retired: true }),
+                         Some(Observation { word: 0, retired: false })] {
+                let mut m = Model::new();
+                m.idle = idle;
+                assert_eq!(Broker::new().run(profile, &mut m, || true), Fault);
+                assert_eq!(m.events, ["prepare", "install", "preflight", "idle", "reset/revoke"]);
+                assert!(!m.submitted);
+            }
+            for budget in [0, 1] {
+                let mut m = Model::new();
+                let mut calls = 0;
+                assert_eq!(Broker::new().run(profile, &mut m, || {
+                    calls += 1;
+                    calls <= budget
+                }), Timeout);
+                assert!(!m.submitted);
+                assert_eq!(m.events.last(), Some(&"reset/revoke"));
+            }
+        }
     }
 
     #[test]

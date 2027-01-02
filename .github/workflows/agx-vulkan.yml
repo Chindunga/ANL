@@ -4,6 +4,8 @@ on:
   push:
     branches: [GPT]
     paths:
+      - 'userland/src/bin/virtio-gpu.rs'
+      - 'userland/src/bin/virtio-gpu/**'
       - 'gfx/src/**'
       - 'gfx/tests/**'
       - 'assets/fonts/**'
@@ -33,6 +35,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-12-20
+      - name: Check Virtio GPU queue and layer planning
+        run: |
+          rustc --edition=2021 --test userland/src/bin/virtio-gpu/queue.rs -o /tmp/gpu-queue
+          /tmp/gpu-queue
       - name: Check AGX, CTS report parsing and both API profiles
         run: |
           c++ -std=c++17 -Wall -Wextra -Werror tools/agx-vulkan/test_adapter.cpp -o /tmp/agx-adapter-test

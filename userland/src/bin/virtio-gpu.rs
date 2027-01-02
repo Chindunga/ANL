@@ -174,7 +174,7 @@ struct Gpu {
     /// generation on the GPU, and blends done (logged once).
     layer: (u64, u64),
     layered: bool,
-    layer_pix: u32,
+    layer_pix: Option<(u32, u32, u32)>,
     layer_blends: u64,
 }
 
@@ -543,9 +543,24 @@ impl Gpu {
         if self.cmd(56, 24) != OK_NODATA { return false; }
         // The GPU composes the changed area of the screen from its layers.
         if self.gpu {
-            if !self.submit(&[copy_region(COMPOSED, self.h, x0, y0, RESOURCE, self.h, x0, y0, w, h)]) { return false; }
+            let base = copy_region(COMPOSED, self.h, x0, y0, RESOURCE, self.h, x0, y0, w, h);
+            let draw = if self.layered {
+                let mut cache = self.layer_pix.take();
+                let damage = [x0, y0, x1.min(self.w), y1];
+                let Ok(plan) = queue::prepare_draw(self, &mut cache, damage) else { return false };
+                self.layer_pix = cache;
+                plan
+            } else { None };
+            if let Some(d) = draw {
+                if !self.blend_layer(base, S_COMPOSED, self.stride, self.h, d.dx, d.dy,
+                    V_LAYER, self.w, self.h, d.sx, d.sy, d.width, d.height) { return false; }
+                self.layer_blends += 1;
+                if self.layer_blends == 1 {
+                    let l = d.layer;
+                    Line::new().s("[ ok ] virtio-gpu: first GPU layer blended: ").u(l.width as u64).s("x").u(l.height as u64).s(" at ").i(l.x as i64).s(",").i(l.y as i64).s(" over the composed screen").say();
+                }
+            } else if !self.submit(&[base]) { return false; }
             self.composed += 1;
-            if self.layered && !self.compose_layer(x0, y0, x1, y1) { return false; }
         }
         self.hdr(RESOURCE_FLUSH);
         self.rect(24, x0, y0, w, h); self.put(40, self.shown());
@@ -674,7 +689,7 @@ impl Gpu {
     /// Blends `w`x`h` pixels of a layer (sampler view `view`, `sw`x`sh`, from (`sx`, `sy`)) over render target
     /// `surf` (`dw`x`dh`) at (`dx`, `dy`): premultiplied alpha, "over". Screen coordinates, row 0 at the top.
     #[allow(clippy::too_many_arguments)]
-    fn blend_layer(&mut self, surf: u32, dw: u32, dh: u32, dx: u32, dy: u32, view: u32, sw: u32, sh: u32, sx: u32, sy: u32, w: u32, h: u32) -> bool {
+    fn blend_layer(&mut self, base: [u32; 14], surf: u32, dw: u32, dh: u32, dx: u32, dy: u32, view: u32, sw: u32, sh: u32, sx: u32, sy: u32, w: u32, h: u32) -> bool {
         let (fdw, fdh, fsw, fsh) = (dw as f32, dh as f32, sw as f32, sh as f32);
         let x = [2.0 * dx as f32 / fdw - 1.0, 2.0 * (dx + w) as f32 / fdw - 1.0];
         let mut y = [2.0 * dy as f32 / fdh - 1.0, 2.0 * (dy + h) as f32 / fdh - 1.0];
@@ -682,7 +697,9 @@ impl Gpu {
         let mut t = [sy as f32 / fsh, (sy + h) as f32 / fsh];
         if DRAW_FLIP_POS { y = [-y[0], -y[1]]; }
         if DRAW_FLIP_TEX { t = [1.0 - t[0], 1.0 - t[1]]; }
+        // One ordered submission and one fence cover the base and its overlay.
         self.cs_begin();
+        for word in base { self.w(word); }
         self.op(CCMD_SET_FRAMEBUFFER_STATE, 0, 3); self.w(1); self.w(0); self.w(surf);
         self.op(CCMD_SET_VIEWPORT_STATE, 0, 7); self.w(0);
         self.wf(fdw / 2.0); self.wf(fdh / 2.0); self.wf(0.5); self.wf(fdw / 2.0); self.wf(fdh / 2.0); self.wf(0.5);
@@ -791,12 +808,14 @@ impl Gpu {
             && self.create_3d(T_BLEND_OUT, 64, 64, BIND_RENDER_TARGET | BIND_SAMPLER_VIEW)) { return Err("the blend test layers could not be made"); }
         if !(self.backing(T_GLASS, gpa, 64 * 64 * 4) && self.backing(T_BLEND_OUT, pa + 5 * 4096, 64 * 64 * 4)) { return Err("the blend test layers got no memory"); }
         if !self.transfer(TRANSFER_TO_HOST_3D, T_GLASS, 64, 64) { return Err("the glass layer did not reach the GPU"); }
-        if !self.submit(&[copy_region(T_BLEND_OUT, 64, 0, 0, T_BASE, 64, 0, 0, 64, 64)]) { return Err("the base copy was refused"); }
+        let base_copy = copy_region(T_BLEND_OUT, 64, 0, 0, T_BASE, 64, 0, 0, 64, 64);
         self.cs_begin();
         self.surface(20, T_BLEND_OUT, B8G8R8X8_UNORM);
         self.view(40, T_GLASS, B8G8R8A8_UNORM);
         if !self.cs_end() { return Err("the blend test surfaces were refused"); }
-        if !self.blend_layer(20, 64, 64, T_AT.0, T_AT.1, 40, 64, 64, GLASS_AT.0, GLASS_AT.1, 32, 32) { return Err("the blend draw was refused"); }
+        let before = self.fence;
+        if !self.blend_layer(base_copy, 20, 64, 64, T_AT.0, T_AT.1, 40, 64, 64, GLASS_AT.0, GLASS_AT.1, 32, 32) { return Err("the blend draw was refused"); }
+        if before.checked_add(1) != Some(self.fence) { return Err("expected one composition fence"); }
         if !self.transfer(TRANSFER_FROM_HOST_3D, T_BLEND_OUT, 64, 64) { return Err("the blend result could not be read back"); }
         // The base as the copy self-test left it in guest memory.
         let mut wrong = 0u64;
@@ -842,14 +861,21 @@ impl Gpu {
         self.surface(S_COMPOSED, COMPOSED, B8G8R8X8_UNORM);
         self.view(V_LAYER, T_LAYER, B8G8R8A8_UNORM);
         if !self.cs_end() { return Err("the layer's surfaces were refused"); }
-        self.layer_pix = 0;
+        self.layer_pix = None;
         if !drv::layers_on() { return Err("the kernel did not take GPU layers"); }
         Ok(())
     }
 
+}
+
+impl queue::Overlay for Gpu {
+    fn upload(&mut self, width: u32, height: u32) -> bool {
+        self.transfer_at(TRANSFER_TO_HOST_3D, T_LAYER, width, height, 0)
+    }
+
     /// The layer as the kernel last wrote it: (generation, x, y, width, height, pixel generation), or None when
     /// there is none (or the kernel is writing it now).
-    fn layer_hdr(&self) -> Option<(u32, i32, i32, u32, u32, u32)> {
+    fn snapshot(&self) -> Option<queue::Layer> {
         let va = self.layer.0;
         let rd = |i: u64| rd32(va + 4 * i);
         for _ in 0..1000 {
@@ -857,42 +883,18 @@ impl Gpu {
             if g & 1 == 1 { core::hint::spin_loop(); continue; }
             let v = (rd(1), rd(2) as i32, rd(3) as i32, rd(4), rd(5), rd(6));
             if rd(0) != g { continue; }
-            return (v.0 == 1 && v.3 > 0 && v.4 > 0 && v.3 <= self.w && v.4 <= self.h).then_some((g, v.1, v.2, v.3, v.4, v.5));
+            return (v.0 == 1 && v.3 > 0 && v.4 > 0 && v.3 <= self.w && v.4 <= self.h).then_some(queue::Layer {
+                generation: g, x: v.1, y: v.2, width: v.3, height: v.4, pixels: v.5,
+            });
         }
         None
     }
 
-    /// Blends the layer over the part of the composed screen that was just copied from the screen buffer.
-    fn compose_layer(&mut self, x0: u32, y0: u32, x1: u32, y1: u32) -> bool {
-        for _ in 0..4 {
-            let Some((g, lx, ly, lw, lh, pix)) = self.layer_hdr() else { return true };
-            let ix0 = (x0 as i32).max(lx).max(0);
-            let iy0 = (y0 as i32).max(ly).max(0);
-            let ix1 = (x1 as i32).min(lx + lw as i32).min(self.w as i32);
-            let iy1 = (y1 as i32).min(ly + lh as i32).min(self.h as i32);
-            if ix0 >= ix1 || iy0 >= iy1 { return true; }
-            if pix != self.layer_pix {
-                // New pixels: onto the GPU, then check the kernel did not write meanwhile.
-                if !self.transfer_at(TRANSFER_TO_HOST_3D, T_LAYER, lw, lh, 0) { return false; }
-                if self.layer_hdr().map(|h| h.0) != Some(g) { continue; }
-                self.layer_pix = pix;
-            }
-            let (ix0, iy0, iw, ih) = (ix0 as u32, iy0 as u32, (ix1 - ix0) as u32, (iy1 - iy0) as u32);
-            if !self.blend_layer(S_COMPOSED, self.stride, self.h, ix0, iy0, V_LAYER, self.w, self.h, (ix0 as i32 - lx) as u32, (iy0 as i32 - ly) as u32, iw, ih) { return false; }
-            self.layer_blends += 1;
-            if self.layer_blends == 1 {
-                Line::new().s("[ ok ] virtio-gpu: first GPU layer blended: ").u(lw as u64).s("x").u(lh as u64).s(" at ").i(lx as i64).s(",").i(ly as i64).s(" over the composed screen").say();
-            }
-            return true;
-        }
-        true
-    }
 }
 
 /// virgl RESOURCE_COPY_REGION: `w`x`h` pixels from (`sx`, `sy`) of `src` (`src_h` rows) to (`dx`, `dy`) of `dst` (`dst_h`
 /// rows), in screen coordinates (row 0 at the top). Our textures are kept row 0 at the top (FLAG_Y_0_TOP), so the
-/// GPU stores them upside down and its copy coordinates count rows from the bottom. Plus a no-op word, so every
-/// command here is 14 words.
+/// GPU stores them upside down and its copy coordinates count rows from the bottom. The header is followed by 13 payload words.
 #[allow(clippy::too_many_arguments)]
 fn copy_region(dst: u32, dst_h: u32, dx: u32, dy: u32, src: u32, src_h: u32, sx: u32, sy: u32, w: u32, h: u32) -> [u32; 14] {
     let (dy, sy) = (dst_h - dy - h, src_h - sy - h);
@@ -987,7 +989,7 @@ fn main() -> i32 {
         req: rva, req_phys: rphys, resp: rva + 4096, resp_phys: rphys + 4096, fence: 0, screen, w, h, stride, device, mirrors: 0,
         on: 0, pending: 0, modes: [(0, 0); 16], ext: 0, ext_x: [0; 16], dark: 0,
         virgl: false, edid: false, offered: 0, gpu: false, test: drv::dma(9).unwrap_or((0, 0)), composed: 0, cs: 0, blend: false,
-        glass: drv::dma(4).unwrap_or((0, 0)), layer: (0, 0), layered: false, layer_pix: 0, layer_blends: 0 };
+        glass: drv::dma(4).unwrap_or((0, 0)), layer: (0, 0), layered: false, layer_pix: None, layer_blends: 0 };
     if let Err(e) = bring_up(&mut g, notify, mul, true) { return fail(e); }
     let (mut updates, mut pixels) = (0u64, 0u64);
     let mut reported = false;

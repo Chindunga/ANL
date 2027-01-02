@@ -444,6 +444,24 @@ Next:
 2. A native GPU (the Haswell bring-up in [NATIVE-GPU.md](NATIVE-GPU.md)) would need the same layer interface
    with its own planes or blitter.
 
+### VirGL submission and overlay lifetime
+
+A damaged rectangle with a visible layer uses one ordered SUBMIT_3D for
+the base copy followed by the overlay draw. Transfers retain their own
+fences. The driver waits for completion before flushing the scanout. The
+boot blend test uses the same combined path and checks one fence advance
+and the existing full 64×64 pixel comparison.
+
+The texture cache tracks the pixel generation and both dimensions.
+Changing position alone can reuse the texture. A writer racing an upload
+invalidates the cache immediately. After four unsuccessful snapshots the
+driver draws the base only. An upload error aborts the update.
+
+The native diagnostic broker separately requires an observed idle engine
+and zero status after installation. Expiry before publication triggers
+teardown without submitting. The hardware backend remains disabled until
+a device-specific implementation can establish the required isolation.
+
 ## Plan
 
 1. **Damage tracking**: done as described above. Precise damage also comes from window moves (old plus
