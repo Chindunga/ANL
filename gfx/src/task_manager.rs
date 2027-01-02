@@ -32,7 +32,15 @@ impl View {
 }
 
 #[derive(Clone, Copy)]
-struct Sample { at: u64, values: [Option<f32>; 6] }
+struct Sample<const N: usize = 6> { at: u64, values: [Option<f32>; N] }
+
+fn record<const N: usize>(history: &mut Vec<Sample<N>>, at: u64, values: [Option<f32>; N]) {
+    if history.last().is_some_and(|p| p.at > at) { history.clear(); }
+    history.retain(|p| at - p.at < WINDOW_MS);
+    if history.last().is_some_and(|p| p.at == at) { history.pop(); }
+    if history.len() == HISTORY { history.remove(0); }
+    history.push(Sample { at, values });
+}
 
 fn used_percent(used: u64, total: u64) -> Option<f32> {
     (total != 0).then(|| used.min(total) as f32 * 100.0 / total as f32)
@@ -68,6 +76,7 @@ pub struct State {
     pub snapshot: TaskSnapshot,
     history: Vec<Sample>,
     graphics_history: Vec<Sample>,
+    waits: Vec<Sample<2>>,
     pub gpu_detail: bool,
     pub process_graphics: bool,
     // Separate from the current rows, which can be refreshed between ticks.
@@ -93,19 +102,13 @@ impl State {
         samples.sort_unstable_by_key(|v| v.0);
         self.surface_samples = samples;
         self.surface_at = Some(now);
-        if self.history.last().is_some_and(|s| s.at > now) {
-            self.history.clear();
-            self.graphics_history.clear();
-        }
-        self.graphics_history.retain(|sample| now.saturating_sub(sample.at) < WINDOW_MS);
-        if self.graphics_history.len() == HISTORY { self.graphics_history.remove(0); }
-        self.graphics_history.push(Sample { at: now, values: graphics_values(&snapshot).map(|v| v.map(|n| n as f32)) });
-        self.history.retain(|sample| now.saturating_sub(sample.at) < WINDOW_MS);
-        if self.history.len() == HISTORY { self.history.remove(0); }
+        record(&mut self.waits, now, [snapshot.graphics.submit_wait, snapshot.graphics.transfer_wait]
+            .map(|v| v.map(|n| n as f32)));
+        record(&mut self.graphics_history, now, graphics_values(&snapshot).map(|v| v.map(|n| n as f32)));
         let rates = snapshot.disk_rates;
-        self.history.push(Sample { at: now, values: [snapshot.system_cpu,
+        record(&mut self.history, now, [snapshot.system_cpu,
             used_percent(snapshot.ram_used, snapshot.ram_total), snapshot.disk_busy, snapshot.gpu_busy,
-            rates.map(|r| r.0 as f32), rates.map(|r| r.1 as f32)] });
+            rates.map(|r| r.0 as f32), rates.map(|r| r.1 as f32)]);
         self.snapshot = snapshot;
         self.next_sample = now.saturating_add(SAMPLE_MS);
         if self.selected.is_some_and(|id| !self.snapshot.processes.iter().any(|p| p.pid == id)) {
@@ -289,6 +292,31 @@ fn chip(cv: &mut Canvas, f: &mut Fonts, r: Rect, label: &str, bg: Color, fg: Col
     f.draw_centered(cv, Face::Semibold, T_SMALL, r.x + r.w * 0.5, r.y + r.h * 0.5 + 4.0, label, fg, 1.0);
 }
 
+// Both queues use the same vertical scale. Waits include scheduler delays.
+fn wait_charts(cv: &mut Canvas, f: &mut Fonts, s: &State, w: f32, pal: &Pal) {
+    let peak = s.waits.iter().flat_map(|p| p.values).flatten().fold(0.0f32, f32::max);
+    let mut scale = 1.0;
+    while scale < peak { scale *= 2.0; }
+    let width = (w - 2.0 * PAD - 12.0) / 3.0;
+    let x = PAD + width + 6.0;
+    let label = format!("{}  ·  60 s  ·  0–{} ms/s", tr("Queue wait"), scale as u64);
+    let label = f.fit(Face::Regular, T_SMALL, &label, w-PAD-x, "…");
+    text(f, cv, x, 80.0, &label, pal.ink2);
+    for (i, ink) in [ram_ink(pal), cpu_ink(pal)].into_iter().enumerate() {
+        let x = x + i as f32 * (width + 6.0);
+        let name = f.fit(Face::Regular, T_SMALL, graphics_label(i), width-10.0, "…");
+        text(f, cv, x, 109.0, &name, ink);
+        let area = Rect::new(x+4.0, 123.0, width-8.0, 37.0);
+        cv.fill_rrect(x, 117.0, width, 49.0, 7.0, pal.card, 1.0);
+        if s.waits.iter().any(|p| p.values[i].is_some()) {
+            cv.line(area.x, 141.5, area.x+area.w, 141.5, 1.0, pal.hairline, 1.0);
+            plot(cv, &s.waits, area, i, scale, ink, false);
+        } else {
+            f.draw_centered(cv, Face::Regular, T_SMALL, x+width/2.0, 145.0, tr("No samples"), pal.ink2, 1.0);
+        }
+    }
+}
+
 fn activity(cv: &mut Canvas, f: &mut Fonts, layout: &Layout, s: &State, pal: &Pal) {
     let w = layout.w;
     if s.view == View::Performance && s.gpu_detail {
@@ -297,6 +325,18 @@ fn activity(cv: &mut Canvas, f: &mut Fonts, layout: &Layout, s: &State, pal: &Pa
         let mode = if g.virgl_layers { "GPU layers" } else if g.driver { "Display driver" } else { "Framebuffer" };
         let fb = g.framebuffer.map(size_label).unwrap_or_else(|| String::from("—"));
         let backing = g.backing.map(size_label).unwrap_or_else(|| String::from("—"));
+        let charts = w >= 740.0 && s.waits.iter().any(|p| p.values.iter().any(Option::is_some));
+        if charts {
+            let width = (w - 2.0 * PAD - 12.0) / 3.0 - 6.0;
+            for (i, line) in [format!("{}  ·  {} {}", tr(mode), tr("Frame buffer"), fb),
+                format!("{} {}", tr("Guest backing"), backing),
+                format!("{}  {}", tr("Engine busy"), percent(s.snapshot.gpu_busy))].iter().enumerate() {
+                let line = f.fit(Face::Regular, T_SMALL, line, width, "…");
+                text(f, cv, PAD, 110.0 + i as f32 * 24.0, &line, pal.ink2);
+            }
+            wait_charts(cv, f, s, w, pal);
+            return;
+        }
         if w >= 600.0 {
             text(f, cv, PAD, 109.0, &format!("{}  ·  {} {}", tr(mode), tr("Frame buffer"), fb), pal.ink2);
             f.draw_right(cv, Face::Semibold, T_SMALL, w-PAD, 109.0,
@@ -344,7 +384,7 @@ fn cpu_ink(pal: &Pal) -> Color { if pal.dark { 0x59E3D2 } else { 0x117C80 } }
 fn ram_ink(pal: &Pal) -> Color { if pal.dark { 0xBEA6FA } else { 0x7754BD } }
 fn disk_ink(pal: &Pal) -> Color { if pal.dark { 0xF5C779 } else { 0xA85B14 } }
 
-fn plot(cv: &mut Canvas, history: &[Sample], area: Rect, metric: usize, scale: f32, ink: Color, endpoints: bool) {
+fn plot<const N: usize>(cv: &mut Canvas, history: &[Sample<N>], area: Rect, metric: usize, scale: f32, ink: Color, endpoints: bool) {
     let Some(now) = history.last().map(|s| s.at) else { return; };
     let mut last = None;
     for sample in history {
@@ -874,6 +914,28 @@ mod graphics_tests {
         s.confirm = Some(4);
         s.toggle_columns();
         assert!(s.process_graphics && s.confirm.is_none() && s.selected == Some(4));
+    }
+
+    #[test]
+    fn wait_history_retains_gaps_and_replaces_duplicate_ticks() {
+        let mut s = State::default();
+        for t in 0..=65 {
+            let mut snap = TaskSnapshot::default();
+            snap.graphics.transfer_wait = Some(t);
+            snap.graphics.submit_wait = (t != 64).then_some(0);
+            s.sample(snap, t * 1000);
+        }
+        assert_eq!(s.waits.len(), HISTORY);
+        assert_eq!(s.waits[58].values, [None, Some(64.0)]);
+        assert_eq!(s.waits[59].values, [Some(0.0), Some(65.0)]);
+        s.sample(TaskSnapshot::default(), 65000);
+        assert_eq!(s.waits.len(), HISTORY);
+        assert_eq!(s.waits[59].values, [None; 2]);
+        s.sample(TaskSnapshot::default(), 125000);
+        assert_eq!(s.waits.len(), 1);
+        s.sample(TaskSnapshot::default(), 0);
+        assert_eq!(s.waits.len(), 1);
+        assert_eq!(s.waits[0].at, 0);
     }
 
     #[test]
